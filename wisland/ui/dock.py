@@ -1,0 +1,1213 @@
+# -*- coding: utf-8 -*-
+"""独立 Dock 栏（Nexus / macOS 风格）。
+
+特性：
+- 默认不置顶（不会始终遮挡应用窗口），可选「普通层级 / 贴近桌面底层 / 始终置顶」及自动隐藏；
+- 丰富自定义外观：多种背景样式（毛玻璃 / 纯色 / 极简胶囊 / Nexus 3D 底托 / 无背景），
+  透明度 0%~100% 可调至全透明，可调圆角、描边、图标大小/间距、放大倍数、倒影与标签；
+- 双向拖拽交互：支持从桌面/资源管理器拖入软件到指定位置，也支持把 Dock 图标拖出以移除或组内拖动排序。
+"""
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+import subprocess
+from ctypes import wintypes
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from ..core.config import cfg, expand
+from .pages.launch import file_icon, make_launch_entry
+from .pages.system import styled_menu
+from .theme import G, W, icon_font, theme, ui_font
+
+Qt = QtCore.Qt
+_VK_LWIN = 0x5B
+_u32 = ctypes.windll.user32
+_HWND_BOTTOM = 1
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+
+
+def _open_start_menu():
+    _u32.keybd_event(_VK_LWIN, 0, 0, 0)
+    _u32.keybd_event(_VK_LWIN, 0, 2, 0)
+
+
+def _open_recycle():
+    os.startfile("shell:RecycleBinFolder")  # noqa: S606
+
+
+def _open_explorer():
+    os.startfile("C:\\Windows\\explorer.exe")  # noqa: S606
+
+
+def _open_control():
+    try:
+        subprocess.Popen(["control.exe"])
+    except Exception:  # noqa: BLE001
+        os.startfile("shell:ControlPanelFolder")  # noqa: S606
+
+
+def _draw_win_logo(p: QtGui.QPainter, r: QtCore.QRectF):
+    """绘制定制 Win11 蓝色四格徽标。"""
+    m = r.width() * 0.14
+    ir = r.adjusted(m, m, -m, -m)
+    gap = max(1.6, ir.width() * 0.065)
+    cw = (ir.width() - gap) / 2
+    ch = (ir.height() - gap) / 2
+    rad = max(1.5, cw * 0.14)
+    p.setPen(Qt.PenStyle.NoPen)
+    colors = ("#4cc2ff", "#38bdf8", "#0284c7", "#0369a1")
+    idx = 0
+    for row in range(2):
+        for col in range(2):
+            cr = QtCore.QRectF(ir.x() + col * (cw + gap), ir.y() + row * (ch + gap), cw, ch)
+            p.setBrush(QtGui.QColor(colors[idx]))
+            p.drawRoundedRect(cr, rad, rad)
+            idx += 1
+
+
+class _DockIcon:
+    __slots__ = ("name", "action", "src_pm", "glyph", "color", "kind",
+                 "path", "exe", "launcher_idx", "sys_key", "normal", "reflect", "bounce_t")
+
+    def __init__(self, name, action, src_pm=None, glyph="", color=None, kind="app",
+                 path="", exe="", launcher_idx=-1, sys_key=""):
+        self.name = name
+        self.action = action
+        self.src_pm = src_pm
+        self.glyph = glyph
+        self.color = color
+        self.kind = kind
+        self.path = path
+        self.exe = (exe or "").lower()
+        self.launcher_idx = launcher_idx
+        self.sys_key = sys_key
+        self.normal: QtGui.QPixmap | None = None
+        self.reflect: QtGui.QPixmap | None = None
+        self.bounce_t = 0.0
+
+
+class _DragGhost(QtWidgets.QWidget):
+    """从 Dock 栏拖出图标时的跟随虚影（跨出 Dock 边界时显示「松手移除」提示）。"""
+
+    def __init__(self, pm: QtGui.QPixmap | None, name: str):
+        super().__init__(
+            None,
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.NoDropShadowWindowHint,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.pm = pm
+        self.name = name
+        self.remove_mode = False
+        self.setFixedSize(128, 96)
+
+    def set_remove_mode(self, on: bool):
+        if on != self.remove_mode:
+            self.remove_mode = on
+            self.update()
+
+    def move_center(self, gpos: QtCore.QPoint):
+        self.move(gpos.x() - self.width() // 2, gpos.y() - 32)
+
+    def paintEvent(self, e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        cx = self.width() / 2
+        icon_r = QtCore.QRectF(cx - 24, 6, 48, 48)
+        p.setOpacity(0.72 if self.remove_mode else 0.9)
+        if self.pm is not None and not self.pm.isNull():
+            p.drawPixmap(icon_r.toRect(), self.pm)
+        p.setOpacity(1.0)
+        if self.remove_mode:
+            # 右上角红色删除圆徽章 + 底部「松手移除」胶囊
+            badge = QtCore.QRectF(icon_r.right() - 14, icon_r.top() - 2, 18, 18)
+            p.setPen(QtCore.Qt.PenStyle.NoPen)
+            p.setBrush(QtGui.QColor("#ef4444"))
+            p.drawEllipse(badge)
+            p.setFont(icon_font(9))
+            p.setPen(QtGui.QColor("#ffffff"))
+            p.drawText(badge, Qt.AlignmentFlag.AlignCenter, G.CLOSE)
+
+            pill = QtCore.QRectF(cx - 46, 60, 92, 22)
+            p.setBrush(QtGui.QColor(220, 38, 38, 225))
+            p.drawRoundedRect(pill, 11, 11)
+            p.setFont(ui_font(11, W.DemiBold))
+            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, "松手从 Dock 移除")
+
+
+class DockBar(QtWidgets.QWidget):
+    enabled_changed = QtCore.Signal(bool)
+    items_changed = QtCore.Signal()
+    settings_requested = QtCore.Signal()
+
+    PAD = 12
+    REFLECT = 0.34
+    LABEL_H = 30
+
+    def __init__(self, ctx):
+        super().__init__(
+            None,
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint,
+        )
+        self.setWindowTitle("Dock")
+        from .icon import app_icon
+        self.setWindowIcon(app_icon())
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
+        self.setAcceptDrops(True)
+        self.ctx = ctx
+        self.icons: list[_DockIcon] = []
+        self._hover_idx = -1
+        self._inside_band = False
+        self._mouse_axis = -1.0
+        self._smooth_axis = -1.0
+        self._mag = 0.0
+        self._mag_target = 0.0
+        self._base_centers: list[float] = []
+        self._cur_centers: list[float] = []
+        self._cur_scales: list[float] = []
+        self._cur_rects: list[QtCore.QRectF] = []
+        self._shelf_rect = QtCore.QRectF()
+        self._running_exes: set[str] = set()
+
+        # 拖入 / 拖出交互状态
+        self._drop_active = False
+        self._drop_insert_slot = -1
+        self._press_idx = -1
+        self._press_pos = QtCore.QPointF()
+        self._dragging = False
+        self._dragging_out = False
+        self._drag_ghost: _DragGhost | None = None
+
+        # 自动隐藏状态
+        self._hidden_by_auto = False
+        self._auto_leave_at = 0.0
+
+        self._t = QtCore.QTimer(self, interval=16, timeout=self._tick)
+        self._t.setTimerType(Qt.TimerType.PreciseTimer)
+        self._run_timer = QtCore.QTimer(self, interval=2500, timeout=self._poll_running)
+        self._auto_timer = QtCore.QTimer(self, interval=90, timeout=self._poll_auto_hide)
+        theme.changed.connect(self.update)
+        self.rebuild()
+        self.apply_window_mode()
+
+    # ---------------------------------------------------------------- 配置读取（兼容 0 值）
+    def _enabled(self) -> bool:
+        return bool(cfg.get("dock.enabled", False))
+
+    def _edge(self) -> str:
+        e = cfg.get("dock.edge") or "bottom"
+        return e if e in ("bottom", "left", "right") else "bottom"
+
+    def _is_vertical(self) -> bool:
+        return self._edge() in ("left", "right")
+
+    def _z_mode(self) -> str:
+        m = cfg.get("dock.z_mode")
+        if m in ("normal", "bottom", "top"):
+            return m
+        return "top" if cfg.get("dock.always_on_top", False) else "normal"
+
+    def _auto_hide(self) -> bool:
+        return bool(cfg.get("dock.auto_hide", False))
+
+    def _bg_style(self) -> str:
+        s = cfg.get("dock.bg_style") or "glass"
+        return s if s in ("glass", "solid", "pill", "shelf", "none") else "glass"
+
+    def _bg_opacity(self) -> float:
+        raw = cfg.get("dock.bg_opacity")
+        val = 72.0 if raw is None else float(raw)
+        return max(0.0, min(1.0, val / 100.0))
+
+    def _corner_radius(self) -> float:
+        raw = cfg.get("dock.corner_radius")
+        return max(0.0, min(28.0, 16.0 if raw is None else float(raw)))
+
+    def _show_border(self) -> bool:
+        return bool(cfg.get("dock.show_border", True))
+
+    def _icon_size(self) -> int:
+        raw = cfg.get("dock.icon_size")
+        return max(28, min(72, int(46 if raw is None else raw)))
+
+    def _icon_gap(self) -> int:
+        raw = cfg.get("dock.icon_gap")
+        return max(4, min(28, int(14 if raw is None else raw)))
+
+    def _max_scale(self) -> float:
+        raw = cfg.get("dock.zoom_scale")
+        return max(1.0, min(2.2, float(1.72 if raw is None else raw)))
+
+    def _edge_margin(self) -> int:
+        raw = cfg.get("dock.edge_margin")
+        return max(0, min(48, int(6 if raw is None else raw)))
+
+    def _show_reflection(self) -> bool:
+        return bool(cfg.get("dock.show_reflection", True))
+
+    def _show_label(self) -> bool:
+        return bool(cfg.get("dock.hover_label", True))
+
+    def _show_running_dot(self) -> bool:
+        return bool(cfg.get("dock.show_running_dot", True))
+
+    # ---------------------------------------------------------------- 窗口层级与自动隐藏
+    def apply_window_mode(self):
+        """应用置顶/普通/桌面底层层级，默认不强行置于窗口最前。"""
+        zm = self._z_mode()
+        want_top = (zm == "top") or (self._auto_hide() and not self._hidden_by_auto)
+        cur_top = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        if want_top != cur_top:
+            vis = self.isVisible()
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, want_top)
+            if vis:
+                self.show()
+        try:
+            hwnd = int(self.winId())
+            z_insert = _HWND_TOPMOST if want_top else (_HWND_BOTTOM if zm == "bottom" else _HWND_NOTOPMOST)
+            _u32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                wintypes.HWND(z_insert),
+                0, 0, 0, 0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        if self._enabled() and self._auto_hide():
+            if not self._auto_timer.isActive():
+                self._auto_timer.start()
+        else:
+            self._auto_timer.stop()
+            if self._hidden_by_auto:
+                self._hidden_by_auto = False
+                if self._enabled():
+                    self.show()
+
+    def _sync_bottom_z(self):
+        if self._z_mode() == "bottom" and not (self._auto_hide() and not self._hidden_by_auto):
+            try:
+                _u32.SetWindowPos(
+                    wintypes.HWND(int(self.winId())),
+                    wintypes.HWND(_HWND_BOTTOM),
+                    0, 0, 0, 0,
+                    _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _poll_auto_hide(self):
+        if not self._enabled() or not self._auto_hide() or self._drop_active or self._dragging:
+            return
+        scr = QtGui.QGuiApplication.primaryScreen()
+        if not scr:
+            return
+        g = scr.availableGeometry()
+        full = scr.geometry()
+        cur = QtGui.QCursor.pos()
+        edge = self._edge()
+        # 判断光标是否停靠在唤醒边缘，或者已在本窗口内
+        in_win = self.isVisible() and self._hit_band().translated(QtCore.QPointF(self.pos())).contains(QtCore.QPointF(cur))
+        near_edge = False
+        if edge == "bottom":
+            near_edge = (cur.y() >= full.bottom() - 4) and (self.x() <= cur.x() <= self.x() + self.width())
+        elif edge == "left":
+            near_edge = (cur.x() <= full.left() + 4) and (self.y() <= cur.y() <= self.y() + self.height())
+        else:
+            near_edge = (cur.x() >= full.right() - 4) and (self.y() <= cur.y() <= self.y() + self.height())
+        _ = g
+        now = QtCore.QTime.currentTime().msecsSinceStartOfDay() / 1000.0
+        if in_win or near_edge:
+            self._auto_leave_at = 0.0
+            if self._hidden_by_auto:
+                self._hidden_by_auto = False
+                self.show()
+                self.apply_window_mode()
+        else:
+            if self._auto_leave_at == 0.0:
+                self._auto_leave_at = now
+            elif now - self._auto_leave_at > 0.55 and not self._hidden_by_auto:
+                self._hidden_by_auto = True
+                self.hide()
+
+    def set_enabled(self, on: bool):
+        on = bool(on)
+        cfg.set("dock.enabled", on)
+        self._hidden_by_auto = False
+        self.setVisible(on)
+        if on:
+            self._poll_running()
+            self._run_timer.start()
+            self._position()
+            self.apply_window_mode()
+        else:
+            self._run_timer.stop()
+            self._auto_timer.stop()
+        self.enabled_changed.emit(on)
+
+    # ---------------------------------------------------------------- 构建
+    def _system_icons(self) -> list[_DockIcon]:
+        items = cfg.get("dock.items") or {}
+        out: list[_DockIcon] = []
+        if items.get("start", True):
+            out.append(_DockIcon("开始菜单", _open_start_menu, kind="win_logo", sys_key="start"))
+        if items.get("recycle", True):
+            out.append(_DockIcon(
+                "回收站", _open_recycle,
+                src_pm=file_icon("::{645FF040-5081-101B-9F08-00AA002F954E}", size=128),
+                glyph=G.TRASH, color="#93a5bd", sys_key="recycle",
+            ))
+        if items.get("explorer", True):
+            out.append(_DockIcon(
+                "资源管理器", _open_explorer,
+                src_pm=file_icon("C:\\Windows\\explorer.exe", size=128),
+                glyph=G.FOLDER, exe="explorer.exe", sys_key="explorer",
+            ))
+        if items.get("control", True):
+            out.append(_DockIcon(
+                "控制面板", _open_control,
+                src_pm=file_icon("C:\\Windows\\System32\\control.exe", size=128),
+                glyph=G.SLIDERS, sys_key="control",
+            ))
+        return out
+
+    def _launch_action(self, path: str, exe, args, is_folder: bool):
+        def act():
+            if is_folder:
+                if os.path.isdir(path):
+                    os.startfile(path)  # noqa: S606
+                return
+            a = list(args) if isinstance(args, (list, tuple)) else (str(args).split() if args else [])
+            windows = self.ctx.windows
+            # QQ / TIM：点 Dock 图标要的是「选择账号登录」窗口。它们用 /background 开机自启后
+            # 会驻留在托盘（连窗口都没有），再启动一次主程序才会弹出账号选择，所以不能走
+            # 「找到窗口就切换、找不到就报错」的普通逻辑。
+            if windows.prefers_login_window(exe or path):
+                windows.open_login(path, exe)
+            else:
+                windows.open_or_focus(path, exe, a)
+        return act
+
+    def rebuild(self):
+        self.icons = self._system_icons()
+        if cfg.get("dock.show_apps", True):
+            for i, it in enumerate(cfg.get("launcher") or []):
+                path = expand(str(it.get("path") or ""))
+                if not path or not os.path.exists(path):
+                    continue
+                name = it.get("name") or os.path.basename(path)
+                is_folder = it.get("kind") == "folder" or os.path.isdir(path)
+                pm = file_icon(expand(str(it.get("icon") or "")) or path, size=128)
+                exe = it.get("exe") or (os.path.basename(path) if path.lower().endswith(".exe") else "")
+                self.icons.append(_DockIcon(
+                    name,
+                    self._launch_action(path, exe, it.get("args") or [], is_folder),
+                    src_pm=pm,
+                    glyph=G.FOLDER if is_folder else G.APPS,
+                    path=path,
+                    exe=exe,
+                    launcher_idx=i,
+                ))
+        self._render_icons()
+        self._reflow()
+        self._position()
+        on = self._enabled()
+        self.setVisible(on and not self._hidden_by_auto)
+        if on:
+            self._poll_running()
+            if not self._run_timer.isActive():
+                self._run_timer.start()
+            self.apply_window_mode()
+        else:
+            self._run_timer.stop()
+            self._auto_timer.stop()
+        self.update()
+
+    def _poll_running(self):
+        if not self._enabled() or not self._show_running_dot():
+            if self._running_exes:
+                self._running_exes = set()
+                self.update()
+            return
+        try:
+            wins = self.ctx.windows.list_windows()
+            self._running_exes = {(w.get("exe") or "").lower() for w in wins if w.get("exe")}
+            self.update()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _render_icons(self):
+        base = self._icon_size()
+        render_sz = max(96, round(base * max(1.5, self._max_scale()) * 1.35))
+        for di in self.icons:
+            pm = QtGui.QPixmap(render_sz, render_sz)
+            pm.fill(Qt.GlobalColor.transparent)
+            p = QtGui.QPainter(pm)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+            r = QtCore.QRectF(2, 2, render_sz - 4, render_sz - 4)
+            if di.kind == "win_logo":
+                _draw_win_logo(p, r)
+            elif di.src_pm is not None and not di.src_pm.isNull():
+                p.drawPixmap(r.toRect(), di.src_pm.scaled(
+                    render_sz - 4, render_sz - 4,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                ))
+            else:
+                p.setFont(icon_font(round(render_sz * 0.6)))
+                p.setPen(QtGui.QColor(di.color) if di.color else theme.text())
+                p.drawText(r, Qt.AlignmentFlag.AlignCenter, di.glyph or G.APPS)
+            p.end()
+            di.normal = pm
+            di.reflect = self._make_reflection(pm) if self._show_reflection() else None
+
+    def _make_reflection(self, pm: QtGui.QPixmap) -> QtGui.QPixmap:
+        w, h = pm.width(), pm.height()
+        rh = max(2, round(h * self.REFLECT))
+        flip = pm.transformed(QtGui.QTransform().scale(1, -1))
+        out = QtGui.QPixmap(w, rh)
+        out.fill(Qt.GlobalColor.transparent)
+        p = QtGui.QPainter(out)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        p.drawPixmap(QtCore.QRectF(0, 0, w, rh), flip, QtCore.QRectF(0, 0, w, rh))
+        p.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_DestinationIn)
+        grad = QtGui.QLinearGradient(0, 0, 0, rh)
+        grad.setColorAt(0.0, QtGui.QColor(255, 255, 255, 92))
+        grad.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
+        p.fillRect(QtCore.QRectF(0, 0, w, rh), grad)
+        p.end()
+        return out
+
+    # ---------------------------------------------------------------- 几何（防裁切透明画布 + 波浪推开）
+    def _headroom(self) -> int:
+        icon = self._icon_size()
+        return round(icon * max(0.2, self._max_scale() - 1.0)) + self.LABEL_H + 14
+
+    def _side_pad(self) -> int:
+        return max(36, round(self._icon_size() * (0.9 + 0.45 * self._max_scale())))
+
+    def _reflow(self):
+        icon = self._icon_size()
+        gap = self._icon_gap()
+        n = len(self.icons)
+        head = self._headroom()
+        side = self._side_pad()
+        refl = round(icon * self.REFLECT) if self._show_reflection() else 8
+        self._base_centers = []
+        if n == 0:
+            if self._is_vertical():
+                w, h = head + self.PAD * 2 + icon + refl, side * 2 + 80
+            else:
+                w, h = side * 2 + 80, head + self.PAD * 2 + icon + refl
+        elif self._is_vertical():
+            content_span = n * icon + (n - 1) * gap
+            w = head + self.PAD * 2 + icon + refl
+            h = side * 2 + self.PAD * 2 + content_span
+            y0 = side + self.PAD + icon / 2
+            for i in range(n):
+                self._base_centers.append(y0 + i * (icon + gap))
+        else:
+            content_span = n * icon + (n - 1) * gap
+            w = side * 2 + self.PAD * 2 + content_span
+            h = head + self.PAD * 2 + icon + refl
+            x0 = side + self.PAD + icon / 2
+            for i in range(n):
+                self._base_centers.append(x0 + i * (icon + gap))
+        self.setFixedSize(max(60, int(w)), max(60, int(h)))
+        self._recompute_wave()
+
+    def _position(self):
+        scr = QtGui.QGuiApplication.primaryScreen()
+        if not scr:
+            return
+        g = scr.availableGeometry()
+        edge = self._edge()
+        raw_off = cfg.get("dock.offset")
+        off = max(0.0, min(1.0, 0.5 if raw_off is None else float(raw_off)))
+        w, h = self.width(), self.height()
+        margin = self._edge_margin()
+        if edge == "bottom":
+            x = g.x() + (g.width() - w) * off
+            y = g.y() + g.height() - h - margin
+        elif edge == "left":
+            x = g.x() + margin
+            y = g.y() + (g.height() - h) * off
+        else:
+            x = g.x() + g.width() - w - margin
+            y = g.y() + (g.height() - h) * off
+        self.move(round(x), round(y))
+
+    # ---------------------------------------------------------------- 波浪放大算法
+    def _sigma(self) -> float:
+        return self._icon_size() * 1.48
+
+    def _scale_for(self, base_c: float, axis: float) -> float:
+        ms = self._max_scale()
+        if axis < 0 or self._mag <= 0.002 or ms <= 1.001:
+            return 1.0
+        d = base_c - axis
+        s = self._sigma()
+        wave = math.exp(-(d * d) / (2.0 * s * s))
+        return 1.0 + (ms - 1.0) * self._mag * wave
+
+    def _recompute_wave(self):
+        n = len(self.icons)
+        icon = self._icon_size()
+        gap = self._icon_gap()
+        show_refl = self._show_reflection()
+        refl = round(icon * self.REFLECT) if show_refl else 8
+        edge = self._edge()
+        if n == 0:
+            self._cur_centers = []
+            self._cur_scales = []
+            self._cur_rects = []
+            side = self._side_pad()
+            if edge == "bottom":
+                self._shelf_rect = QtCore.QRectF(side, self.height() - self.PAD - icon - refl, self.width() - side * 2, icon + refl)
+            elif edge == "left":
+                self._shelf_rect = QtCore.QRectF(self.PAD, side, icon + refl, self.height() - side * 2)
+            else:
+                self._shelf_rect = QtCore.QRectF(self.width() - self.PAD - icon - refl, side, icon + refl, self.height() - side * 2)
+            return
+
+        axis = self._smooth_axis if (self._smooth_axis >= 0 and self._mag > 0.002) else -1.0
+        scales = [self._scale_for(c, axis) for c in self._base_centers]
+
+        centers = list(self._base_centers)
+        if axis >= 0 and self._mag > 0.002:
+            offsets = [0.0] * n
+            for i in range(n):
+                extra_i = (scales[i] - 1.0) * icon * 0.52
+                for j in range(n):
+                    if j < i:
+                        offsets[j] -= extra_i * (0.55 ** abs(j - i))
+                    elif j > i:
+                        offsets[j] += extra_i * (0.55 ** abs(j - i))
+            shifted = [self._base_centers[i] + offsets[i] for i in range(n)]
+            min_gap = gap * 0.85
+            for i in range(1, n):
+                need = shifted[i - 1] + (scales[i - 1] + scales[i]) * icon * 0.5 + min_gap
+                if shifted[i] < need:
+                    diff = need - shifted[i]
+                    for k in range(i, n):
+                        shifted[k] += diff
+                    for k in range(n):
+                        shifted[k] -= diff * 0.5
+            centers = shifted
+
+        rects: list[QtCore.QRectF] = []
+        now_t = QtCore.QTime.currentTime().msecsSinceStartOfDay() / 1000.0
+        style = self._bg_style()
+        shelf_pad = 8.0 if style == "pill" else float(self.PAD)
+        if edge == "bottom":
+            base_bottom = self.height() - self.PAD - refl
+            for i, (cx, sc) in enumerate(zip(centers, scales)):
+                sz = icon * sc
+                bt = self.icons[i].bounce_t
+                jump = 0.0
+                if bt > 0:
+                    elapsed = max(0.0, now_t - bt)
+                    if elapsed < 0.45:
+                        jump = math.sin(elapsed / 0.45 * math.pi) * (icon * 0.24)
+                    else:
+                        self.icons[i].bounce_t = 0.0
+                lift = (sc - 1.0) * (icon * 0.10) + jump
+                rects.append(QtCore.QRectF(cx - sz / 2, base_bottom - sz - lift, sz, sz))
+            first_l = rects[0].left() - shelf_pad
+            last_r = rects[-1].right() + shelf_pad
+            if style == "pill":
+                top_y = base_bottom - icon - 8
+                sh_h = icon + (refl if show_refl else 0) + 14
+            else:
+                top_y = base_bottom - icon * 0.38
+                sh_h = icon * 0.38 + refl + self.PAD - 2
+            self._shelf_rect = QtCore.QRectF(first_l, top_y, last_r - first_l, sh_h)
+        elif edge == "left":
+            base_left = self.PAD + refl
+            for cy, sc in zip(centers, scales):
+                sz = icon * sc
+                lift = (sc - 1.0) * (icon * 0.08)
+                rects.append(QtCore.QRectF(base_left + lift, cy - sz / 2, sz, sz))
+            first_t = rects[0].top() - shelf_pad
+            last_b = rects[-1].bottom() + shelf_pad
+            self._shelf_rect = QtCore.QRectF(
+                2, first_t, base_left + icon * (0.95 if style == "pill" else 0.40), last_b - first_t,
+            )
+        else:
+            base_right = self.width() - self.PAD - refl
+            for cy, sc in zip(centers, scales):
+                sz = icon * sc
+                lift = (sc - 1.0) * (icon * 0.08)
+                rects.append(QtCore.QRectF(base_right - sz - lift, cy - sz / 2, sz, sz))
+            first_t = rects[0].top() - shelf_pad
+            last_b = rects[-1].bottom() + shelf_pad
+            sh_w = icon * (0.95 if style == "pill" else 0.40) + refl + self.PAD - 2
+            self._shelf_rect = QtCore.QRectF(self.width() - sh_w - 2, first_t, sh_w, last_b - first_t)
+
+        self._cur_centers = centers
+        self._cur_scales = scales
+        self._cur_rects = rects
+
+    # ---------------------------------------------------------------- 交互（含拖出删除 & 组内调序）
+    def _axis(self, pos: QtCore.QPointF) -> float:
+        return pos.y() if self._is_vertical() else pos.x()
+
+    def _hit_band(self) -> QtCore.QRectF:
+        if not self._cur_rects:
+            return self._shelf_rect
+        u = QtCore.QRectF(self._shelf_rect)
+        for r in self._cur_rects:
+            u = u.united(r)
+        return u.adjusted(-12, -10, 12, 10)
+
+    def _hit_icon(self, pos: QtCore.QPointF) -> int:
+        best = -1
+        best_d = 1e9
+        for i, r in enumerate(self._cur_rects):
+            if r.adjusted(-6, -8, 6, 12).contains(pos):
+                c = r.center().y() if self._is_vertical() else r.center().x()
+                d = abs(self._axis(pos) - c)
+                if d < best_d:
+                    best_d = d
+                    best = i
+        return best
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            idx = self._hit_icon(e.position())
+            self._press_idx = idx
+            self._press_pos = e.position()
+            self._dragging = False
+            self._dragging_out = False
+
+    def contextMenuEvent(self, e):
+        idx = self._hit_icon(QtCore.QPointF(e.pos()))
+        menu = QtWidgets.QMenu(self)
+        if 0 <= idx < len(self.icons) and self.icons[idx].launcher_idx >= 0:
+            di = self.icons[idx]
+            act_edit = menu.addAction("自定义图标与路径...")
+            act_del = menu.addAction("从 Dock 移除")
+            menu.addSeparator()
+            act_set = menu.addAction("Dock 栏设置...")
+            chosen = menu.exec(e.globalPos())
+            if chosen == act_edit:
+                self._edit_launcher_item(di.launcher_idx)
+            elif chosen == act_del:
+                self._remove_launcher_item(di.launcher_idx)
+            elif chosen == act_set:
+                self.settings_requested.emit()
+        else:
+            act_set = menu.addAction("Dock 栏设置...")
+            if menu.exec(e.globalPos()) == act_set:
+                self.settings_requested.emit()
+
+    def _edit_launcher_item(self, launcher_idx: int):
+        items = list(cfg.get("launcher") or [])
+        if not (0 <= launcher_idx < len(items)):
+            return
+        it = dict(items[launcher_idx])
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("自定义 Dock 图标")
+        dlg.setMinimumWidth(440)
+        lay = QtWidgets.QFormLayout(dlg)
+        lay.setSpacing(10)
+
+        ed_name = QtWidgets.QLineEdit(str(it.get("name") or ""))
+        ed_path = QtWidgets.QLineEdit(str(it.get("path") or ""))
+        ed_icon = QtWidgets.QLineEdit(str(it.get("icon") or ""))
+        ed_icon.setPlaceholderText("留空则自动使用目标程序/文件夹图标")
+
+        def _row_with_btn(edit: QtWidgets.QLineEdit, *btns):
+            w = QtWidgets.QWidget()
+            hl = QtWidgets.QHBoxLayout(w)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(6)
+            hl.addWidget(edit, 1)
+            for b in btns:
+                hl.addWidget(b)
+            return w
+
+        b_file = QtWidgets.QPushButton("文件...")
+        b_dir = QtWidgets.QPushButton("文件夹...")
+        b_file.clicked.connect(lambda: (
+            p := QtWidgets.QFileDialog.getOpenFileName(dlg, "选择程序或文件", ed_path.text())[0],
+            ed_path.setText(p) if p else None,
+        ))
+        b_dir.clicked.connect(lambda: (
+            p := QtWidgets.QFileDialog.getExistingDirectory(dlg, "选择文件夹", ed_path.text()),
+            ed_path.setText(p) if p else None,
+        ))
+
+        b_ico = QtWidgets.QPushButton("选择图标...")
+        b_clr = QtWidgets.QPushButton("默认")
+        b_ico.clicked.connect(lambda: (
+            p := QtWidgets.QFileDialog.getOpenFileName(
+                dlg, "选择图标或图片", ed_icon.text(),
+                "图标与图片 (*.ico *.png *.jpg *.jpeg *.webp *.exe);;所有文件 (*.*)",
+            )[0],
+            ed_icon.setText(p) if p else None,
+        ))
+        b_clr.clicked.connect(lambda: ed_icon.clear())
+
+        lay.addRow("名称：", ed_name)
+        lay.addRow("目标路径：", _row_with_btn(ed_path, b_file, b_dir))
+        lay.addRow("图标路径：", _row_with_btn(ed_icon, b_ico, b_clr))
+
+        bb = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        bb.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText("保存")
+        bb.button(QtWidgets.QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addRow(bb)
+
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            new_path = ed_path.text().strip()
+            if new_path:
+                it["path"] = new_path
+                it["kind"] = "folder" if os.path.isdir(expand(new_path)) else "app"
+                if new_path.lower().endswith(".exe"):
+                    it["exe"] = os.path.basename(new_path)
+            if ed_name.text().strip():
+                it["name"] = ed_name.text().strip()
+            new_icon = ed_icon.text().strip()
+            if new_icon:
+                it["icon"] = new_icon
+            else:
+                it.pop("icon", None)
+            items[launcher_idx] = it
+            cfg.set("launcher", items)
+            self.rebuild()
+            pg = self.ctx.pages.get("launch")
+            if pg and pg.inner is not None:
+                pg.inner.build_launcher()
+
+    def _finish_drag_ghost(self):
+        if self._drag_ghost is not None:
+            self._drag_ghost.close()
+            self._drag_ghost.deleteLater()
+            self._drag_ghost = None
+
+    def _reorder_launcher_step(self, dragged_idx: int, pos: QtCore.QPointF):
+        """组内横向/纵向拖动时调整自定义应用顺序。"""
+        if not (0 <= dragged_idx < len(self.icons)):
+            return
+        di = self.icons[dragged_idx]
+        if di.launcher_idx < 0:
+            return
+        ax = self._axis(pos)
+        for j, other in enumerate(self.icons):
+            if j == dragged_idx or other.launcher_idx < 0:
+                continue
+            oc = self._base_centers[j]
+            if (j > dragged_idx and ax > oc + 4) or (j < dragged_idx and ax < oc - 4):
+                items = list(cfg.get("launcher") or [])
+                if 0 <= di.launcher_idx < len(items) and 0 <= other.launcher_idx < len(items):
+                    items[di.launcher_idx], items[other.launcher_idx] = items[other.launcher_idx], items[di.launcher_idx]
+                    cfg.set("launcher", items)
+                    self._press_idx = j
+                    self.rebuild()
+                    pg = self.ctx.pages.get("launch")
+                    if pg and pg.inner is not None:
+                        pg.inner.build_launcher()
+                    break
+
+    def mouseMoveEvent(self, e):
+        pos = e.position()
+        if (e.buttons() & Qt.MouseButton.LeftButton) and self._press_idx >= 0:
+            if not self._dragging and (pos - self._press_pos).manhattanLength() >= 10:
+                self._dragging = True
+                di = self.icons[self._press_idx]
+                self._finish_drag_ghost()
+                self._drag_ghost = _DragGhost(di.normal, di.name)
+                self._drag_ghost.show()
+            if self._dragging and self._drag_ghost is not None:
+                self._drag_ghost.move_center(e.globalPosition().toPoint())
+                safe_band = self._hit_band().adjusted(-26, -34, 26, 34)
+                out = not safe_band.contains(pos)
+                self._dragging_out = out
+                self._drag_ghost.set_remove_mode(out)
+                if not out:
+                    self._reorder_launcher_step(self._press_idx, pos)
+                self.update()
+                return
+
+        in_band = self._hit_band().contains(pos)
+        self._inside_band = in_band
+        if in_band:
+            self._mouse_axis = self._axis(pos)
+            if self._smooth_axis < 0:
+                self._smooth_axis = self._mouse_axis
+            self._mag_target = 1.0
+            self._hover_idx = self._hit_icon(pos)
+        else:
+            self._mag_target = 0.0
+            self._hover_idx = -1
+        if not self._t.isActive():
+            self._t.start()
+
+    def leaveEvent(self, e):
+        if self._dragging:
+            return
+        self._inside_band = False
+        self._mag_target = 0.0
+        self._hover_idx = -1
+        if not self._t.isActive():
+            self._t.start()
+
+    def _tick(self):
+        changed = False
+        if self._mouse_axis >= 0 and abs(self._mouse_axis - self._smooth_axis) > 0.25:
+            self._smooth_axis += (self._mouse_axis - self._smooth_axis) * 0.28
+            changed = True
+        elif self._mouse_axis >= 0:
+            self._smooth_axis = self._mouse_axis
+
+        if abs(self._mag_target - self._mag) > 0.004:
+            rate = 0.24 if self._mag_target > self._mag else 0.16
+            self._mag += (self._mag_target - self._mag) * rate
+            changed = True
+        else:
+            self._mag = self._mag_target
+
+        if any(di.bounce_t > 0 for di in self.icons):
+            changed = True
+
+        self._recompute_wave()
+        self.update()
+        if not changed and abs(self._mag_target - self._mag) <= 0.004:
+            if self._mag_target == 0.0:
+                self._mag = 0.0
+                self._smooth_axis = -1.0
+                self._mouse_axis = -1.0
+                self._recompute_wave()
+                self.update()
+            self._t.stop()
+
+    def _remove_dock_index(self, idx: int):
+        if not (0 <= idx < len(self.icons)):
+            return
+        di = self.icons[idx]
+        if di.launcher_idx >= 0:
+            items = list(cfg.get("launcher") or [])
+            if 0 <= di.launcher_idx < len(items):
+                items.pop(di.launcher_idx)
+                cfg.set("launcher", items)
+                self.rebuild()
+                pg = self.ctx.pages.get("launch")
+                if pg and pg.inner is not None:
+                    pg.inner.build_launcher()
+        elif di.sys_key:
+            cur = dict(cfg.get("dock.items") or {})
+            cur[di.sys_key] = False
+            cfg.set("dock.items", cur)
+            self.rebuild()
+        self.items_changed.emit()
+
+    def mouseReleaseEvent(self, e):
+        if self._dragging:
+            idx = self._press_idx
+            do_remove = self._dragging_out
+            self._press_idx = -1
+            self._dragging = False
+            self._dragging_out = False
+            self._finish_drag_ghost()
+            if do_remove:
+                self._remove_dock_index(idx)
+            self.update()
+            return
+
+        self._press_idx = -1
+        pos = e.position()
+        idx = self._hit_icon(pos)
+        if e.button() == Qt.MouseButton.RightButton:
+            self._show_menu(idx, e.globalPosition().toPoint())
+            return
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        if 0 <= idx < len(self.icons):
+            self.icons[idx].bounce_t = QtCore.QTime.currentTime().msecsSinceStartOfDay() / 1000.0
+            if not self._t.isActive():
+                self._t.start()
+            try:
+                self.icons[idx].action()
+            except Exception:  # noqa: BLE001
+                pass
+            QtCore.QTimer.singleShot(80, self._sync_bottom_z)
+
+    def _show_menu(self, idx: int, gpos: QtCore.QPoint):
+        m = styled_menu(self)
+        if 0 <= idx < len(self.icons):
+            di = self.icons[idx]
+            m.addAction(f"打开 {di.name}").triggered.connect(di.action)
+            if di.launcher_idx >= 0:
+                m.addAction("从 Dock / 快速启动移除").triggered.connect(lambda _=False, i=idx: self._remove_dock_index(i))
+            elif di.sys_key:
+                m.addAction("在 Dock 中隐藏此图标").triggered.connect(lambda _=False, i=idx: self._remove_dock_index(i))
+            m.addSeparator()
+
+        zm_menu = m.addMenu("窗口层级")
+        cur_zm = self._z_mode()
+        for k, label in (("normal", "普通窗口（不总在最前）"), ("bottom", "贴近桌面底层"), ("top", "始终置顶")):
+            a = zm_menu.addAction(("✓  " if cur_zm == k else "    ") + label)
+            a.triggered.connect(lambda _=False, mode=k: (cfg.set("dock.z_mode", mode), cfg.set("dock.always_on_top", mode == "top"), self.apply_window_mode()))
+
+        a_hide = m.addAction("靠近边缘自动隐藏")
+        a_hide.setCheckable(True)
+        a_hide.setChecked(self._auto_hide())
+        a_hide.triggered.connect(lambda on: (cfg.set("dock.auto_hide", bool(on)), self.apply_window_mode()))
+
+        m.addAction("Dock 栏外观与设置…").triggered.connect(self.settings_requested.emit)
+        m.addAction("管理快速启动应用…").triggered.connect(
+            lambda: (self.ctx.island.expand("launch"), self.ctx.island.raise_()) if self.ctx.island else None
+        )
+        m.addSeparator()
+        m.addAction("关闭 Dock 栏").triggered.connect(lambda: self.set_enabled(False))
+        m.popup(gpos)
+
+    # ---------------------------------------------------------------- 拖入添加应用（支持插入定位）
+    @staticmethod
+    def _drop_paths(mime: QtCore.QMimeData) -> list[str]:
+        if not mime or not mime.hasUrls():
+            return []
+        return [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
+
+    def _compute_drop_slot(self, pos: QtCore.QPointF) -> int:
+        ax = self._axis(pos)
+        # 在 launcher 区域内找插入序号
+        launcher_positions = [(i, self._base_centers[i], self.icons[i].launcher_idx)
+                              for i in range(len(self.icons)) if self.icons[i].launcher_idx >= 0]
+        if not launcher_positions:
+            return len(cfg.get("launcher") or [])
+        for _idx, c, lidx in launcher_positions:
+            if ax < c:
+                return lidx
+        return len(cfg.get("launcher") or [])
+
+    def dragEnterEvent(self, e):
+        if self._drop_paths(e.mimeData()):
+            self._drop_active = True
+            self._drop_insert_slot = self._compute_drop_slot(e.position())
+            self.update()
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        if self._drop_paths(e.mimeData()):
+            self._drop_insert_slot = self._compute_drop_slot(e.position())
+            self.update()
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragLeaveEvent(self, e):
+        self._drop_active = False
+        self._drop_insert_slot = -1
+        self.update()
+
+    def dropEvent(self, e):
+        paths = self._drop_paths(e.mimeData())
+        slot = self._drop_insert_slot
+        self._drop_active = False
+        self._drop_insert_slot = -1
+        if not paths:
+            self.update()
+            e.ignore()
+            return
+        items = list(cfg.get("launcher") or [])
+        existing = {os.path.normcase(os.path.normpath(expand(str(it.get("path") or "")))) for it in items}
+        new_entries = []
+        for p in paths:
+            if not p or not os.path.exists(p):
+                continue
+            norm = os.path.normcase(os.path.normpath(p))
+            if norm in existing:
+                continue
+            new_entries.append(make_launch_entry(p))
+            existing.add(norm)
+        if new_entries:
+            ins = len(items) if slot < 0 or slot > len(items) else slot
+            items[ins:ins] = new_entries
+            cfg.set("launcher", items)
+            if not cfg.get("dock.show_apps", True):
+                cfg.set("dock.show_apps", True)
+            self.rebuild()
+            pg = self.ctx.pages.get("launch")
+            if pg and pg.inner is not None:
+                pg.inner.build_launcher()
+            self.items_changed.emit()
+        else:
+            self.update()
+        e.acceptProposedAction()
+
+    # ---------------------------------------------------------------- 绘制（5种背景样式 + 0~100% 透明度）
+    def _paint_shelf(self, p: QtGui.QPainter, shelf: QtCore.QRectF, edge: str):
+        style = self._bg_style()
+        op = self._bg_opacity()
+        if style == "none" or op <= 0.004:
+            return
+        rad = self._corner_radius()
+        if style == "pill":
+            rad = min(shelf.width(), shelf.height()) / 2
+        border_a = round((65 if theme.dark else 190) * op) if self._show_border() else 0
+
+        if style == "shelf" and edge == "bottom":
+            # Nexus 3D 透视玻璃台面
+            tilt = min(14.0, shelf.width() * 0.04)
+            poly = QtGui.QPainterPath()
+            poly.moveTo(shelf.left() + tilt, shelf.top())
+            poly.lineTo(shelf.right() - tilt, shelf.top())
+            poly.lineTo(shelf.right(), shelf.bottom() - 2)
+            poly.lineTo(shelf.left(), shelf.bottom() - 2)
+            poly.closeSubpath()
+            g = QtGui.QLinearGradient(shelf.topLeft(), shelf.bottomLeft())
+            if theme.dark:
+                g.setColorAt(0.0, QtGui.QColor(48, 56, 76, round(185 * op)))
+                g.setColorAt(1.0, QtGui.QColor(18, 22, 32, round(225 * op)))
+            else:
+                g.setColorAt(0.0, QtGui.QColor(255, 255, 255, round(190 * op)))
+                g.setColorAt(1.0, QtGui.QColor(218, 228, 244, round(220 * op)))
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, border_a), 1.0) if border_a else Qt.PenStyle.NoPen)
+            p.setBrush(g)
+            p.drawPath(poly)
+            if border_a:
+                p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, round(80 * op)), 1.2))
+                p.drawLine(QtCore.QPointF(shelf.left() + 2, shelf.bottom() - 2),
+                           QtCore.QPointF(shelf.right() - 2, shelf.bottom() - 2))
+            return
+
+        if style == "solid":
+            bg = QtGui.QColor(24, 28, 38, round(240 * op)) if theme.dark else QtGui.QColor(248, 250, 254, round(242 * op))
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, border_a), 1.0) if border_a else Qt.PenStyle.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(shelf, rad, rad)
+            return
+
+        # "glass"（默认毛玻璃）与 "pill"（悬浮胶囊）
+        sg = QtGui.QLinearGradient(shelf.topLeft(), shelf.bottomLeft())
+        if theme.dark:
+            sg.setColorAt(0.0, QtGui.QColor(34, 40, 56, round(185 * op)))
+            sg.setColorAt(0.4, QtGui.QColor(22, 26, 38, round(210 * op)))
+            sg.setColorAt(1.0, QtGui.QColor(14, 17, 26, round(225 * op)))
+        else:
+            sg.setColorAt(0.0, QtGui.QColor(255, 255, 255, round(195 * op)))
+            sg.setColorAt(0.4, QtGui.QColor(242, 246, 252, round(215 * op)))
+            sg.setColorAt(1.0, QtGui.QColor(224, 232, 245, round(228 * op)))
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, border_a), 1.0) if border_a else Qt.PenStyle.NoPen)
+        p.setBrush(sg)
+        p.drawRoundedRect(shelf, rad, rad)
+
+        if edge == "bottom" and border_a:
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, round((52 if theme.dark else 120) * op)), 1.0))
+            inset = max(8.0, rad * 0.7)
+            p.drawLine(
+                QtCore.QPointF(shelf.x() + inset, shelf.y() + 1.0),
+                QtCore.QPointF(shelf.right() - inset, shelf.y() + 1.0),
+            )
+
+    def paintEvent(self, e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        if not self._shelf_rect.isEmpty():
+            edge = self._edge()
+            self._paint_shelf(p, self._shelf_rect, edge)
+        if not self.icons:
+            if self._drop_active and not self._shelf_rect.isEmpty():
+                p.setPen(QtGui.QPen(theme.on_color(), 2, Qt.PenStyle.DashLine))
+                p.drawRoundedRect(self._shelf_rect, 12, 12)
+            return
+
+        icon = self._icon_size()
+        edge = self._edge()
+        show_refl = self._show_reflection()
+        refl = round(icon * self.REFLECT) if show_refl else 0
+
+        # 拖入外部文件时绘制提示边框
+        if self._drop_active:
+            p.setPen(QtGui.QPen(theme.on_color(), 2, Qt.PenStyle.DashLine))
+            fill = QtGui.QColor(theme.on_color())
+            fill.setAlpha(36)
+            p.setBrush(fill)
+            p.drawRoundedRect(self._shelf_rect.adjusted(-4, -4, 4, 4), 14, 14)
+
+        order = sorted(range(len(self.icons)), key=lambda i: self._cur_scales[i])
+        for i in order:
+            di = self.icons[i]
+            dr = self._cur_rects[i]
+            if di.normal is None:
+                continue
+            dim = 0.25 if (self._dragging and i == self._press_idx and self._dragging_out) else 1.0
+            p.setOpacity(dim)
+
+            if show_refl and di.reflect is not None:
+                rw = dr.width()
+                rh_scaled = max(4.0, refl * (0.85 + 0.15 * self._cur_scales[i]))
+                if edge == "bottom":
+                    p.drawPixmap(QtCore.QRectF(dr.x(), dr.bottom() + 2, rw, rh_scaled).toRect(), di.reflect)
+                elif edge == "left":
+                    p.drawPixmap(QtCore.QRectF(dr.x() - rh_scaled - 2, dr.y(), rh_scaled, dr.height()).toRect(), di.reflect)
+                else:
+                    p.drawPixmap(QtCore.QRectF(dr.right() + 2, dr.y(), rh_scaled, dr.height()).toRect(), di.reflect)
+
+            p.drawPixmap(dr.toRect(), di.normal)
+            p.setOpacity(1.0)
+
+            if self._show_running_dot() and di.exe and di.exe in self._running_exes:
+                if edge == "bottom":
+                    dot_c = QtCore.QPointF(dr.center().x(), self._shelf_rect.bottom() - 5)
+                elif edge == "left":
+                    dot_c = QtCore.QPointF(self._shelf_rect.x() + 5, dr.center().y())
+                else:
+                    dot_c = QtCore.QPointF(self._shelf_rect.right() - 5, dr.center().y())
+                p.setPen(Qt.PenStyle.NoPen)
+                # 指示点统一用白色；浅色壁纸/浅色 Dock 上加一圈很淡的深色外晕，避免白点糊掉
+                p.setBrush(QtGui.QColor(0, 0, 0, 70 if theme.dark else 110))
+                p.drawEllipse(dot_c, 3.5, 3.5)
+                p.setBrush(QtGui.QColor("#ffffff"))
+                p.drawEllipse(dot_c, 2.3, 2.3)
+
+        # 悬停应用名称气泡
+        if (self._show_label() and not self._dragging and 0 <= self._hover_idx < len(self.icons)
+                and self._mag > 0.25):
+            di = self.icons[self._hover_idx]
+            dr = self._cur_rects[self._hover_idx]
+            f = ui_font(12, W.DemiBold)
+            fm = QtGui.QFontMetrics(f)
+            tw = fm.horizontalAdvance(di.name) + 20
+            th = 24
+            if edge == "bottom":
+                bx = max(4.0, min(self.width() - tw - 4.0, dr.center().x() - tw / 2))
+                by = max(2.0, dr.top() - th - 8)
+            elif edge == "left":
+                bx = min(self.width() - tw - 4.0, dr.right() + 10)
+                by = max(4.0, min(self.height() - th - 4.0, dr.center().y() - th / 2))
+            else:
+                bx = max(4.0, dr.left() - tw - 10)
+                by = max(4.0, min(self.height() - th - 4.0, dr.center().y() - th / 2))
+            pill = QtCore.QRectF(bx, by, tw, th)
+            alpha = min(1.0, self._mag)
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, round(55 * alpha)), 1.0))
+            p.setBrush(QtGui.QColor(18, 22, 32, round(220 * alpha)))
+            p.drawRoundedRect(pill, th / 2, th / 2)
+            p.setFont(f)
+            p.setPen(QtGui.QColor(248, 250, 252, round(245 * alpha)))
+            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, di.name)

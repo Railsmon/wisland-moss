@@ -1,0 +1,1532 @@
+# -*- coding: utf-8 -*-
+"""可视化设置中心（参考现代桌面设置界面，替代直接编辑 JSON）。"""
+from __future__ import annotations
+
+import os
+from typing import Callable
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from ..core.config import CONFIG_PATH, DATA_DIR, cfg
+from ..core.mem import trim_working_set
+from .compact import draw_battery_ring, draw_tomato
+from .theme import THEME_NAMES, UI_FONT, G, W, icon_font, ui_font
+
+Qt = QtCore.Qt
+
+_BG_SIDEBAR = "#eff1f5"
+_BG_CONTENT = "#f7f8fb"
+_BG_CARD = "#ffffff"
+_BORDER = "#e5e7eb"
+_TEXT1 = "#111827"
+_TEXT2 = "#6b7280"
+_TEXT3 = "#9ca3af"
+_ACCENT = "#2563eb"
+_GREEN = "#22c55e"
+
+
+def _card_frame() -> QtWidgets.QFrame:
+    f = QtWidgets.QFrame()
+    f.setObjectName("scard")
+    f.setStyleSheet(f"#scard{{background:{_BG_CARD};border:1px solid {_BORDER};border-radius:12px}}")
+    return f
+
+
+def _sep() -> QtWidgets.QFrame:
+    line = QtWidgets.QFrame()
+    line.setFixedHeight(1)
+    line.setStyleSheet(f"background:{_BORDER};border:none")
+    return line
+
+
+def _section_label(text: str) -> QtWidgets.QLabel:
+    lbl = QtWidgets.QLabel(text)
+    lbl.setFont(ui_font(12, W.Medium))
+    lbl.setStyleSheet(f"color:{_TEXT2};background:transparent;padding-left:2px")
+    return lbl
+
+
+class ToggleSwitch(QtWidgets.QWidget):
+    toggled = QtCore.Signal(bool)
+
+    def __init__(self, checked: bool = False, parent=None):
+        super().__init__(parent)
+        self._checked = bool(checked)
+        self.setFixedSize(44, 24)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def isChecked(self) -> bool:
+        return self._checked
+
+    def setChecked(self, on: bool):
+        on = bool(on)
+        if on != self._checked:
+            self._checked = on
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
+            self._checked = not self._checked
+            self.update()
+            self.toggled.emit(self._checked)
+
+    def paintEvent(self, e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        r = QtCore.QRectF(self.rect())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QColor(_GREEN if self._checked else "#d1d5db"))
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        d = r.height() - 4
+        x = r.right() - d - 2 if self._checked else r.x() + 2
+        p.setBrush(QtGui.QColor("#ffffff"))
+        p.drawEllipse(QtCore.QRectF(x, r.y() + 2, d, d))
+
+
+class SegGroup(QtWidgets.QWidget):
+    changed = QtCore.Signal(str)
+
+    def __init__(self, items: list[tuple[str, str]], current: str = "", parent=None):
+        super().__init__(parent)
+        self.items = items
+        self.current = current or (items[0][0] if items else "")
+        self.setFixedHeight(32)
+        self.setObjectName("segGroup")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._btns: dict[str, QtWidgets.QPushButton] = {}
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(3, 3, 3, 3)
+        lay.setSpacing(2)
+        self.setStyleSheet("#segGroup{background:#e7ebf2;border:1px solid #d7dce6;border-radius:9px}")
+        for k, label in items:
+            b = QtWidgets.QPushButton(label)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFixedHeight(26)
+            b.setFont(ui_font(12, W.Medium))
+            b.clicked.connect(lambda _=False, key=k: self.set_current(key, emit=True))
+            lay.addWidget(b)
+            self._btns[k] = b
+        self._refresh()
+
+    def set_current(self, key: str, emit: bool = False):
+        if key not in self._btns:
+            return
+        self.current = key
+        self._refresh()
+        if emit:
+            self.changed.emit(key)
+
+    def _refresh(self):
+        for k, b in self._btns.items():
+            on = k == self.current
+            b.setStyleSheet(
+                f"QPushButton{{background:{'#ffffff' if on else 'transparent'};"
+                f"color:{_TEXT1 if on else _TEXT2};"
+                f"border:{'1px solid #cfd6e2' if on else 'none'};"
+                f"font-weight:{'600' if on else '400'};border-radius:7px;padding:0 12px}}"
+                f"QPushButton:hover{{color:{_TEXT1}}}"
+            )
+
+
+class Stepper(QtWidgets.QWidget):
+    changed = QtCore.Signal(int)
+
+    def __init__(self, value: int, lo: int, hi: int, step: int = 1, suffix: str = "", parent=None):
+        super().__init__(parent)
+        self.value = int(value)
+        self.lo, self.hi, self.step = lo, hi, step
+        self.suffix = suffix
+        self.setFixedHeight(30)
+        btn_style = (
+            f"QPushButton{{background:#f3f4f6;border:1px solid {_BORDER};border-radius:14px;"
+            f"color:{_TEXT1};font-weight:600}}"
+            f"QPushButton:hover{{background:#e5e7eb}}"
+        )
+        b_dec = QtWidgets.QPushButton("−")
+        b_inc = QtWidgets.QPushButton("+")
+        for b in (b_dec, b_inc):
+            b.setFixedSize(28, 28)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(btn_style)
+
+        box = QtWidgets.QWidget()
+        box.setObjectName("stepperBox")
+        box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        box.setMinimumWidth(84)
+        box.setFixedHeight(28)
+        box.setStyleSheet(
+            f"#stepperBox{{background:#f3f4f6;border:1px solid {_BORDER};border-radius:8px}}"
+        )
+        box_lay = QtWidgets.QHBoxLayout(box)
+        box_lay.setContentsMargins(8, 0, 8, 0)
+        box_lay.setSpacing(3)
+
+        self.edit = QtWidgets.QLineEdit()
+        self.edit.setAlignment(Qt.AlignmentFlag.AlignCenter if not suffix else Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.edit.setFont(ui_font(12.5, W.Medium, num=True))
+        self.edit.setValidator(QtGui.QIntValidator(min(0, lo), max(hi, 999999), self))
+        self.edit.setFrame(False)
+        self.edit.setStyleSheet(f"QLineEdit{{background:transparent;border:none;color:{_TEXT1};padding:0}}")
+        self.edit.setMinimumWidth(36)
+        self.edit.editingFinished.connect(self._commit_edit)
+        self.edit.returnPressed.connect(self.edit.clearFocus)
+        box_lay.addWidget(self.edit, 1)
+
+        if suffix:
+            suf = QtWidgets.QLabel(suffix)
+            suf.setFont(ui_font(11.5, W.Medium))
+            suf.setStyleSheet(f"color:{_TEXT2};background:transparent;border:none")
+            box_lay.addWidget(suf)
+
+        b_dec.clicked.connect(lambda: self._bump(-self.step))
+        b_inc.clicked.connect(lambda: self._bump(self.step))
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        lay.addWidget(b_dec)
+        lay.addWidget(box)
+        lay.addWidget(b_inc)
+        self._update_text()
+
+    def _bump(self, delta: int):
+        nv = max(self.lo, min(self.hi, self.value + delta))
+        if nv != self.value:
+            self.value = nv
+            self._update_text()
+            self.changed.emit(self.value)
+
+    def _commit_edit(self):
+        txt = self.edit.text().strip()
+        try:
+            raw = int(txt)
+        except ValueError:
+            self._update_text()
+            return
+        nv = max(self.lo, min(self.hi, raw))
+        changed = nv != self.value
+        self.value = nv
+        self._update_text()
+        if changed:
+            self.changed.emit(self.value)
+
+    def _update_text(self):
+        self.edit.setText(str(self.value))
+
+
+def _setting_row(title: str, control: QtWidgets.QWidget, sub: str = "") -> QtWidgets.QWidget:
+    w = QtWidgets.QWidget()
+    w.setStyleSheet("background:transparent")
+    t = QtWidgets.QLabel(title)
+    t.setFont(ui_font(13.5, W.Medium))
+    t.setStyleSheet(f"color:{_TEXT1};background:transparent")
+    left = QtWidgets.QVBoxLayout()
+    left.setContentsMargins(0, 0, 0, 0)
+    left.setSpacing(2)
+    left.addWidget(t)
+    if sub:
+        s = QtWidgets.QLabel(sub)
+        s.setFont(ui_font(11.5))
+        s.setStyleSheet(f"color:{_TEXT2};background:transparent")
+        s.setWordWrap(True)
+        left.addWidget(s)
+    lay = QtWidgets.QHBoxLayout(w)
+    lay.setContentsMargins(16, 12, 16, 12)
+    lay.setSpacing(12)
+    lay.addLayout(left, 1)
+    lay.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+    return w
+
+
+def _build_card(rows: list[QtWidgets.QWidget]) -> QtWidgets.QFrame:
+    card = _card_frame()
+    lay = QtWidgets.QVBoxLayout(card)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(0)
+    for i, row in enumerate(rows):
+        if i > 0:
+            lay.addWidget(_sep())
+        lay.addWidget(row)
+    return card
+
+
+def _detect_app_path(kind: str) -> str:
+    """自动识别常见应用的安装路径（QQ / 微信 / 邮件客户端）。
+    依次尝试：注册表 -> 常见安装目录 -> 正在运行的进程（psutil）。返回空串表示未找到。"""
+    import winreg
+
+    if kind == "qq":
+        regs = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Tencent\QQNT", ("InstallDir", "ExePath", "Path")),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Tencent\QQNT", ("InstallDir", "ExePath", "Path")),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Tencent\QQNT", ("InstallDir", "ExePath", "Path")),
+        ]
+        exes = ("QQ.exe",)
+        paths = (
+            r"C:\Program Files\Tencent\QQNT\QQ.exe",
+            r"C:\Program Files (x86)\Tencent\QQ\Bin\QQ.exe",
+            r"%LOCALAPPDATA%\Programs\QQ\QQ.exe",
+        )
+    elif kind == "wechat":
+        regs = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Tencent\WeChat", ("InstallPath", "InstallDir")),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Tencent\WeChat", ("InstallPath", "InstallDir")),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Tencent\WeChat", ("InstallPath", "InstallDir")),
+        ]
+        exes = ("Weixin.exe", "WeChat.exe")
+        paths = (
+            r"C:\Program Files\Tencent\Weixin\Weixin.exe",
+            r"C:\Program Files (x86)\Tencent\WeChat\WeChat.exe",
+            r"C:\Program Files\Tencent\WeChat\WeChat.exe",
+            r"%LOCALAPPDATA%\Programs\WeChat\WeChat.exe",
+        )
+    elif kind == "mail":
+        regs = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Clients\Mail\Mozilla Thunderbird", ("",)),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Clients\Mail\Mozilla Thunderbird", ("",)),
+        ]
+        exes = ("thunderbird.exe",)
+        paths = (
+            r"C:\Program Files\Mozilla Thunderbird\thunderbird.exe",
+            r"C:\Program Files (x86)\Mozilla Thunderbird\thunderbird.exe",
+        )
+    else:
+        return ""
+
+    def _isfile(p: str) -> bool:
+        try:
+            return os.path.isfile(os.path.expandvars(p))
+        except Exception:  # noqa: BLE001
+            return False
+
+    # 1) 注册表
+    for root, key, vals in regs:
+        try:
+            with winreg.OpenKey(root, key) as k:
+                for v in vals:
+                    try:
+                        val = winreg.QueryValueEx(k, v)[0] if v else None
+                    except OSError:
+                        val = None
+                    if not val:
+                        continue
+                    d = os.path.expandvars(str(val).strip().strip('"'))
+                    if d.lower().endswith(".exe") and _isfile(d):
+                        return d
+                    for e in exes:
+                        cand = os.path.join(d, e)
+                        if _isfile(cand):
+                            return cand
+        except OSError:
+            pass
+
+    # 2) 常见安装路径
+    for p in paths:
+        if _isfile(p):
+            return os.path.expandvars(p)
+
+    # 3) 运行中的进程
+    try:
+        import psutil
+        target = {e.lower() for e in exes}
+        for proc in psutil.process_iter(["name", "exe"]):
+            try:
+                info = proc.info
+                if (info.get("name") or "").lower() in target and info.get("exe") and _isfile(info["exe"]):
+                    return info["exe"]
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+class IslandPreviewBanner(QtWidgets.QWidget):
+    """图四同款「岛上显示」预览胶囊：直观展示收起态启用的状态组件。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(92)
+
+    def paintEvent(self, e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        r = QtCore.QRectF(self.rect())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QColor("#0f172a"))
+        p.drawRoundedRect(r, 12, 12)
+
+        items = [
+            ("time", True),
+            ("weather", bool(cfg.get("island.show_weather", True))),
+            ("wireless", bool(cfg.get("island.show_wireless", True))),
+            ("pc", bool(cfg.get("island.show_pc_battery", True))),
+            ("pomo", bool(cfg.get("island.show_pomodoro", True))),
+        ]
+        show_time = bool(cfg.get("island.show_time", True))
+        pill_w = 56 + (54 if show_time else 0) + (54 if items[1][1] else 0) + (56 if items[2][1] else 0) + (
+            48 if items[3][1] else 0) + (62 if items[4][1] else 0)
+        pill_w = max(140.0, min(r.width() - 32, pill_w))
+        pr = QtCore.QRectF((r.width() - pill_w) / 2, 12, pill_w, 34)
+        p.setBrush(QtGui.QColor("#1e293b"))
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 40), 1))
+        p.drawRoundedRect(pr, 17, 17)
+
+        x = pr.x() + 14
+        cy = pr.center().y()
+        if show_time:
+            p.setFont(ui_font(13, W.Bold, num=True))
+            p.setPen(QtGui.QColor("#f8fafc"))
+            p.drawText(QtCore.QRectF(x, pr.y(), 46, pr.height()), Qt.AlignmentFlag.AlignVCenter, "22:50")
+            x += 50
+        if items[1][1]:
+            p.setFont(icon_font(12))
+            p.setPen(QtGui.QColor("#fde047"))
+            p.drawText(QtCore.QRectF(x, pr.y(), 16, pr.height()), Qt.AlignmentFlag.AlignCenter, G.SUN)
+            p.setFont(ui_font(12, W.Medium, num=True))
+            p.setPen(QtGui.QColor("#e2e8f0"))
+            p.drawText(QtCore.QRectF(x + 18, pr.y(), 28, pr.height()), Qt.AlignmentFlag.AlignVCenter, "14°")
+            x += 50
+        if items[2][1]:
+            draw_battery_ring(p, QtCore.QRectF(x, cy - 10, 20, 20), 41, G.HEADSET)
+            p.setFont(ui_font(11, W.DemiBold, num=True))
+            p.setPen(QtGui.QColor("#facc15"))
+            p.drawText(QtCore.QRectF(x + 22, pr.y(), 28, pr.height()), Qt.AlignmentFlag.AlignVCenter, "41%")
+            x += 54
+        if items[3][1]:
+            draw_battery_ring(p, QtCore.QRectF(x, cy - 10, 20, 20), 88, G.BATTERY, charging=True)
+            p.setFont(ui_font(11, W.DemiBold, num=True))
+            p.setPen(QtGui.QColor("#35c98e"))
+            p.drawText(QtCore.QRectF(x + 22, pr.y(), 28, pr.height()), Qt.AlignmentFlag.AlignVCenter, "88%")
+            x += 50
+        if items[4][1]:
+            draw_tomato(p, x + 7, cy, 6.5)
+            p.setFont(ui_font(11.5, W.DemiBold, num=True))
+            p.setPen(QtGui.QColor("#f87171"))
+            p.drawText(QtCore.QRectF(x + 17, pr.y(), 42, pr.height()), Qt.AlignmentFlag.AlignVCenter, "25:00")
+
+        p.setFont(ui_font(11))
+        p.setPen(QtGui.QColor("#94a3b8"))
+        p.drawText(QtCore.QRectF(r.x(), pr.bottom() + 8, r.width(), 22), Qt.AlignmentFlag.AlignCenter,
+                   "上方胶囊实时预览收起态显示的组件；左右停靠时将自动转为竖向紧凑排列")
+
+
+class SettingsWindow(QtWidgets.QWidget):
+    """可视化的 Wisland 设置中心（按需创建，关闭时销毁释放内存）。"""
+    closed = QtCore.Signal()
+
+    def __init__(self, ctx, callbacks: dict[str, Callable]):
+        super().__init__(None)
+        self.ctx = ctx
+        self.cb = callbacks
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle("灵动moss 设置")
+        from .icon import app_icon
+        self.setWindowIcon(app_icon())
+        self.resize(940, 640)
+        self.setMinimumSize(840, 560)
+        self.setStyleSheet(f"QWidget{{font-family:'{UI_FONT}';color:{_TEXT1}}}")
+
+        # ---- 左侧导航 ----
+        sidebar = QtWidgets.QWidget()
+        sidebar.setFixedWidth(184)
+        sidebar.setStyleSheet(f"background:{_BG_SIDEBAR};border-right:1px solid {_BORDER}")
+        sb_lay = QtWidgets.QVBoxLayout(sidebar)
+        sb_lay.setContentsMargins(10, 14, 10, 14)
+        sb_lay.setSpacing(2)
+
+        self._nav_btns: dict[str, QtWidgets.QPushButton] = {}
+        self.stack = QtWidgets.QStackedWidget()
+        self.stack.setStyleSheet(f"background:{_BG_CONTENT}")
+
+        def add_group(title: str):
+            g = QtWidgets.QLabel(title)
+            g.setFont(ui_font(11, W.Medium))
+            g.setStyleSheet(f"color:{_TEXT3};background:transparent;padding:8px 8px 3px 8px")
+            sb_lay.addWidget(g)
+
+        def add_tab(key: str, glyph: str, title: str, builder: Callable[[], QtWidgets.QWidget]):
+            b = QtWidgets.QPushButton(f"  {title}")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFixedHeight(34)
+            b.setFont(ui_font(13, W.Medium))
+            b.setProperty("tab_key", key)
+            b.clicked.connect(lambda _=False, k=key: self.select_tab(k))
+            sb_lay.addWidget(b)
+            self._nav_btns[key] = b
+            # 用 ScrollArea 包装每个设置页
+            sc = QtWidgets.QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+            sc.setStyleSheet(f"QScrollArea{{background:{_BG_CONTENT};border:none}}"
+                             "QScrollBar:vertical{width:6px;background:transparent}"
+                             "QScrollBar::handle:vertical{background:rgba(0,0,0,45);border-radius:3px}")
+            inner = QtWidgets.QWidget()
+            inner.setStyleSheet(f"background:{_BG_CONTENT}")
+            v = QtWidgets.QVBoxLayout(inner)
+            v.setContentsMargins(24, 20, 24, 24)
+            v.setSpacing(14)
+            hdr = QtWidgets.QLabel(title)
+            hdr.setFont(ui_font(20, W.Bold))
+            hdr.setStyleSheet(f"color:{_TEXT1};background:transparent;padding-bottom:2px")
+            v.addWidget(hdr)
+            v.addWidget(builder())
+            v.addStretch(1)
+            sc.setWidget(inner)
+            self.stack.addWidget(sc)
+            self._tab_index[key] = self.stack.count() - 1
+            _ = glyph
+
+        self._tab_index: dict[str, int] = {}
+        add_group("灵动岛")
+        add_tab("general", G.GEAR, "通用", self._build_general)
+        add_tab("appearance", G.PALETTE, "外观", self._build_appearance)
+        add_tab("position", G.PIN_POS, "位置", self._build_position)
+        add_tab("pages", G.APPS, "页面管理", self._build_pages)
+        add_group("桌面 Dock")
+        add_tab("dock", G.DEVICES, "Dock 栏", self._build_dock)
+        add_group("功能")
+        add_tab("focus", G.TIMER, "专注与健康", self._build_focus)
+        add_tab("wireless", G.BT, "无线设备", self._build_wireless)
+        add_tab("media_msg", G.MUSIC, "音乐与消息", self._build_media_msg)
+        add_tab("trans_net", G.TRANSLATE, "翻译与代理", self._build_trans_net)
+        add_tab("info", G.CLOUD, "天气与股票", self._build_info)
+        add_tab("todo_schedule", G.CALENDAR, "待办与日程", self._build_todo_schedule)
+        add_tab("about", G.GEAR, "关于与更新", self._build_about)
+        sb_lay.addStretch(1)
+
+        root = QtWidgets.QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(sidebar)
+        root.addWidget(self.stack, 1)
+        self.select_tab("general")
+
+    def select_tab(self, key: str):
+        if key not in self._tab_index:
+            return
+        self.stack.setCurrentIndex(self._tab_index[key])
+        for k, b in self._nav_btns.items():
+            on = k == key
+            b.setStyleSheet(
+                f"QPushButton{{text-align:left;padding:0 12px;border:none;border-radius:8px;"
+                f"background:{'#e2e6ef' if on else 'transparent'};color:{_TEXT1 if on else '#374151'}}}"
+                f"QPushButton:hover{{background:{'#e2e6ef' if on else '#e7eaf0'}}}"
+            )
+
+    def _line_input(self, value: str, placeholder: str = "", password: bool = False, width: int = 240) -> QtWidgets.QLineEdit:
+        ed = QtWidgets.QLineEdit(str(value or ""))
+        ed.setPlaceholderText(placeholder)
+        ed.setFixedHeight(30)
+        ed.setFixedWidth(width)
+        if password:
+            ed.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        ed.setStyleSheet(f"QLineEdit{{background:#f9fafb;border:1px solid {_BORDER};border-radius:8px;padding:0 10px;color:{_TEXT1}}}")
+        return ed
+
+    def _btn(self, text: str, primary: bool = False) -> QtWidgets.QPushButton:
+        b = QtWidgets.QPushButton(text)
+        b.setFixedHeight(30)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setFont(ui_font(12, W.Medium))
+        if primary:
+            b.setStyleSheet(f"QPushButton{{background:{_ACCENT};color:#fff;border:none;border-radius:8px;padding:0 14px}}"
+                            "QPushButton:hover{background:#1d4ed8}")
+        else:
+            b.setStyleSheet(f"QPushButton{{background:#f3f4f6;color:{_TEXT1};border:1px solid {_BORDER};border-radius:8px;padding:0 14px}}"
+                            "QPushButton:hover{background:#e5e7eb}")
+        return b
+
+    # ---------------- 通用 ----------------
+    def _build_general(self) -> QtWidgets.QWidget:
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        sw_auto = ToggleSwitch(self.cb["autostart_enabled"]())
+        sw_auto.toggled.connect(lambda on: self.cb["set_autostart"](on))
+        sw_fs = ToggleSwitch(bool(cfg.get("island.hide_fullscreen", False)))
+        sw_fs.toggled.connect(lambda on: cfg.set("island.hide_fullscreen", on))
+        sw_cap = ToggleSwitch(bool(cfg.get("island.exclude_from_capture", False)))
+        sw_cap.toggled.connect(lambda on: self.ctx.island.set_capture_visible(not on))
+
+        lay.addWidget(_section_label("启动与常规"))
+        lay.addWidget(_build_card([
+            _setting_row("开机自启", sw_auto, "登录 Windows 时自动静默启动灵动moss"),
+            _setting_row("全屏时隐藏", sw_fs, "全屏游戏或播放全屏视频时自动隐藏灵动岛，健康提醒仍保留"),
+            _setting_row("在截图和录屏中隐藏", sw_cap, "开启后截图和录屏工具将跳过灵动岛窗口"),
+        ]))
+
+        hk_t = self._line_input(cfg.get("hotkeys.toggle", "Ctrl+Alt+I"), "如 Ctrl+Alt+I", width=160)
+        hk_tr = self._line_input(cfg.get("hotkeys.translate", "Ctrl+Alt+J"), "如 Ctrl+Alt+J", width=160)
+        hk_cb = self._line_input(cfg.get("hotkeys.clipboard", "Ctrl+Alt+V"), "如 Ctrl+Alt+V", width=160)
+
+        def save_hk():
+            cfg.set("hotkeys.toggle", hk_t.text().strip(), save=False)
+            cfg.set("hotkeys.translate", hk_tr.text().strip(), save=False)
+            cfg.set("hotkeys.clipboard", hk_cb.text().strip())
+            self.ctx.island.register_hotkeys()
+
+        for ed in (hk_t, hk_tr, hk_cb):
+            ed.editingFinished.connect(save_hk)
+
+        lay.addWidget(_section_label("全局快捷键"))
+        lay.addWidget(_build_card([
+            _setting_row("展开 / 收起灵动岛", hk_t),
+            _setting_row("翻译剪贴板", hk_tr),
+            _setting_row("打开剪贴板历史", hk_cb),
+        ]))
+
+        btn_open_cfg = self._btn("打开配置")
+        btn_open_dir = self._btn("打开目录")
+        btn_reload = self._btn("重载配置", primary=True)
+        btn_open_cfg.clicked.connect(lambda: os.startfile(str(CONFIG_PATH)))  # noqa: S606
+        btn_open_dir.clicked.connect(lambda: os.startfile(str(DATA_DIR)))  # noqa: S606
+        btn_reload.clicked.connect(self.cb["reload_cfg"])
+        act_row = QtWidgets.QWidget()
+        al = QtWidgets.QHBoxLayout(act_row)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(8)
+        al.addWidget(btn_open_cfg)
+        btn_export = self._btn("导出配置")
+        btn_import = self._btn("导入配置")
+        btn_export.clicked.connect(self._export_config)
+        btn_import.clicked.connect(self._import_config)
+        al.addWidget(btn_export)
+        al.addWidget(btn_import)
+        al.addWidget(btn_open_dir)
+        al.addWidget(btn_reload)
+        lay.addWidget(_section_label("高级"))
+        lay.addWidget(_build_card([_setting_row("配置与数据文件", act_row, "支持导出为 JSON 备份或在新电脑导入同步")]))
+        return box
+
+    def _export_config(self):
+        import json
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "导出 灵动moss 配置",
+            os.path.join(os.path.expanduser("~"), "Desktop", "灵动moss-config.json"),
+            "JSON 配置文件 (*.json)",
+        )
+        if not p:
+            return
+        cfg.save()
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(cfg.data, f, ensure_ascii=False, indent=2)
+        QtWidgets.QMessageBox.information(self, "导出成功", f"配置已导出至：\n{p}")
+
+    def _import_config(self):
+        import json
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "导入 灵动moss 配置", "", "JSON 配置文件 (*.json)",
+        )
+        if not p:
+            return
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("配置文件格式无效（根节点不是 JSON 对象）")
+            cfg.data = data
+            cfg.save()
+            if "reload_cfg" in self.cb:
+                self.cb["reload_cfg"]()
+            if getattr(self.ctx, "dock", None) is not None:
+                self.ctx.dock.rebuild()
+            QtWidgets.QMessageBox.information(self, "导入成功", "配置已导入并立即生效。")
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "导入失败", f"无法导入配置：\n{e}")
+
+    # ---------------- 外观 ----------------
+    def _build_appearance(self) -> QtWidgets.QWidget:
+        from .theme import theme
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        seg_theme = SegGroup(THEME_NAMES, cfg.get("island.theme", "auto"))
+        seg_theme.changed.connect(lambda m: (cfg.set("island.theme", m), theme.set_mode(m)))
+
+        seg_mode = SegGroup([("hover", "悬停展开"), ("always", "常驻展开"), ("never", "长关")],
+                            self.ctx.island.expand_mode())
+        seg_mode.changed.connect(self.ctx.island.set_expand_mode)
+
+        sw_strip = ToggleSwitch(self.ctx.island.edge_strip)
+        sw_strip.toggled.connect(self.ctx.island.set_edge_strip)
+        sw_pt = ToggleSwitch(self.ctx.island.passthrough())
+        sw_pt.toggled.connect(self.ctx.island.set_passthrough)
+
+        st_hover = Stepper(int(cfg.get("island.hover_expand_ms", 120)), 0, 1200, 40, "ms")
+        st_hover.changed.connect(lambda v: cfg.set("island.hover_expand_ms", v))
+        st_collapse = Stepper(int(cfg.get("island.collapse_delay_ms") or 320), 80, 1500, 40, "ms")
+        st_collapse.changed.connect(lambda v: cfg.set("island.collapse_delay_ms", v))
+        st_blur = Stepper(int(cfg.get("island.blur_fps") or 8), 2, 30, 2, "fps")
+        st_blur.changed.connect(lambda v: cfg.set("island.blur_fps", v))
+        sw_hover = ToggleSwitch(bool(cfg.get("island.hover_anim", True)))
+        sw_hover.toggled.connect(lambda on: (cfg.set("island.hover_anim", on), self.ctx.island._kick()))
+
+        seg_shape = SegGroup([("capsule", "胶囊"), ("notch", "刘海")], self.ctx.island.shape)
+        seg_shape.changed.connect(self.ctx.island.set_shape)
+
+        # 岛体大小滑块（75% ~ 125%）
+        size_wrap = QtWidgets.QWidget()
+        sl = QtWidgets.QHBoxLayout(size_wrap)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(8)
+        size_slider = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        size_slider.setRange(75, 125)
+        size_slider.setValue(round(float(cfg.get("island.scale") or 1.0) * 100))
+        size_slider.setFixedWidth(180)
+        size_lbl = QtWidgets.QLabel(f"{size_slider.value()}%")
+        size_lbl.setFixedWidth(40)
+        size_lbl.setFont(ui_font(12.5, W.Medium, num=True))
+        size_lbl.setStyleSheet(f"color:{_TEXT1}")
+        btn_reset = self._btn("恢复默认")
+        size_slider.valueChanged.connect(lambda v: (size_lbl.setText(f"{v}%"),
+                                                     self.ctx.island.set_scale(v / 100.0)))
+        btn_reset.clicked.connect(lambda: size_slider.setValue(100))
+        sl.addWidget(size_slider)
+        sl.addWidget(size_lbl)
+        sl.addWidget(btn_reset)
+
+        lay.addWidget(_section_label("样式与交互"))
+        lay.addWidget(_build_card([
+            _setting_row("皮肤", seg_theme, "经典 / 奶油 / 毛玻璃浅深 / 悬浮云等配色，跟随背景自动为默认"),
+            _setting_row("展开方式", seg_mode, "长关状态下双击灵动岛或由本界面切换恢复"),
+            _setting_row("收起时显示极简细边", sw_strip, "仅在贴边保留 4 像素细条，悬停即展开"),
+            _setting_row("可穿透模式", sw_pt, "鼠标可穿透收起态灵动岛，仅保留右键菜单"),
+        ]))
+        lay.addWidget(_section_label("岛体外观"))
+        lay.addWidget(_build_card([
+            _setting_row("形状", seg_shape, "胶囊圆润悬浮；刘海更方、贴近屏幕顶边"),
+            _setting_row("岛体大小", size_wrap, "只影响收起时岛体大小，放大后文字与图标依旧清晰"),
+        ]))
+        lay.addWidget(_section_label("动画与采样"))
+        lay.addWidget(_build_card([
+            _setting_row("鼠标悬停过渡动画", sw_hover, "鼠标滑到收起态灵动岛上时柔光高亮并轻微放大"),
+            _setting_row("悬停展开延迟", st_hover),
+            _setting_row("移开收起延迟", st_collapse),
+            _setting_row("毛玻璃采样帧率", st_blur, "适当降低可进一步省电"),
+        ]))
+        return box
+
+    # ---------------- 位置（参考图三） ----------------
+    def _build_position(self) -> QtWidgets.QWidget:
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        cb_screen = QtWidgets.QComboBox()
+        cb_screen.setFixedHeight(30)
+        cb_screen.setMinimumWidth(220)
+        cb_screen.setStyleSheet(f"QComboBox{{background:#f9fafb;border:1px solid {_BORDER};border-radius:8px;padding:0 10px}}")
+        cb_screen.addItem("跟随主屏", "")
+        screens = QtGui.QGuiApplication.screens()
+        cur_scr = cfg.get("island.screen_name") or ""
+        for idx, s in enumerate(screens):
+            g = s.geometry()
+            cb_screen.addItem(f"显示器 {idx + 1} · {s.name()} ({g.width()}×{g.height()})", s.name())
+        if cur_scr:
+            i = cb_screen.findData(cur_scr)
+            if i >= 0:
+                cb_screen.setCurrentIndex(i)
+        cb_screen.currentIndexChanged.connect(
+            lambda _: self.ctx.island.set_placement(screen_name=cb_screen.currentData())
+        )
+
+        seg_edge = SegGroup([("top", "顶部"), ("bottom", "底部"), ("left", "左侧"), ("right", "右侧")],
+                            self.ctx.island.edge)
+        seg_edge.changed.connect(lambda e: self.ctx.island.set_placement(edge=e))
+
+        pos_wrap = QtWidgets.QWidget()
+        pl = QtWidgets.QHBoxLayout(pos_wrap)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(8)
+        b_dec = self._btn("←")
+        b_inc = self._btn("→")
+        b_center = self._btn("恢复居中")
+        b_dec.setFixedWidth(32)
+        b_inc.setFixedWidth(32)
+        sl = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        sl.setRange(0, 100)
+        sl.setValue(round(self.ctx.island.pos_frac * 100))
+        sl.setFixedWidth(180)
+        sl.valueChanged.connect(lambda v: self.ctx.island.set_placement(pos_frac=v / 100.0))
+        b_dec.clicked.connect(lambda: sl.setValue(max(0, sl.value() - 5)))
+        b_inc.clicked.connect(lambda: sl.setValue(min(100, sl.value() + 5)))
+        b_center.clicked.connect(lambda: sl.setValue(50))
+        pl.addWidget(b_dec)
+        pl.addWidget(sl)
+        pl.addWidget(b_inc)
+        pl.addWidget(b_center)
+
+        lay.addWidget(_build_card([
+            _setting_row("显示屏", cb_screen),
+            _setting_row("停靠边", seg_edge, "左侧 / 右侧停靠时收起态自动竖向收缩在屏幕两边"),
+            _setting_row("沿边位置", pos_wrap, "也可直接按住收起胶囊或展开导航栏拖放到屏幕任意边"),
+        ]))
+        return box
+
+    # ---------------- 页面管理（参考图四） ----------------
+    def _build_pages(self) -> QtWidgets.QWidget:
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        preview = IslandPreviewBanner()
+        lay.addWidget(_section_label("岛上显示"))
+        lay.addWidget(_build_card([preview]))
+
+        def island_opt(title: str, key: str, default: bool, sub: str = ""):
+            sw = ToggleSwitch(bool(cfg.get(key, default)))
+
+            def on_chg(on):
+                cfg.set(key, on)
+                preview.update()
+                self.ctx.island._kick()
+            sw.toggled.connect(on_chg)
+            return _setting_row(title, sw, sub)
+
+        lay.addWidget(_section_label("收起态常驻组件"))
+        lay.addWidget(_build_card([
+            island_opt("时间", "island.show_time", True, "关闭后仍可在展开顶栏查看"),
+            island_opt("天气", "island.show_weather", True, "显示天气图标与温度"),
+            island_opt("无线设备电量", "island.show_wireless", True, "收起时显示蓝牙耳机、鼠标等电量（最多两台）"),
+            island_opt("电脑电量", "island.show_pc_battery", True, "显示笔记本电池电量，台式机自动隐藏"),
+            island_opt("番茄钟计时", "island.show_pomodoro", True, "番茄钟运行或暂停时在收起态显示剩余时间"),
+            island_opt("性能", "island.show_perf", False, "收起态显示 CPU 与内存占用（性能页实时采集）"),
+        ]))
+
+        order_holder = QtWidgets.QWidget()
+        order_holder.setStyleSheet("background:transparent")
+        order_lay = QtWidgets.QVBoxLayout(order_holder)
+        order_lay.setContentsMargins(0, 0, 0, 0)
+
+        def _mini(text: str, tip: str, cb):
+            b = QtWidgets.QToolButton()
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setFixedSize(26, 26)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                "QToolButton{background:transparent;border:1px solid rgba(120,120,120,0.38);"
+                f"border-radius:6px;color:{_TEXT2};font-size:13px}}"
+                "QToolButton:hover{background:rgba(120,120,120,0.12)}")
+            b.clicked.connect(cb)
+            return b
+
+        def _move_page(key: str, delta: int):
+            island = self.ctx.island
+            order = [k for k in island.page_order() if k != "home"]
+            if key not in order:
+                return
+            i = order.index(key)
+            j = i + delta
+            if not (0 <= j < len(order)):
+                return
+            order[i], order[j] = order[j], order[i]
+            island.set_page_order(["home"] + order)
+            _rebuild_rows()
+
+        def _rebuild_rows():
+            while order_lay.count():
+                item = order_lay.takeAt(0)
+                wdg = item.widget()
+                if wdg is not None:
+                    wdg.deleteLater()
+            island = self.ctx.island
+            nav_keys = set(island.nav.keys())
+            rows = []
+            for key in [k for k in island.page_order() if k != "home"]:
+                pg = island.page_by_key.get(key)
+                if pg is None:
+                    continue
+                sw = ToggleSwitch(key in nav_keys)
+                sw.toggled.connect(lambda on, k=key: self.cb["set_page_enabled"](k, on))
+                box = QtWidgets.QWidget()
+                box.setStyleSheet("background:transparent")
+                hb = QtWidgets.QHBoxLayout(box)
+                hb.setContentsMargins(0, 0, 0, 0)
+                hb.setSpacing(6)
+                hb.addWidget(_mini("↑", "上移", lambda _=False, k=key: _move_page(k, -1)))
+                hb.addWidget(_mini("↓", "下移", lambda _=False, k=key: _move_page(k, 1)))
+                hb.addWidget(sw)
+                rows.append(_setting_row(pg.title, box))
+            order_lay.addWidget(_build_card(rows))
+
+        _rebuild_rows()
+        lay.addWidget(_section_label("展开导航页面"))
+        lay.addWidget(_section_label("排序（也可以直接右键岛上导航栏 → 调整栏位顺序，拖放调换）"))
+        lay.addWidget(order_holder)
+        return box
+
+    # ---------------- 独立 Dock 栏设置合集 ----------------
+    def _build_dock(self) -> QtWidgets.QWidget:
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        dock = getattr(self.ctx, "dock", None)
+
+        def _rebuild():
+            if dock is not None:
+                dock.rebuild()
+
+        def _repaint():
+            if dock is not None:
+                dock._recompute_wave()
+                dock.update()
+
+        def _num(key: str, default: int) -> int:
+            v = cfg.get(key)
+            return default if v is None else int(v)
+
+        sw_dock = ToggleSwitch(bool(cfg.get("dock.enabled", False)))
+        if dock is not None:
+            sw_dock.toggled.connect(dock.set_enabled)
+            if hasattr(dock, "enabled_changed"):
+                def _on_dock_sync(on, _sw=sw_dock):
+                    import shiboken6
+                    if shiboken6.isValid(_sw):
+                        _sw.setChecked(on)
+                dock.enabled_changed.connect(_on_dock_sync)
+        else:
+            sw_dock.toggled.connect(lambda on: cfg.set("dock.enabled", on))
+
+        cur_zm = cfg.get("dock.z_mode") or ("top" if cfg.get("dock.always_on_top") else "normal")
+        seg_z = SegGroup([("normal", "普通不置顶"), ("bottom", "贴近桌面"), ("top", "始终置顶")], cur_zm)
+        seg_z.changed.connect(lambda m: (
+            cfg.set("dock.z_mode", m, save=False),
+            cfg.set("dock.always_on_top", m == "top"),
+            dock.apply_window_mode() if dock else None,
+        ))
+
+        sw_autohide = ToggleSwitch(bool(cfg.get("dock.auto_hide", False)))
+        sw_autohide.toggled.connect(lambda on: (
+            cfg.set("dock.auto_hide", on),
+            dock.apply_window_mode() if dock else None,
+        ))
+
+        seg_dedge = SegGroup([("bottom", "底部"), ("left", "左侧"), ("right", "右侧")],
+                             cfg.get("dock.edge", "bottom"))
+        seg_dedge.changed.connect(lambda e: (cfg.set("dock.edge", e), _rebuild()))
+
+        # 沿边位置
+        off_wrap = QtWidgets.QWidget()
+        ol = QtWidgets.QHBoxLayout(off_wrap)
+        ol.setContentsMargins(0, 0, 0, 0)
+        ol.setSpacing(8)
+        off_val = cfg.get("dock.offset")
+        off_sl = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        off_sl.setRange(0, 100)
+        off_sl.setValue(round((0.5 if off_val is None else float(off_val)) * 100))
+        off_sl.setFixedWidth(180)
+        btn_off_center = self._btn("居中")
+        off_sl.valueChanged.connect(lambda v: (
+            cfg.set("dock.offset", round(v / 100.0, 3)),
+            dock._position() if dock else None,
+        ))
+        btn_off_center.clicked.connect(lambda: off_sl.setValue(50))
+        ol.addWidget(off_sl)
+        ol.addWidget(btn_off_center)
+
+        st_margin = Stepper(_num("dock.edge_margin", 6), 0, 48, 2, "px")
+        st_margin.changed.connect(lambda v: (cfg.set("dock.edge_margin", v), dock._position() if dock else None))
+
+        lay.addWidget(_section_label("开启与窗口层级"))
+        lay.addWidget(_build_card([
+            _setting_row("启用桌面 Dock 栏", sw_dock, "支持直接将软件/文件夹拖入 Dock 添加，或把图标拖出 Dock 删除"),
+            _setting_row("窗口层级", seg_z, "「普通不置顶」会被正常应用窗口自然遮挡，不会始终盖在最前面"),
+            _setting_row("靠近边缘自动隐藏", sw_autohide, "鼠标离开后隐藏，贴近屏幕停靠边自动呼出"),
+            _setting_row("停靠位置", seg_dedge),
+            _setting_row("沿边位置", off_wrap),
+            _setting_row("距屏幕边缘间距", st_margin),
+        ]))
+
+        # 背景样式与透明度（0%~100% 支持全透明）
+        seg_bg = SegGroup([
+            ("glass", "毛玻璃"),
+            ("solid", "纯色"),
+            ("pill", "胶囊"),
+            ("shelf", "3D 底托"),
+            ("none", "无背景"),
+        ], cfg.get("dock.bg_style") or "glass")
+        seg_bg.changed.connect(lambda s: (cfg.set("dock.bg_style", s), _rebuild()))
+
+        op_wrap = QtWidgets.QWidget()
+        op_l = QtWidgets.QHBoxLayout(op_wrap)
+        op_l.setContentsMargins(0, 0, 0, 0)
+        op_l.setSpacing(8)
+        op_sl = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        op_sl.setRange(0, 100)
+        op_sl.setValue(_num("dock.bg_opacity", 72))
+        op_sl.setFixedWidth(160)
+        op_lbl = QtWidgets.QLabel(f"{op_sl.value()}%")
+        op_lbl.setFixedWidth(40)
+        op_lbl.setFont(ui_font(12.5, W.Medium, num=True))
+        op_lbl.setStyleSheet(f"color:{_TEXT1}")
+        btn_full_t = self._btn("全透明")
+        op_sl.valueChanged.connect(lambda v: (
+            op_lbl.setText(f"{v}%"),
+            cfg.set("dock.bg_opacity", v),
+            _repaint(),
+        ))
+        btn_full_t.clicked.connect(lambda: op_sl.setValue(0))
+        op_l.addWidget(op_sl)
+        op_l.addWidget(op_lbl)
+        op_l.addWidget(btn_full_t)
+
+        st_rad = Stepper(_num("dock.corner_radius", 16), 0, 28, 2, "px")
+        st_rad.changed.connect(lambda v: (cfg.set("dock.corner_radius", v), _repaint()))
+        sw_border = ToggleSwitch(bool(cfg.get("dock.show_border", True)))
+        sw_border.toggled.connect(lambda on: (cfg.set("dock.show_border", on), _repaint()))
+
+        lay.addWidget(_section_label("背景样式与透明度"))
+        lay.addWidget(_build_card([
+            _setting_row("背景样式", seg_bg, "选择毛玻璃、纯色、紧贴胶囊、Nexus 3D 底托或完全无底板"),
+            _setting_row("背景透明度", op_wrap, "0% 为完全透明（只保留图标与倒影），100% 为不透明底板"),
+            _setting_row("背景圆角", st_rad, "胶囊样式会自动使用全圆角"),
+            _setting_row("显示底板边框高光", sw_border),
+        ]))
+
+        # 图标与动画效果
+        st_dsize = Stepper(_num("dock.icon_size", 46), 28, 72, 2, "px")
+        st_dsize.changed.connect(lambda v: (cfg.set("dock.icon_size", v), _rebuild()))
+        st_dgap = Stepper(_num("dock.icon_gap", 14), 4, 28, 2, "px")
+        st_dgap.changed.connect(lambda v: (cfg.set("dock.icon_gap", v), _rebuild()))
+
+        zoom_wrap = QtWidgets.QWidget()
+        zl = QtWidgets.QHBoxLayout(zoom_wrap)
+        zl.setContentsMargins(0, 0, 0, 0)
+        zl.setSpacing(8)
+        raw_z = cfg.get("dock.zoom_scale")
+        zoom_sl = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        zoom_sl.setRange(10, 22)
+        zoom_sl.setValue(round((1.72 if raw_z is None else float(raw_z)) * 10))
+        zoom_sl.setFixedWidth(150)
+        zoom_lbl = QtWidgets.QLabel(f"{zoom_sl.value() / 10:.1f}×")
+        zoom_lbl.setFixedWidth(40)
+        zoom_lbl.setFont(ui_font(12.5, W.Medium, num=True))
+        zoom_lbl.setStyleSheet(f"color:{_TEXT1}")
+        btn_z_off = self._btn("不放大")
+        zoom_sl.valueChanged.connect(lambda v: (
+            zoom_lbl.setText(f"{v / 10:.1f}×"),
+            cfg.set("dock.zoom_scale", round(v / 10.0, 2)),
+            _rebuild(),
+        ))
+        btn_z_off.clicked.connect(lambda: zoom_sl.setValue(10))
+        zl.addWidget(zoom_sl)
+        zl.addWidget(zoom_lbl)
+        zl.addWidget(btn_z_off)
+
+        sw_refl = ToggleSwitch(bool(cfg.get("dock.show_reflection", True)))
+        sw_refl.toggled.connect(lambda on: (cfg.set("dock.show_reflection", on), _rebuild()))
+        sw_lbl = ToggleSwitch(bool(cfg.get("dock.hover_label", True)))
+        sw_lbl.toggled.connect(lambda on: (cfg.set("dock.hover_label", on), _repaint()))
+        sw_dot = ToggleSwitch(bool(cfg.get("dock.show_running_dot", True)))
+        sw_dot.toggled.connect(lambda on: (cfg.set("dock.show_running_dot", on),
+                                           dock._poll_running() if dock else None))
+
+        lay.addWidget(_section_label("图标与动画"))
+        lay.addWidget(_build_card([
+            _setting_row("图标大小", st_dsize),
+            _setting_row("图标间距", st_dgap),
+            _setting_row("悬停放大倍数", zoom_wrap, "鼠标经过时周边图标波浪推开与放大倍率，1.0× 为关闭放大"),
+            _setting_row("图标镜像倒影", sw_refl),
+            _setting_row("悬停名称气泡", sw_lbl),
+            _setting_row("已运行应用指示点", sw_dot),
+        ]))
+
+        # 图标内容管理（与从 Dock 拖出隐藏同步）
+        item_switches: dict[str, ToggleSwitch] = {}
+
+        def dock_item_opt(key: str, title: str, sub: str = ""):
+            items = dict(cfg.get("dock.items") or {})
+            sw = ToggleSwitch(bool(items.get(key, True)))
+            item_switches[key] = sw
+
+            def on_chg(on):
+                cur = dict(cfg.get("dock.items") or {})
+                cur[key] = on
+                cfg.set("dock.items", cur)
+                _rebuild()
+            sw.toggled.connect(on_chg)
+            return _setting_row(title, sw, sub)
+
+        if dock is not None and hasattr(dock, "items_changed"):
+            def _sync_items():
+                import shiboken6
+                cur = dict(cfg.get("dock.items") or {})
+                for k, sw in item_switches.items():
+                    if shiboken6.isValid(sw):
+                        sw.setChecked(bool(cur.get(k, True)))
+            dock.items_changed.connect(_sync_items)
+
+        sw_apps = ToggleSwitch(bool(cfg.get("dock.show_apps", True)))
+        sw_apps.toggled.connect(lambda on: (cfg.set("dock.show_apps", on), _rebuild()))
+        btn_manage = self._btn("打开快速启动管理…")
+        btn_manage.clicked.connect(lambda: (self.ctx.island.expand("launch"), self.ctx.island.raise_()))
+
+        lay.addWidget(_section_label("Dock 图标与系统快捷方式"))
+        lay.addWidget(_build_card([
+            dock_item_opt("start", "开始菜单", "从 Dock 拖出可隐藏，也可在此重新开启"),
+            dock_item_opt("recycle", "回收站"),
+            dock_item_opt("explorer", "资源管理器"),
+            dock_item_opt("control", "控制面板"),
+            _setting_row("显示快速启动应用", sw_apps, "开启后与「快速启动」双向同步，拖入 Dock 也会同步添加到快速启动"),
+            _setting_row("快速启动列表", btn_manage, "提示：也可直接把图标拖出 Dock 栏外侧以删除"),
+        ]))
+        return box
+
+    # ---------------- 专注与健康（参考图五） ----------------
+    def _build_focus(self) -> QtWidgets.QWidget:
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        btn_open_focus = self._btn("打开专注页")
+        btn_open_focus.clicked.connect(lambda: (self.ctx.island.expand("focus"), self.ctx.island.raise_()))
+
+        st_focus = Stepper(int(cfg.get("focus.focus_min") or 25), 5, 90, 5, "分钟")
+        st_focus.changed.connect(lambda v: (cfg.set("focus.focus_min", v), self.ctx.focus.reload_durations()))
+        st_break = Stepper(int(cfg.get("focus.break_min") or 5), 1, 30, 1, "分钟")
+        st_break.changed.connect(lambda v: (cfg.set("focus.break_min", v), self.ctx.focus.reload_durations()))
+        sw_sound = ToggleSwitch(bool(cfg.get("focus.sound", True)))
+        sw_sound.toggled.connect(lambda on: cfg.set("focus.sound", on))
+
+        lay.addWidget(_section_label("番茄钟"))
+        lay.addWidget(_build_card([
+            _setting_row("专注模式", btn_open_focus, "在灵动岛上直接开始 / 暂停番茄倒计时"),
+            _setting_row("专注时长", st_focus),
+            _setting_row("休息时长", st_break, "调整后从下一阶段开始生效"),
+            _setting_row("阶段结束提示音", sw_sound),
+        ]))
+
+        sw_water = ToggleSwitch(bool(cfg.get("health.water_enabled", True)))
+        sw_water.toggled.connect(lambda on: cfg.set("health.water_enabled", on))
+        st_w_iv = Stepper(int(cfg.get("health.water_interval_min") or 45), 10, 180, 5, "分钟")
+        st_w_iv.changed.connect(lambda v: cfg.set("health.water_interval_min", v))
+        st_w_cup = Stepper(int(cfg.get("health.water_cup_ml") or 250), 50, 1000, 50, "ml")
+        st_w_cup.changed.connect(lambda v: (cfg.set("health.water_cup_ml", v), self.ctx.focus._emit()))
+        st_w_goal = Stepper(int(cfg.get("health.water_goal_ml") or 2000), 500, 5000, 250, "ml")
+        st_w_goal.changed.connect(lambda v: (cfg.set("health.water_goal_ml", v), self.ctx.focus._emit()))
+
+        sw_sit = ToggleSwitch(bool(cfg.get("health.sit_enabled", True)))
+        sw_sit.toggled.connect(lambda on: cfg.set("health.sit_enabled", on))
+        st_sit = Stepper(int(cfg.get("health.sit_interval_min") or 60), 15, 180, 5, "分钟")
+        st_sit.changed.connect(lambda v: (cfg.set("health.sit_interval_min", v), self.ctx.focus._emit()))
+
+        # 提醒时段
+        rng_w = QtWidgets.QWidget()
+        rl = QtWidgets.QHBoxLayout(rng_w)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(6)
+        st_sh = Stepper(int(cfg.get("health.start_hour") or 9), 0, 23, 1, "时")
+        st_eh = Stepper(int(cfg.get("health.end_hour") or 22), 0, 23, 1, "时")
+        st_sh.changed.connect(lambda v: cfg.set("health.start_hour", v))
+        st_eh.changed.connect(lambda v: cfg.set("health.end_hour", v))
+        rl.addWidget(st_sh)
+        rl.addWidget(QtWidgets.QLabel("至"))
+        rl.addWidget(st_eh)
+
+        sw_lunch = ToggleSwitch(bool(cfg.get("health.lunch_quiet", True)))
+        sw_lunch.toggled.connect(lambda on: cfg.set("health.lunch_quiet", on))
+        lunch_w = QtWidgets.QWidget()
+        ll = QtWidgets.QHBoxLayout(lunch_w)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(6)
+        ed_ls = self._line_input(cfg.get("health.lunch_start", "12:00"), "12:00", width=80)
+        ed_le = self._line_input(cfg.get("health.lunch_end", "13:30"), "13:30", width=80)
+        ed_ls.editingFinished.connect(lambda: cfg.set("health.lunch_start", ed_ls.text().strip()))
+        ed_le.editingFinished.connect(lambda: cfg.set("health.lunch_end", ed_le.text().strip()))
+        ll.addWidget(ed_ls)
+        ll.addWidget(QtWidgets.QLabel("至"))
+        ll.addWidget(ed_le)
+
+        lay.addWidget(_section_label("健康提醒"))
+        lay.addWidget(_build_card([
+            _setting_row("喝水提醒", sw_water, "确认喝水后重新计时，达到每日目标后自动停止"),
+            _setting_row("提醒间隔", st_w_iv),
+            _setting_row("每次记录", st_w_cup),
+            _setting_row("每日目标", st_w_goal),
+            _setting_row("久坐提醒", sw_sit, "确认起身活动后重新计时"),
+            _setting_row("久坐时长", st_sit),
+            _setting_row("提醒时段", rng_w),
+            _setting_row("午休不提醒", sw_lunch, "午休时间内喝水与久坐都不弹提醒；专注计时中亦不打扰"),
+            _setting_row("午休时间", lunch_w),
+        ]))
+        return box
+
+    # ---------------- 无线设备 ----------------
+    def _build_wireless(self) -> QtWidgets.QWidget:
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        dev_list_wrap = QtWidgets.QWidget()
+        dev_lay = QtWidgets.QVBoxLayout(dev_list_wrap)
+        dev_lay.setContentsMargins(16, 12, 16, 12)
+        dev_lay.setSpacing(8)
+
+        def render_devices(state: dict):
+            import shiboken6
+            if not shiboken6.isValid(dev_list_wrap) or not shiboken6.isValid(dev_lay):
+                return
+            while dev_lay.count():
+                it = dev_lay.takeAt(0)
+                if it.widget():
+                    it.widget().deleteLater()
+            devs = state.get("devices") or []
+            pc = state.get("pc") or {}
+            if pc.get("present"):
+                lbl = QtWidgets.QLabel(f"本机电池：{pc.get('pct', 0)}%" + ("（充电中）" if pc.get("charging") else ""))
+                lbl.setFont(ui_font(13, W.Medium))
+                dev_lay.addWidget(lbl)
+            if not devs:
+                empty = QtWidgets.QLabel("暂未检测到支持电量上报的蓝牙或 2.4G 设备（请确认鼠标/键盘已唤醒）")
+                empty.setFont(ui_font(12.5))
+                empty.setStyleSheet(f"color:{_TEXT2}")
+                dev_lay.addWidget(empty)
+            else:
+                aliases = {str(k): str(v) for k, v in (cfg.get("wireless.aliases") or {}).items()}
+                hidden = {str(x).casefold() for x in (cfg.get("wireless.hidden") or [])}
+                for d in devs:
+                    addr = (d.get("addr") or "").strip()
+                    raw = (addr or d.get("name") or "").strip()
+                    row = QtWidgets.QWidget()
+                    row.setStyleSheet("background:transparent")
+                    rl = QtWidgets.QHBoxLayout(row)
+                    rl.setContentsMargins(0, 2, 0, 2)
+                    rl.setSpacing(8)
+                    ed = self._line_input(aliases.get(addr) or d.get("name", ""), "设备别名", width=200)
+                    ed.setToolTip("为设备设置自定义显示名")
+
+                    def save_alias(k=addr, _ed=ed):
+                        val = _ed.text().strip()
+                        aliases = dict(cfg.get("wireless.aliases") or {})
+                        if val:
+                            aliases[k or d.get("name", "")] = val
+                        else:
+                            aliases.pop(k or d.get("name", ""), None)
+                        cfg.set("wireless.aliases", aliases)
+                    ed.editingFinished.connect(save_alias)
+                    suffix = "（休眠）" if d.get("asleep") else ("（充电中）" if d.get("charging") else "")
+                    pct = QtWidgets.QLabel(f"{d.get('pct', 0)}%{suffix}")
+                    pct.setFont(ui_font(13, W.DemiBold, num=True))
+                    pct.setStyleSheet(f"color:{_TEXT1}")
+                    sw_hide = ToggleSwitch(raw.casefold() in hidden)
+                    sw_hide.setToolTip("隐藏该设备")
+
+                    def toggle_hide(on, k=raw):
+                        lst = [str(x) for x in (cfg.get("wireless.hidden") or [])]
+                        if on:
+                            if k not in lst:
+                                lst.append(k)
+                        else:
+                            lst = [x for x in lst if x != k]
+                        cfg.set("wireless.hidden", lst)
+                        self.ctx.wireless.refresh()
+                    sw_hide.toggled.connect(toggle_hide)
+                    rl.addWidget(ed, 1)
+                    rl.addWidget(pct)
+                    rl.addWidget(QtWidgets.QLabel("隐藏"))
+                    rl.addWidget(sw_hide)
+                    dev_lay.addWidget(row)
+
+        def _on_wireless_update(state: dict):
+            import shiboken6
+            if not shiboken6.isValid(dev_list_wrap):
+                try:
+                    self.ctx.wireless.updated.disconnect(_on_wireless_update)
+                except (RuntimeError, TypeError):
+                    pass
+                return
+            render_devices(state)
+
+        render_devices(self.ctx.wireless.state)
+        self.ctx.wireless.updated.connect(_on_wireless_update)
+        def _disconnect_wireless(*_):
+            sig = getattr(self.ctx.wireless, "updated", None)
+            if sig is not None and hasattr(sig, "disconnect"):
+                try:
+                    sig.disconnect(_on_wireless_update)
+                except (RuntimeError, TypeError):
+                    pass
+
+        dev_list_wrap.destroyed.connect(_disconnect_wireless)
+
+        btn_scan = self._btn("立即扫描", primary=True)
+        btn_scan.clicked.connect(self.ctx.wireless.refresh)
+
+        sw_low = ToggleSwitch(bool(cfg.get("wireless.low_alert", True)))
+        sw_low.toggled.connect(lambda on: cfg.set("wireless.low_alert", on))
+        st_low = Stepper(int(cfg.get("wireless.low_pct") or 20), 5, 50, 5, "%")
+        st_low.changed.connect(lambda v: cfg.set("wireless.low_pct", v))
+        st_iv = Stepper(int(cfg.get("wireless.interval_s") or 15), 5, 120, 5, "秒")
+        st_iv.changed.connect(lambda v: cfg.set("wireless.interval_s", v))
+
+        lay.addWidget(_section_label("当前设备"))
+        lay.addWidget(_build_card([
+            _setting_row("设备电量扫描", btn_scan, "通过 Windows PnP / 蓝牙电量属性读取，轻量零额外常驻进程"),
+            dev_list_wrap,
+        ]))
+        lay.addWidget(_section_label("电量提醒与轮询"))
+        lay.addWidget(_build_card([
+            _setting_row("低电量弹窗提醒", sw_low),
+            _setting_row("低电量阈值", st_low),
+            _setting_row("检测间隔", st_iv),
+        ]))
+        return box
+
+    # ---------------- 音乐与消息 ----------------
+    def _build_media_msg(self) -> QtWidgets.QWidget:
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        sw_auto = ToggleSwitch(bool(cfg.get("media.auto_show", True)))
+        sw_auto.toggled.connect(lambda on: cfg.set("media.auto_show", on))
+        sw_lyr = ToggleSwitch(bool(cfg.get("media.lyrics", True)))
+        sw_lyr.toggled.connect(lambda on: cfg.set("media.lyrics", on))
+        sw_ne = ToggleSwitch(bool(cfg.get("media.netease_log", True)))
+        sw_ne.toggled.connect(lambda on: cfg.set("media.netease_log", on))
+
+        lay.addWidget(_section_label("媒体与歌词"))
+        lay.addWidget(_build_card([
+            _setting_row("播放时自动切到音乐视图", sw_auto, "暂停 8 秒后自动切回原视图"),
+            _setting_row("收起态显示滚动歌词", sw_lyr, "优先网易云同步歌词，未匹配时回退 LRCLIB"),
+            _setting_row("读取网易云本地日志", sw_ne, "获取歌名、进度与网易云歌曲 ID"),
+        ]))
+
+        def path_picker(key: str, placeholder: str):
+            wrap = QtWidgets.QWidget()
+            hl = QtWidgets.QHBoxLayout(wrap)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(6)
+            ed = self._line_input(cfg.get(key, ""), placeholder, width=220)
+            ed.editingFinished.connect(lambda: cfg.set(key, ed.text().strip()))
+            b = self._btn("浏览")
+            a = self._btn("自动识别")
+
+            def pick():
+                p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "选择应用程序", "", "可执行文件 (*.exe);;所有文件 (*.*)")
+                if p:
+                    ed.setText(p)
+                    cfg.set(key, p)
+
+            def auto():
+                kind = key.rsplit(".", 1)[-1]
+                p = _detect_app_path(kind)
+                if p:
+                    ed.setText(p)
+                    cfg.set(key, p)
+                else:
+                    QtWidgets.QMessageBox.information(
+                        self, "未找到",
+                        "未能自动识别该程序路径，请点击「浏览」手动选择。\n"
+                        "（提示：若程序正在运行，可先启动它后再点自动识别）")
+
+            b.clicked.connect(pick)
+            a.clicked.connect(auto)
+            hl.addWidget(ed)
+            hl.addWidget(b)
+            hl.addWidget(a)
+            return wrap
+
+        st_mail = Stepper(int(cfg.get("mail.interval_s") or 120), 30, 600, 30, "秒")
+        st_mail.changed.connect(lambda v: cfg.set("mail.interval_s", v))
+        sw_code = ToggleSwitch(bool(cfg.get("mail.auto_copy_code", True)))
+        sw_code.toggled.connect(lambda on: cfg.set("mail.auto_copy_code", on))
+
+        lay.addWidget(_section_label("消息与邮件快捷打开路径"))
+        lay.addWidget(_build_card([
+            _setting_row("QQ 程序路径", path_picker("notify.open.qq", "C:/.../QQ.exe")),
+            _setting_row("微信程序路径", path_picker("notify.open.wechat", "C:/.../Weixin.exe")),
+            _setting_row("邮件客户端路径", path_picker("notify.open.mail", "C:/.../thunderbird.exe")),
+            _setting_row("IMAP 邮件检查间隔", st_mail),
+        ]))
+        lay.addWidget(_section_label("邮箱验证码"))
+        lay.addWidget(_build_card([
+            _setting_row("识别并自动复制验证码", sw_code,
+                         "新邮件里出现 4~8 位验证码时在灵动岛放大显示，并自动复制到剪贴板（关掉则只提示不复制）"),
+        ]))
+        return box
+
+    # ---------------- 翻译与代理 ----------------
+    def _build_trans_net(self) -> QtWidgets.QWidget:
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        ed_key = self._line_input(cfg.get("translate.api_key", ""), "sk-...", password=True, width=240)
+        ed_key.editingFinished.connect(lambda: cfg.set("translate.api_key", ed_key.text().strip()))
+        ed_url = self._line_input(cfg.get("translate.base_url", "https://api.deepseek.com"), "https://api.deepseek.com", width=240)
+        ed_url.editingFinished.connect(lambda: cfg.set("translate.base_url", ed_url.text().strip()))
+        ed_model = self._line_input(cfg.get("translate.model", "deepseek-flash"), "deepseek-flash", width=180)
+        ed_model.editingFinished.connect(lambda: cfg.set("translate.model", ed_model.text().strip()))
+
+        ed_deck = self._line_input(cfg.get("learn.deck", "日语::生词"), "日语::生词", width=180)
+        ed_deck.editingFinished.connect(lambda: cfg.set("learn.deck", ed_deck.text().strip()))
+        sw_anki = ToggleSwitch(bool(cfg.get("learn.auto_sync", False)))
+        sw_anki.toggled.connect(lambda on: cfg.set("learn.auto_sync", on))
+
+        lay.addWidget(_section_label("AI 翻译（DeepSeek / OpenAI 兼容）"))
+        lay.addWidget(_build_card([
+            _setting_row("API Key", ed_key),
+            _setting_row("接口地址", ed_url),
+            _setting_row("模型名称", ed_model),
+            _setting_row("Anki 牌组", ed_deck),
+            _setting_row("自动同步到 Anki", sw_anki, "需本机运行 Anki 与 AnkiConnect"),
+        ]))
+
+        ed_clash = self._line_input(cfg.get("clash.config_dir", ""), "%APPDATA%/...", width=240)
+        ed_clash.editingFinished.connect(lambda: cfg.set("clash.config_dir", ed_clash.text().strip()))
+        ed_port = self._line_input(str(cfg.get("clash.proxy_port", 7897)), "7897", width=100)
+        ed_port.editingFinished.connect(
+            lambda: cfg.set("clash.proxy_port", int(ed_port.text())) if ed_port.text().isdigit() else None
+        )
+
+        lay.addWidget(_section_label("Clash Verge 代理"))
+        lay.addWidget(_build_card([
+            _setting_row("Clash 配置目录", ed_clash),
+            _setting_row("系统代理端口", ed_port),
+        ]))
+        return box
+
+    # ---------------- 天气与股票 ----------------
+    def _build_info(self) -> QtWidgets.QWidget:
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        ed_city = self._line_input(cfg.get("weather.city", "上海"), "上海", width=160)
+        ed_city.editingFinished.connect(lambda: (cfg.set("weather.city", ed_city.text().strip()), self.ctx.weather.refresh()))
+        ed_owm = self._line_input(cfg.get("weather.api_key", ""), "留空使用免费 Open-Meteo", password=True, width=220)
+        ed_owm.editingFinished.connect(lambda: (cfg.set("weather.api_key", ed_owm.text().strip()), self.ctx.weather.refresh()))
+        st_w_iv = Stepper(int(cfg.get("weather.interval_min") or 15), 5, 120, 5, "分钟")
+        st_w_iv.changed.connect(lambda v: cfg.set("weather.interval_min", v))
+
+        lay.addWidget(_section_label("天气"))
+        lay.addWidget(_build_card([
+            _setting_row("默认城市", ed_city, "可在天气页右上角添加多个城市"),
+            _setting_row("OpenWeather Key", ed_owm),
+            _setting_row("天气刷新间隔", st_w_iv),
+        ]))
+
+        st_stk_iv = Stepper(int(cfg.get("stocks.interval") or 5), 2, 60, 1, "秒")
+        st_stk_iv.changed.connect(lambda v: cfg.set("stocks.interval", v))
+        st_pct = Stepper(int(float(cfg.get("stocks.pct_alert") or 3)), 1, 20, 1, "%")
+        st_pct.changed.connect(lambda v: cfg.set("stocks.pct_alert", float(v)))
+
+        lay.addWidget(_section_label("自选股"))
+        lay.addWidget(_build_card([
+            _setting_row("交易时段行情间隔", st_stk_iv),
+            _setting_row("涨跌幅提醒步长", st_pct, "盘中涨跌每跨越此幅度弹出一次灵动岛提醒"),
+        ]))
+        return box
+
+    # ---------------- 待办与日程 ----------------
+    def _build_todo_schedule(self) -> QtWidgets.QWidget:
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        btn_open_todo = self._btn("打开待办页")
+        btn_open_todo.clicked.connect(lambda: (self.ctx.island.expand("todo"), self.ctx.island.raise_()))
+        btn_open_sch = self._btn("打开日程页")
+        btn_open_sch.clicked.connect(lambda: (self.ctx.island.expand("schedule"), self.ctx.island.raise_()))
+
+        sw_todo = ToggleSwitch(bool(cfg.get("todo.reminder", True)))
+        sw_todo.toggled.connect(lambda on: cfg.set("todo.reminder", on))
+        st_todo = Stepper(int(cfg.get("todo.lead_min") or 10), 1, 120, 5, "分钟")
+        st_todo.changed.connect(lambda v: cfg.set("todo.lead_min", v))
+
+        sw_sch = ToggleSwitch(bool(cfg.get("schedule.reminder", True)))
+        sw_sch.toggled.connect(lambda on: cfg.set("schedule.reminder", on))
+        st_sch = Stepper(int(cfg.get("schedule.lead_min") or 10), 1, 120, 5, "分钟")
+        st_sch.changed.connect(lambda v: cfg.set("schedule.lead_min", v))
+
+        lay.addWidget(_section_label("待办事项"))
+        lay.addWidget(_build_card([
+            _setting_row("打开待办", btn_open_todo, "在灵动岛上新增、完成、置顶与删除待办事项"),
+            _setting_row("到期提醒", sw_todo, "待办设置到期时间后，提前在灵动岛弹出提醒"),
+            _setting_row("提前提醒", st_todo),
+        ]))
+        lay.addWidget(_section_label("日程"))
+        lay.addWidget(_build_card([
+            _setting_row("打开日程", btn_open_sch, "月历视图管理日程，支持导入 .ics 日历文件"),
+            _setting_row("日程提醒", sw_sch, "日程开始前提前在灵动岛弹出提醒"),
+            _setting_row("提前提醒", st_sch),
+        ]))
+        return box
+
+    # ---------------- 关于与更新 ----------------
+    def _build_about(self) -> QtWidgets.QWidget:
+        from wisland.core.bg import run_bg
+        from wisland.services.updater import APP_VERSION, RELEASES_URL, REPO_URL, check_github_update
+
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        lbl_status = QtWidgets.QLabel(f"当前版本：v{APP_VERSION}")
+        lbl_status.setFont(ui_font(12))
+        lbl_status.setStyleSheet(f"color:{_TEXT2}")
+
+        btn_check = self._btn("检查更新", primary=True)
+        btn_repo = self._btn("打开 GitHub")
+        btn_repo.clicked.connect(lambda: os.startfile(REPO_URL))  # noqa: S606
+
+        act = QtWidgets.QWidget()
+        al = QtWidgets.QHBoxLayout(act)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(8)
+        al.addWidget(btn_check)
+        al.addWidget(btn_repo)
+
+        def _on_done(res: dict):
+            btn_check.setEnabled(True)
+            btn_check.setText("检查更新")
+            if not res.get("ok"):
+                lbl_status.setText(f"检查失败：{res.get('error', '网络错误')}")
+                return
+            if res.get("has_update"):
+                latest = res.get("latest", "")
+                lbl_status.setText(f"发现新版本：{latest}（当前 v{APP_VERSION}）")
+                r = QtWidgets.QMessageBox.question(
+                    self, "发现新版本",
+                    f"检测到新版本 {latest}（当前 v{APP_VERSION}）。\n是否前往 GitHub Releases 页面下载？",
+                )
+                if r == QtWidgets.QMessageBox.StandardButton.Yes:
+                    os.startfile(res.get("url") or RELEASES_URL)  # noqa: S606
+            else:
+                lbl_status.setText(f"已是最新版本（v{APP_VERSION}）")
+
+        def _do_check():
+            btn_check.setEnabled(False)
+            btn_check.setText("检查中...")
+            lbl_status.setText("正在连接 GitHub 检查更新...")
+            run_bg(check_github_update, on_done=_on_done,
+                   on_error=lambda e: _on_done({"ok": False, "error": str(e)}))
+
+        btn_check.clicked.connect(_do_check)
+        lay.addWidget(_build_card([
+            _setting_row("灵动moss (Wisland)", act, REPO_URL),
+            _setting_row("版本状态", lbl_status, "自动检测 Railsmon/wsl-moss 最新 Release / Tag"),
+        ]))
+        return box
+
+    def closeEvent(self, e):
+        self.closed.emit()
+        super().closeEvent(e)
+        QtCore.QTimer.singleShot(150, lambda: trim_working_set(collect=True))
