@@ -261,6 +261,11 @@ _BUILTIN_TOAST_APPS = {
     "Netease.MailMaster": {"name": "邮箱大师", "kind": "mail"},
     "Foxmail": {"name": "Foxmail", "kind": "mail"},
     "Microsoft.Office.OUTLOOK": {"name": "Outlook", "kind": "mail"},
+    "Microsoft.OutlookForWindows": {"name": "Outlook", "kind": "mail"},
+    "Gmail": {"name": "Gmail", "kind": "mail"},
+    "mail.google.com": {"name": "Gmail", "kind": "mail"},
+    "163邮箱": {"name": "网易邮箱", "kind": "mail"},
+    "mail.163.com": {"name": "网易邮箱", "kind": "mail"},
 }
 
 _BUILTIN_FLASH_PROCS = {
@@ -272,6 +277,8 @@ _BUILTIN_FLASH_PROCS = {
     "thunderbird.exe": {"name": "邮件", "kind": "mail"},
     "mailmaster.exe": {"name": "邮箱大师", "kind": "mail"},
     "foxmail.exe": {"name": "Foxmail", "kind": "mail"},
+    "olk.exe": {"name": "Outlook", "kind": "mail"},
+    "outlook.exe": {"name": "Outlook", "kind": "mail"},
 }
 
 
@@ -469,13 +476,16 @@ class NotifyService(QtCore.QObject):
     def on_flash(self, hwnd: int):
         try:
             ihwnd = int(hwnd)
+            # 不可见或无标题的后台辅助窗口（如 Electron 离屏容器）不触发误报
+            if not _user32.IsWindowVisible(ihwnd) or _user32.GetWindowTextLengthW(ihwnd) <= 0:
+                return
             fg = int(_user32.GetForegroundWindow() or 0)
             exe = exe_of_hwnd(ihwnd)
             print(f"[flash] hwnd={ihwnd} fg={fg} exe={exe!r}", flush=True)
             # 正在前台聊天查看的窗口自身闪烁不再重复弹“新消息”
-            if ihwnd == fg:
+            if ihwnd == fg or not exe:
                 return
-            if not exe:
+            if fg and exe_of_hwnd(fg) == exe.lower():
                 return
             procs = dict(_BUILTIN_FLASH_PROCS)
             procs.update({str(k).lower(): v for k, v in (cfg.get("notify.flash_processes") or {}).items()})

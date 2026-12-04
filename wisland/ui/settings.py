@@ -491,6 +491,7 @@ class SettingsWindow(QtWidgets.QWidget):
         add_tab("trans_net", G.TRANSLATE, "翻译与代理", self._build_trans_net)
         add_tab("info", G.CLOUD, "天气与股票", self._build_info)
         add_tab("todo_schedule", G.CALENDAR, "待办与日程", self._build_todo_schedule)
+        add_tab("ai_usage", G.SLIDERS, "AI 额度", self._build_ai_usage)
         add_tab("about", G.GEAR, "关于与更新", self._build_about)
         sb_lay.addStretch(1)
 
@@ -1469,6 +1470,126 @@ class SettingsWindow(QtWidgets.QWidget):
         ]))
         return box
 
+    # ---------------- AI 额度 ----------------
+    def _build_ai_usage(self) -> QtWidgets.QWidget:
+        from wisland.core.bg import run_bg
+        import json as _json
+        import urllib.request as _ur
+
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        btn_open = self._btn("打开 AI 额度页")
+        btn_open.clicked.connect(lambda: (self.ctx.island.expand("usage"), self.ctx.island.raise_()))
+
+        sw_codex = ToggleSwitch(bool(cfg.get("usage.show_codex", True)))
+        sw_codex.toggled.connect(lambda on: cfg.set("usage.show_codex", on))
+        sw_ds = ToggleSwitch(bool(cfg.get("usage.show_deepseek", True)))
+        sw_ds.toggled.connect(lambda on: cfg.set("usage.show_deepseek", on))
+        sw_alert = ToggleSwitch(bool(cfg.get("usage.low_alert", True)))
+        sw_alert.toggled.connect(lambda on: cfg.set("usage.low_alert", on))
+        st_thresh = Stepper(int(cfg.get("usage.alert_threshold") or 10), 1, 500, 5, "元")
+        st_thresh.changed.connect(lambda v: cfg.set("usage.alert_threshold", v))
+
+        ed_ds = self._line_input(cfg.get("translate.api_key", ""), "sk-...", width=240, password=True)
+        ed_ds.editingFinished.connect(lambda: cfg.set("translate.api_key", ed_ds.text().strip()))
+
+        prov_box = QtWidgets.QWidget()
+        prov_lay = QtWidgets.QVBoxLayout(prov_box)
+        prov_lay.setContentsMargins(0, 0, 0, 0)
+        prov_lay.setSpacing(6)
+
+        def _refresh_usage_page():
+            pg = getattr(self.ctx, "pages", {}).get("usage")
+            if pg and pg.inner is not None and hasattr(pg.inner, "rebuild_cards"):
+                pg.inner.rebuild_cards()
+                pg.inner.refresh()
+
+        def _rebuild_provs():
+            while prov_lay.count():
+                it = prov_lay.takeAt(0)
+                if it.widget():
+                    it.widget().deleteLater()
+            provs = list(cfg.get("usage.providers") or [])
+            if not provs:
+                empty = QtWidgets.QLabel("暂未添加自定义 API 供应商，点击右上角「+ 添加」接入 GPT / Gemini / 千问 / 中转站")
+                empty.setFont(ui_font(11.5))
+                empty.setStyleSheet(f"color:{_TEXT2}")
+                prov_lay.addWidget(empty)
+                return
+            rows = []
+            for idx, pv in enumerate(provs):
+                b_del = self._btn("删除")
+                b_del.clicked.connect(lambda _=False, i=idx: _del_prov(i))
+                rows.append(_setting_row(
+                    str(pv.get("name") or "未命名"),
+                    b_del,
+                    str(pv.get("url") or ""),
+                ))
+            prov_lay.addWidget(_build_card(rows))
+
+        def _del_prov(idx: int):
+            provs = list(cfg.get("usage.providers") or [])
+            if 0 <= idx < len(provs):
+                provs.pop(idx)
+                cfg.set("usage.providers", provs)
+                _rebuild_provs()
+                _refresh_usage_page()
+
+        def _add_prov():
+            dlg = QtWidgets.QDialog(self)
+            dlg.setWindowTitle("添加 API 供应商")
+            dlg.setMinimumWidth(420)
+            fl = QtWidgets.QFormLayout(dlg)
+            ed_n = QtWidgets.QLineEdit()
+            ed_n.setPlaceholderText("例如：GPT / Gemini / 通义千问 / 中转站")
+            ed_u = QtWidgets.QLineEdit()
+            ed_u.setPlaceholderText("例如：https://api.openai.com/v1")
+            ed_k = QtWidgets.QLineEdit()
+            ed_k.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+            ed_k.setPlaceholderText("sk-... 或 AIza...")
+            fl.addRow("名称：", ed_n)
+            fl.addRow("接口地址：", ed_u)
+            fl.addRow("API Key：", ed_k)
+            bb = QtWidgets.QDialogButtonBox(
+                QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+            )
+            bb.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText("添加")
+            bb.button(QtWidgets.QDialogButtonBox.StandardButton.Cancel).setText("取消")
+            bb.accepted.connect(dlg.accept)
+            bb.rejected.connect(dlg.reject)
+            fl.addRow(bb)
+            if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+                name = ed_n.text().strip()
+                url = ed_u.text().strip().rstrip("/")
+                key = ed_k.text().strip()
+                if name and url and key:
+                    provs = list(cfg.get("usage.providers") or [])
+                    provs.append({"name": name, "url": url, "key": key})
+                    cfg.set("usage.providers", provs)
+                    _rebuild_provs()
+                    _refresh_usage_page()
+
+        btn_add = self._btn("+ 添加")
+        btn_add.clicked.connect(_add_prov)
+        _rebuild_provs()
+
+        lay.addWidget(_section_label("额度监控与预警"))
+        lay.addWidget(_build_card([
+            _setting_row("AI 额度面板", btn_open, "在灵动岛「用量」页分别展示各模型额度"),
+            _setting_row("Codex 额度", sw_codex, "读取本机 Codex CLI / 桌面端会话与剩余额度"),
+            _setting_row("DeepSeek 额度", sw_ds, "统计翻译与实时字幕消耗并查询账户余额"),
+            _setting_row("DeepSeek API Key", ed_ds, "支持余额查询与 AI 翻译"),
+            _setting_row("低余额预警", sw_alert, "余额低于设定阈值时标记预警"),
+            _setting_row("预警阈值", st_thresh),
+        ]))
+        lay.addWidget(_section_label("自定义 API 供应商（在灵动岛用量页独立显示）"))
+        lay.addWidget(_build_card([_setting_row("新增供应商", btn_add, "支持 GPT、Gemini、千问及任意 OpenAI 兼容中转站")]))
+        lay.addWidget(prov_box)
+        return box
+
     # ---------------- 关于与更新 ----------------
     def _build_about(self) -> QtWidgets.QWidget:
         from wisland.core.bg import run_bg
@@ -1567,7 +1688,7 @@ class SettingsWindow(QtWidgets.QWidget):
         btn_check.clicked.connect(_do_check)
         lay.addWidget(_build_card([
             _setting_row("灵动moss (Wisland)", act, REPO_URL),
-            _setting_row("版本状态", lbl_status, "支持本地 Clash 代理与国内 GitHub 加速镜像下载"),
+            _setting_row("版本状态", lbl_status, "自动检测 Railsmon/wisland-moss，支持本地 Clash 代理与国内加速镜像下载"),
         ]))
         return box
 

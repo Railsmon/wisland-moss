@@ -252,7 +252,7 @@ class DockBar(QtWidgets.QWidget):
 
     def _max_scale(self) -> float:
         raw = cfg.get("dock.zoom_scale")
-        return max(1.0, min(2.2, float(1.72 if raw is None else raw)))
+        return max(1.0, min(2.4, float(2.0 if raw is None else raw)))
 
     def _edge_margin(self) -> int:
         raw = cfg.get("dock.edge_margin")
@@ -623,11 +623,11 @@ class DockBar(QtWidgets.QWidget):
                 jump = 0.0
                 if bt > 0:
                     elapsed = max(0.0, now_t - bt)
-                    if elapsed < 0.45:
-                        jump = math.sin(elapsed / 0.45 * math.pi) * (icon * 0.24)
+                    if elapsed < 0.68:
+                        jump = abs(math.sin(elapsed / 0.68 * math.pi * 2.0)) * math.exp(-elapsed * 2.4) * (icon * 0.48)
                     else:
                         self.icons[i].bounce_t = 0.0
-                lift = (sc - 1.0) * (icon * 0.10) + jump
+                lift = (sc - 1.0) * (icon * 0.16) + jump
                 rects.append(QtCore.QRectF(cx - sz / 2, base_bottom - sz - lift, sz, sz))
             first_l = rects[0].left() - shelf_pad
             last_r = rects[-1].right() + shelf_pad
@@ -850,6 +850,16 @@ class DockBar(QtWidgets.QWidget):
                 return
 
         in_band = self._hit_band().contains(pos)
+        if in_band and not self._inside_band and self._z_mode() != "top":
+            try:
+                _u32.SetWindowPos(
+                    wintypes.HWND(int(self.winId())),
+                    wintypes.HWND(0),  # HWND_TOP：仅在鼠标移入可见 Dock 时提到最前，不锁死置顶
+                    0, 0, 0, 0,
+                    _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+                )
+            except Exception:  # noqa: BLE001
+                pass
         self._inside_band = in_band
         if in_band:
             self._mouse_axis = self._axis(pos)
