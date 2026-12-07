@@ -171,6 +171,7 @@ def main():
     fix_autostart()
 
     from .services.audio import AudioService, BrightnessService
+    from .services.bluetooth import BluetoothService
     from .services.clash import ClashService
     from .services.clipboard import ClipboardService
     from .services.mailcheck import MailCheckService
@@ -206,6 +207,7 @@ def main():
     ctx.clipboard = ClipboardService()
     ctx.mailcheck = MailCheckService()
     ctx.wireless = WirelessService()
+    ctx.bluetooth = BluetoothService()
     ctx.focus = FocusService()
     ctx.todo = TodoService()
     ctx.schedule = ScheduleService()
@@ -758,15 +760,42 @@ def main():
     tray.activated.connect(lambda r: island.toggle() if r == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger else None)
     tray.show()
 
-    # ---------------- 收起态：时间天气与小形象每隔几十秒自动轮换 ----------------
-    def auto_cycle():
-        if island.expanded or island.passthrough() or compact.view not in ("clock", "pet"):
+    # ---------------- 收起态：时间天气与小形象按间隔轮换 / 也可固定只显示其一 ----------------
+    cycle_state = {"last": time.monotonic()}
+
+    def _apply_always_view():
+        if island.expanded or island.passthrough():
             return
-        compact.set_view("pet" if compact.view == "clock" else "clock")
-        island._kick()
-    cyc = int(cfg.get("island.auto_cycle_s", 30) or 0)
-    if cyc > 0:
-        QtCore.QTimer(app, interval=cyc * 1000, timeout=auto_cycle).start()
+        if cfg.get("island.always_show_pet", False):
+            if compact.view != "pet":
+                compact.set_view("pet")
+                island._kick()
+        elif cfg.get("island.always_show_info", False):
+            if compact.view != "clock":
+                compact.set_view("clock")
+                island._kick()
+
+    def auto_cycle():
+        if island.expanded or island.passthrough():
+            cycle_state["last"] = time.monotonic()
+            return
+        if cfg.get("island.always_show_pet", False) or cfg.get("island.always_show_info", False):
+            cycle_state["last"] = time.monotonic()
+            _apply_always_view()
+            return
+        cyc = int(cfg.get("island.auto_cycle_s", 30) or 0)
+        if cyc <= 0:
+            return
+        if time.monotonic() - cycle_state["last"] < cyc:
+            return
+        cycle_state["last"] = time.monotonic()
+        if compact.view in ("clock", "pet"):
+            compact.set_view("pet" if compact.view == "clock" else "clock")
+            island._kick()
+
+    # 每秒检查一次：设置里改周期间隔或“总是显示”选项后立即生效，无需重启
+    cycle_timer = QtCore.QTimer(app, interval=1000, timeout=auto_cycle)
+    cycle_timer.start()
 
     # ---------------- 全屏时隐藏 ----------------
     def check_fullscreen():
@@ -786,6 +815,20 @@ def main():
     mem_timer.start()
 
     # ---------------- 启动 ----------------
+    def _auto_check_update():
+        if not cfg.get("updates.auto_check", True):
+            return
+        from .services.updater import check_github_update
+        def _on_upd(res: dict):
+            if res.get("ok") and res.get("has_update"):
+                island.activity({
+                    "glyph": G.GEAR,
+                    "title": f"发现新版本 {res.get('latest', '')}",
+                    "sub": "前往 设置 → 关于与更新 下载",
+                }, 6.0)
+        bg.run_bg(check_github_update, on_done=_on_upd, on_error=lambda _e: None)
+
+    QtCore.QTimer.singleShot(5000, _auto_check_update)
     island.show()
     for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify,
               ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn,

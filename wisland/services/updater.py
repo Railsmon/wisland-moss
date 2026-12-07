@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 REPO_URL = "https://github.com/Railsmon/wisland-moss"
 RELEASES_URL = f"{REPO_URL}/releases"
 API_LATEST = "https://api.github.com/repos/Railsmon/wisland-moss/releases/latest"

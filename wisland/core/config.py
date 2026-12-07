@@ -37,11 +37,15 @@ DEFAULTS: dict = {
         "compact_view": "clock",    # 收起态视图：clock / pet / music（滚轮切换）
         "edge_strip": False,        # 收起时仅显示沿吸附边的 4 像素细条
         "auto_cycle_s": 30,         # 时间天气与小形象自动轮换的间隔（秒），0 = 不轮换
+        "always_show_pet": False,   # 收起态总是显示小形象（表情）
+        "always_show_info": False,  # 收起态总是显示时间/天气等信息
         "passthrough": False,       # 可穿透：鼠标穿过灵动岛，只响应右键（不影响展开 / 收起）
         "show_time": True,
         "show_date": True,           # 收起态时间旁显示日期（如 12/04）
         "show_weather": True,
         "show_wireless": True,
+        "wireless_headset_first": True,   # 收起态蓝牙耳机优先占位，不被键鼠挤掉
+        "wireless_count": 3,              # 收起态最多显示几个无线设备电量（1-3，含蓝牙设备）
         "show_pc_battery": True,
         "show_pomodoro": True,
         "show_perf": False,          # 收起态显示 CPU / 内存占用

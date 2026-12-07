@@ -666,6 +666,28 @@ class SettingsWindow(QtWidgets.QWidget):
         sw_hover = ToggleSwitch(bool(cfg.get("island.hover_anim", True)))
         sw_hover.toggled.connect(lambda on: (cfg.set("island.hover_anim", on), self.ctx.island._kick()))
 
+        st_cycle = Stepper(int(cfg.get("island.auto_cycle_s") or 0), 0, 600, 10, "秒")
+        st_cycle.changed.connect(lambda v: cfg.set("island.auto_cycle_s", v))
+        sw_always_pet = ToggleSwitch(bool(cfg.get("island.always_show_pet", False)))
+        sw_always_info = ToggleSwitch(bool(cfg.get("island.always_show_info", False)))
+
+        def _on_always_pet(on: bool):
+            cfg.set("island.always_show_pet", bool(on))
+            if on:
+                cfg.set("island.always_show_info", False)
+            sw_always_info.setChecked(False)
+            self.ctx.island._kick()
+
+        def _on_always_info(on: bool):
+            cfg.set("island.always_show_info", bool(on))
+            if on:
+                cfg.set("island.always_show_pet", False)
+            sw_always_pet.setChecked(False)
+            self.ctx.island._kick()
+
+        sw_always_pet.toggled.connect(_on_always_pet)
+        sw_always_info.toggled.connect(_on_always_info)
+
         seg_shape = SegGroup([("capsule", "胶囊"), ("notch", "刘海")], self.ctx.island.shape)
         seg_shape.changed.connect(self.ctx.island.set_shape)
 
@@ -708,6 +730,12 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("悬停展开延迟", st_hover),
             _setting_row("移开收起延迟", st_collapse),
             _setting_row("毛玻璃采样帧率", st_blur, "适当降低可进一步省电"),
+        ]))
+        lay.addWidget(_section_label("收起态轮换"))
+        lay.addWidget(_build_card([
+            _setting_row("表情 / 信息轮换间隔", st_cycle, "0 = 不自动轮换；滚轮仍可手动切换视图"),
+            _setting_row("总是显示表情", sw_always_pet, "收起态固定显示小形象，不再切回时间与天气"),
+            _setting_row("总是显示信息", sw_always_info, "收起态固定显示时间、天气与设备电量"),
         ]))
         return box
 
@@ -794,7 +822,7 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(_build_card([
             island_opt("时间", "island.show_time", True, "关闭后仍可在展开顶栏查看"),
             island_opt("天气", "island.show_weather", True, "显示天气图标与温度"),
-            island_opt("无线设备电量", "island.show_wireless", True, "收起时显示蓝牙耳机、鼠标等电量（最多两台）"),
+            island_opt("无线设备电量", "island.show_wireless", True, "收起时显示蓝牙耳机、鼠标等电量（耳机优先占位）"),
             island_opt("电脑电量", "island.show_pc_battery", True, "显示笔记本电池电量，台式机自动隐藏"),
             island_opt("番茄钟计时", "island.show_pomodoro", True, "番茄钟运行或暂停时在收起态显示剩余时间"),
             island_opt("性能", "island.show_perf", False, "收起态显示 CPU 与内存占用（性能页实时采集）"),
@@ -1189,7 +1217,7 @@ class SettingsWindow(QtWidgets.QWidget):
                 lbl.setFont(ui_font(13, W.Medium))
                 dev_lay.addWidget(lbl)
             if not devs:
-                empty = QtWidgets.QLabel("暂未检测到支持电量上报的蓝牙或 2.4G 设备（请确认鼠标/键盘已唤醒）")
+                empty = QtWidgets.QLabel("暂未检测到支持电量上报的设备（蓝牙耳机请确认已在蓝牙模式下连接，鼠标/键盘请先唤醒）")
                 empty.setFont(ui_font(12.5))
                 empty.setStyleSheet(f"color:{_TEXT2}")
                 dev_lay.addWidget(empty)
@@ -1234,6 +1262,12 @@ class SettingsWindow(QtWidgets.QWidget):
                         self.ctx.wireless.refresh()
                     sw_hide.toggled.connect(toggle_hide)
                     rl.addWidget(ed, 1)
+                    kind_txt = {"headset": "耳机", "mouse": "鼠标", "keyboard": "键盘", "gamepad": "手柄"}.get(
+                        str(d.get("kind") or ""), "设备")
+                    ktag = QtWidgets.QLabel(kind_txt)
+                    ktag.setFont(ui_font(11))
+                    ktag.setStyleSheet(f"color:{_TEXT2}")
+                    rl.addWidget(ktag)
                     rl.addWidget(pct)
                     rl.addWidget(QtWidgets.QLabel("隐藏"))
                     rl.addWidget(sw_hide)
@@ -1286,9 +1320,19 @@ class SettingsWindow(QtWidgets.QWidget):
         st_iv = Stepper(int(cfg.get("wireless.interval_s") or 15), 5, 120, 5, "秒")
         st_iv.changed.connect(lambda v: cfg.set("wireless.interval_s", v))
 
+        sw_first = ToggleSwitch(bool(cfg.get("island.wireless_headset_first", True)))
+
+        def _on_first(on):
+            cfg.set("island.wireless_headset_first", on)
+            self.ctx.island._kick()
+
+        sw_first.toggled.connect(_on_first)
+        st_cnt = Stepper(int(cfg.get("island.wireless_count") or 3), 1, 3, 1, "台")
+        st_cnt.changed.connect(lambda v: (cfg.set("island.wireless_count", v), self.ctx.island._kick()))
+
         lay.addWidget(_section_label("当前设备"))
         lay.addWidget(_build_card([
-            _setting_row("设备电量扫描", btn_scan, "通过 Windows PnP / 蓝牙电量属性读取，轻量零额外常驻进程"),
+            _setting_row("设备电量扫描", btn_scan, "通过 Windows PnP / 蓝牙电量属性读取；蓝牙耳机由系统上报，USB 接收器耳机通常没有标准电量"),
             dev_list_wrap,
         ]))
         lay.addWidget(_section_label("电量提醒与轮询"))
@@ -1296,6 +1340,11 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("低电量弹窗提醒", sw_low),
             _setting_row("低电量阈值", st_low),
             _setting_row("检测间隔", st_iv),
+        ]))
+        lay.addWidget(_section_label("收起态展示"))
+        lay.addWidget(_build_card([
+            _setting_row("耳机优先占位", sw_first, "有蓝牙耳机时排在前面，避免被键鼠挤出收起态"),
+            _setting_row("电量位数量", st_cnt, "收起态最多同时显示几个设备的电量（1–3，含蓝牙设备）"),
         ]))
         return box
 
@@ -1706,9 +1755,13 @@ class SettingsWindow(QtWidgets.QWidget):
             run_bg(check_github_update, on_done=_on_done,
                    on_error=lambda e: _on_done({"ok": False, "error": str(e)}))
 
+        sw_auto_upd = ToggleSwitch(bool(cfg.get("updates.auto_check", True)))
+        sw_auto_upd.toggled.connect(lambda on: cfg.set("updates.auto_check", on))
+
         btn_check.clicked.connect(_do_check)
         lay.addWidget(_build_card([
             _setting_row("灵动moss (Wisland)", act, REPO_URL),
+            _setting_row("启动时自动检测更新", sw_auto_upd, "开启后每次启动自动在后台检查新版本并在灵动岛提醒"),
             _setting_row("版本状态", lbl_status, "自动检测 Railsmon/wisland-moss，支持本地 Clash 代理与国内加速镜像下载"),
         ]))
         return box

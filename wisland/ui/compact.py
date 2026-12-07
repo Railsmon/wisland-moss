@@ -143,12 +143,15 @@ class PetFace:
             m = "surprise"
         self._m = m
         # 视线
-        if not near and abs(look.x()) > 420 * s:
-            tx = math.sin(now * 0.55) * 0.8 + math.sin(now * 1.7) * 0.15
-            ty = math.sin(now * 0.37) * 0.35
+        # 视线始终跟随光标：按“方向 + 距离”算位移，近处轻微、越远越明显
+        dx, dy = look.x(), look.y()
+        dist = math.hypot(dx, dy)
+        if dist > 1e-6:
+            amp = 0.12 + 0.88 * clamp(dist / (120.0 * s), 0.0, 1.0)
+            tx = clamp(dx / dist, -1.0, 1.0) * amp
+            ty = clamp(dy / dist, -1.0, 1.0) * amp
         else:
-            tx = clamp(look.x() / (90.0 * s), -1, 1)
-            ty = clamp(look.y() / (60.0 * s), -1, 1)
+            tx = ty = 0.0
         if m == "shy":
             tx, ty = tx * 0.3 + 0.5, 0.75          # 害羞：看向斜下方
         self.ex.to(tx)
@@ -212,7 +215,7 @@ class PetFace:
             try:
                 # 被按压时两只眼睛各自向外倾斜（按在中间时最明显）
                 _ex0 = cx + side * (gap / 2 + base_w / 2 + self.spread * s / 2) + self.ex.x * 5.0 * s
-                _ey0 = cy + self.ey.x * 3.0 * s
+                _ey0 = cy + self.ey.x * 5.0 * s
                 if abs(self.tilt) > 0.05:
                     p.translate(_ex0, _ey0)
                     p.rotate(side * self.tilt)
@@ -222,7 +225,7 @@ class PetFace:
                 w = base_w * (1 + 0.12 * wide) * (1 + 0.25 * b)
                 h = base_h * curious * (1 + 0.18 * wide) * (1 - 0.88 * b)
                 ex = cx + side * (gap / 2 + base_w / 2 + self.spread * s / 2) + lx * 5.0 * s
-                ey = cy + ly * 3.0 * s + bounce
+                ey = cy + ly * 5.0 * s + bounce
                 centers.append((ex, ey))
                 r = QtCore.QRectF(ex - w / 2, ey - h / 2, w, max(1.6 * s, h))
                 # 光晕
@@ -476,7 +479,17 @@ class CompactView:
         show_time = bool(cfg.get("island.show_time", True))
         show_date = show_time and bool(cfg.get("island.show_date", True))
         show_weather = bool(cfg.get("island.show_weather", True)) and bool(self.weather)
-        devs = (self.wireless.get("devices") or [])[:2] if cfg.get("island.show_wireless", True) else []
+        devs: list[dict] = []
+        if cfg.get("island.show_wireless", True):
+            devs = list(self.wireless.get("devices") or [])
+            # 蓝牙耳机优先占位：键盘/鼠标数量多时不把耳机挤出收起态
+            if cfg.get("island.wireless_headset_first", True):
+                devs.sort(key=lambda d: 0 if str(d.get("kind") or "") == "headset" else 1)
+            try:
+                limit = int(cfg.get("island.wireless_count") or 3)
+            except (TypeError, ValueError):
+                limit = 3
+            devs = devs[:max(1, min(3, limit))]
         pc = self.wireless.get("pc") or {}
         show_pc = bool(cfg.get("island.show_pc_battery", True)) and bool(pc.get("present"))
         pomo = self.pomodoro or {}
@@ -733,7 +746,8 @@ class CompactView:
             x += 26 + tw
         for dev in it["devices"]:
             pct = int(dev.get("pct", 0))
-            draw_battery_ring(p, QtCore.QRectF(x, cy - 10, 20, 20), pct, _dev_glyph(dev.get("kind", "")), a)
+            draw_battery_ring(p, QtCore.QRectF(x, cy - 10, 20, 20), pct, _dev_glyph(dev.get("kind", "")), a,
+                              bool(dev.get("charging")))
             p.setFont(ui_font(11.5, W.DemiBold, num=True))
             p.setPen(theme.text2(a))
             p.drawText(QtCore.QRectF(x + 22, r.y(), 30, r.height()), Qt.AlignmentFlag.AlignVCenter, f"{pct}%")
@@ -805,7 +819,8 @@ class CompactView:
             y += 36.0
         for dev in it["devices"]:
             pct = int(dev.get("pct", 0))
-            draw_battery_ring(p, QtCore.QRectF(cx - 10, y, 20, 20), pct, _dev_glyph(dev.get("kind", "")), a)
+            draw_battery_ring(p, QtCore.QRectF(cx - 10, y, 20, 20), pct, _dev_glyph(dev.get("kind", "")), a,
+                              bool(dev.get("charging")))
             p.setFont(ui_font(10, W.DemiBold, num=True))
             p.setPen(theme.text2(a))
             p.drawText(QtCore.QRectF(r.x(), y + 21, w, 13), Qt.AlignmentFlag.AlignCenter, f"{pct}%")

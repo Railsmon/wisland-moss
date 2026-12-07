@@ -270,6 +270,10 @@ class ControlsPage(Page):
         self.bri.moved.connect(lambda v: ctx.brightness.set(None, round(v * 100)))
         self.out_btn = PillButton("输出设备", G.VOLUME, height=26)
         self.in_btn = PillButton("输入设备", "\uE720", height=26)
+        self.out_btn.setMaximumWidth(130)
+        self.in_btn.setMaximumWidth(130)
+        self._audio_cur = {0: "", 1: ""}
+        self._audio_names = {0: {}, 1: {}}
         self.out_btn.clicked.connect(lambda: self._audio_menu(0, self.out_btn))
         self.in_btn.clicked.connect(lambda: self._audio_menu(1, self.in_btn))
         self.wifi = Tile(G.WIFI, "WLAN")
@@ -281,7 +285,7 @@ class ControlsPage(Page):
         self._radio = {}
         self._clash = {}
         self.wifi.clicked.connect(lambda: self._toggle("wifi"))
-        self.bt.clicked.connect(lambda: self._toggle("bt"))
+        self.bt.clicked.connect(self._open_bluetooth)
         self.proxy.clicked.connect(lambda: ctx.clash.set_sysproxy(not self._clash.get("sysproxy")))
         self.tun.clicked.connect(lambda: ctx.clash.set_tun(not self._clash.get("tun")))
         self.night.clicked.connect(self._toggle_night)
@@ -325,14 +329,42 @@ class ControlsPage(Page):
 
     def _audio_menu(self, flow: int, btn: PillButton):
         devs, cur_id = _audio_devices(flow)
+        self._audio_cur[flow] = cur_id
+        self._audio_names[flow] = {did: name for did, name in devs}
+        self._refresh_audio_btn(flow)
         m = styled_menu(self)
         if not devs:
             m.addAction("未检测到可用设备").setEnabled(False)
         else:
             for did, name in devs:
                 act = m.addAction(("✓ " if did == cur_id else "   ") + name)
-                act.triggered.connect(lambda _=False, i=did: _set_default_audio(i))
+                act.triggered.connect(lambda _=False, i=did, n=name: self._switch_audio(flow, i, n))
         m.exec(btn.mapToGlobal(QtCore.QPoint(0, btn.height() + 4)))
+
+    def _refresh_audio_btn(self, flow: int):
+        name = self._audio_names.get(flow, {}).get(self._audio_cur.get(flow, ""), "")
+        short = name if len(name) <= 12 else name[:11] + "…"
+        btn = self.out_btn if flow == 0 else self.in_btn
+        label = "输出" if flow == 0 else "输入"
+        btn.set_text(f"{label} · {short}" if short else ("输出设备" if flow == 0 else "输入设备"))
+
+    def _switch_audio(self, flow: int, dev_id: str, name: str):
+        ok = _set_default_audio(dev_id)
+        if ok:
+            self._audio_cur[flow] = dev_id
+            self._refresh_audio_btn(flow)
+        if self.island:
+            if ok:
+                self.island.activity({
+                    "glyph": G.VOLUME if flow == 0 else "\uE720",
+                    "title": "已切换输出设备" if flow == 0 else "已切换输入设备",
+                    "sub": name,
+                }, 2.6)
+            else:
+                self.island.activity({
+                    "glyph": G.GEAR, "title": "切换没有生效",
+                    "sub": "请到 设置 → 系统 → 声音 里手动选择",
+                }, 3.2)
 
     def _toggle_night(self):
         if not _night_light_toggle():
@@ -352,6 +384,15 @@ class ControlsPage(Page):
                 self.island.collapse()
             return
         self._refresh_display_toggles()
+
+    def _open_bluetooth(self):
+        """点蓝牙磁贴：没有适配器时直接开系统设置，否则打开设备/配对面板。"""
+        if not self._radio.get("bt_available", True):
+            self._toggle("bt")
+            return
+        from ..btpanel import BluetoothPanel
+        panel = BluetoothPanel(self.ctx, self.window())
+        panel.exec()
 
     def _toggle(self, kind: str):
         """可用就切换开关；检测不到（台式机没蓝牙 / 驱动不支持）时打开对应的系统设置页。"""

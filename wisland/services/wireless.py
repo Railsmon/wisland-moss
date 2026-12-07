@@ -572,8 +572,11 @@ def _probe_by_keyboard(iface: dict) -> tuple[str, dict | None]:
                     if mname:
                         name = mname
                         break
+        clean = _clean_name(name)
+        if not clean or clean.lower() in ("2.4g", "2.4g wireless receiver", "wireless receiver", "无线设备"):
+            clean = "2.4G 无线键盘"
         return "ok", {
-            "name": _clean_name(name) if name and name.lower() not in ("2.4g wireless receiver", "wireless receiver") else "2.4G 无线键盘",
+            "name": clean,
             "pct": pct,
             "kind": "keyboard",
             "charging": charging,
@@ -915,7 +918,10 @@ def _clean_name(name: str) -> str:
     s = re.sub(r"\s+(Hands-Free.*|Stereo|Avrcp.*|Audio.*|免提.*|立体声.*|蓝牙.*|Bluetooth.*|"
                r"2\.4\s*GHz?|2\.4G|Wireless|无线.*|Dongle|Receiver|接收器.*|USB|Mouse|Mice|Keyboard|"
                r"鼠标|键盘|LE)$", "", name or "", flags=re.I).strip()
-    return s or name or "无线设备"
+    # 再去掉夹在名称里的通用词（如 "2.4G Wireless Receiver"），避免设备名只剩噪声
+    s = re.sub(r"\b(?:2\.4\s*G(?:Hz)?|Wireless|Bluetooth|USB|Receiver|Dongle)\b", "", s, flags=re.I)
+    s = re.sub(r"\s{2,}", " ", s).strip(" -_")
+    return s or (name or "").strip() or "无线设备"
 
 
 _MOUSE_BRANDS = (
@@ -972,14 +978,48 @@ def _guess_kind(name: str, cls: str) -> str:
     return "device"
 
 
+def _norm_bt_addr(addr: str) -> str:
+    """统一蓝牙地址写法：去掉冒号/连字符并转小写，便于跨设备节点匹配。"""
+    return re.sub(r"[^0-9a-f]", "", (addr or "").lower())
+
+
+def _bt_connected_keys() -> tuple[set[str], set[str]]:
+    """收集当前在线（Connected=1）设备的蓝牙地址与名称，用于判断电量节点是否属于在线设备。"""
+    addrs: set[str] = set()
+    names: set[str] = set()
+    hdev = _setupapi.SetupDiGetClassDevsW(None, None, None, _DIGCF_PRESENT | _DIGCF_ALLCLASSES)
+    if not hdev or hdev == _INVALID_HANDLE_VALUE:
+        return addrs, names
+    devinfo = _SP_DEVINFO_DATA()
+    devinfo.cbSize = ctypes.sizeof(_SP_DEVINFO_DATA)
+    try:
+        idx = 0
+        while _setupapi.SetupDiEnumDeviceInfo(hdev, idx, ctypes.byref(devinfo)):
+            idx += 1
+            if not _prop_int(hdev, devinfo, _DEVPKEY_CONNECTED):
+                continue
+            addr = _prop_str(hdev, devinfo, _DEVPKEY_BT_ADDR)
+            if addr:
+                addrs.add(_norm_bt_addr(addr))
+            name = (_prop_str(hdev, devinfo, _DEVPKEY_FRIENDLY_NAME)
+                    or _prop_str(hdev, devinfo, _DEVPKEY_NAME)
+                    or _prop_str(hdev, devinfo, _DEVPKEY_DEVICE_DESC))
+            if name:
+                names.add(name.casefold())
+    finally:
+        _setupapi.SetupDiDestroyDeviceInfoList(hdev)
+    return addrs, names
+
+
 def scan_wireless_devices() -> list[dict]:
-    """扫描当前已连接且支持电量上报的无线/蓝牙与 2.4G 接收器设备列表。"""
+    """扫描当前已连接且支持电量上报的无线/蓝牙（含 BLE）与 2.4G 接收器设备列表。"""
     hdev = _setupapi.SetupDiGetClassDevsW(None, None, None, _DIGCF_PRESENT | _DIGCF_ALLCLASSES)
     if not hdev or hdev == _INVALID_HANDLE_VALUE:
         return []
     devinfo = _SP_DEVINFO_DATA()
     devinfo.cbSize = ctypes.sizeof(_SP_DEVINFO_DATA)
     by_key: dict[str, dict] = {}
+    rows: list[dict] = []
     try:
         idx = 0
         while _setupapi.SetupDiEnumDeviceInfo(hdev, idx, ctypes.byref(devinfo)):
@@ -995,9 +1035,6 @@ def scan_wireless_devices() -> list[dict]:
                     break
             if pct is None:
                 continue
-            conn = _prop_int(hdev, devinfo, _DEVPKEY_CONNECTED)
-            if conn == 0:
-                continue
             raw_name = (_prop_str(hdev, devinfo, _DEVPKEY_FRIENDLY_NAME)
                         or _prop_str(hdev, devinfo, _DEVPKEY_NAME)
                         or _prop_str(hdev, devinfo, _DEVPKEY_DEVICE_DESC))
@@ -1005,24 +1042,44 @@ def scan_wireless_devices() -> list[dict]:
                 continue
             name = _clean_name(raw_name)
             cls = _prop_str(hdev, devinfo, _DEVPKEY_DEVICE_CLASS)
-            addr = _prop_str(hdev, devinfo, _DEVPKEY_BT_ADDR)
-            dedup = (addr or name).casefold()
-            cur = by_key.get(dedup)
-            if cur is None or rank > cur.get("_rank", 0):
-                by_key[dedup] = {
-                    "name": name,
-                    "pct": pct,
-                    "kind": _guess_kind(name, cls),
-                    "addr": addr,
-                    "_src": src,
-                    "_rank": rank,
-                }
+            rows.append({
+                "name": name,
+                "pct": pct,
+                "kind": _guess_kind(name, cls),
+                "cls": cls,
+                "addr": _prop_str(hdev, devinfo, _DEVPKEY_BT_ADDR),
+                "conn": _prop_int(hdev, devinfo, _DEVPKEY_CONNECTED),
+                "_src": src,
+                "_rank": rank,
+            })
     finally:
         _setupapi.SetupDiDestroyDeviceInfoList(hdev)
+
+    # 同一副蓝牙耳机/音箱在系统里会拆成 A2DP、HFP、BLE 等多个节点，电量属性通常只落在
+    # 其中一个节点上，而该节点的 Connected 可能为 0。只要同地址还有节点在线，就认为在线。
+    need = any(r["conn"] == 0 for r in rows)
+    live_addrs, live_names = _bt_connected_keys() if need else (set(), set())
+
+    for r in rows:
+        if r["conn"] == 0:
+            key_addr = _norm_bt_addr(r["addr"])
+            if key_addr:
+                if key_addr not in live_addrs:
+                    continue
+            elif r["name"].casefold() not in live_names:
+                continue
+        dedup = (_norm_bt_addr(r["addr"]) or r["name"]).casefold()
+        cur = by_key.get(dedup)
+        if cur is None or r["_rank"] > cur.get("_rank", 0):
+            by_key[dedup] = r
+
     out = []
     for v in by_key.values():
         v.pop("_src", None)
         v.pop("_rank", None)
+        v.pop("conn", None)
+        v.pop("cls", None)
+        v.setdefault("charging", False)
         out.append(v)
 
     existing = {d["name"].casefold() for d in out}

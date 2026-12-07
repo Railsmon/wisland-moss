@@ -53,6 +53,19 @@ def _open_control():
         os.startfile("shell:ControlPanelFolder")  # noqa: S606
 
 
+def _launch_as_admin(path: str) -> bool:
+    """以管理员身份启动目标（弹 UAC）。返回是否成功发起。"""
+    if not path:
+        return False
+    try:
+        import ctypes
+        folder = os.path.dirname(path) or None
+        r = ctypes.windll.shell32.ShellExecuteW(None, "runas", path, None, folder, 1)
+        return int(r) > 32
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _draw_win_logo(p: QtGui.QPainter, r: QtCore.QRectF):
     """绘制定制 Win11 蓝色四格徽标。"""
     m = r.width() * 0.14
@@ -697,25 +710,9 @@ class DockBar(QtWidgets.QWidget):
             self._dragging_out = False
 
     def contextMenuEvent(self, e):
-        idx = self._hit_icon(QtCore.QPointF(e.pos()))
-        menu = QtWidgets.QMenu(self)
-        if 0 <= idx < len(self.icons) and self.icons[idx].launcher_idx >= 0:
-            di = self.icons[idx]
-            act_edit = menu.addAction("自定义图标与路径...")
-            act_del = menu.addAction("从 Dock 移除")
-            menu.addSeparator()
-            act_set = menu.addAction("Dock 栏设置...")
-            chosen = menu.exec(e.globalPos())
-            if chosen == act_edit:
-                self._edit_launcher_item(di.launcher_idx)
-            elif chosen == act_del:
-                self._remove_launcher_item(di.launcher_idx)
-            elif chosen == act_set:
-                self.settings_requested.emit()
-        else:
-            act_set = menu.addAction("Dock 栏设置...")
-            if menu.exec(e.globalPos()) == act_set:
-                self.settings_requested.emit()
+        # Dock 右键菜单统一由 mouseReleaseEvent → _show_menu 弹出一次；
+        # 这里吃掉事件，避免 Qt 再弹一套旧菜单（之前会出现两个重叠的选项框）。
+        e.accept()
 
     def _edit_launcher_item(self, launcher_idx: int):
         items = list(cfg.get("launcher") or [])
@@ -969,22 +966,36 @@ class DockBar(QtWidgets.QWidget):
                 pass
             QtCore.QTimer.singleShot(80, self._sync_bottom_z)
 
+    def _popup_z_menu(self, pos: QtCore.QPoint):
+        """窗口层级二级菜单：只在点击「窗口层级」后弹出，不再随鼠标悬停自动展开。"""
+        z = styled_menu(self)
+        cur = self._z_mode()
+        for k, label in (("normal", "普通窗口（不总在最前）"), ("bottom", "贴近桌面底层"), ("top", "始终置顶")):
+            a = z.addAction(("✓  " if cur == k else "    ") + label)
+            a.triggered.connect(lambda _=False, mode=k: (cfg.set("dock.z_mode", mode), cfg.set("dock.always_on_top", mode == "top"), self.apply_window_mode()))
+        z.popup(pos)
+
     def _show_menu(self, idx: int, gpos: QtCore.QPoint):
         m = styled_menu(self)
         if 0 <= idx < len(self.icons):
             di = self.icons[idx]
             m.addAction(f"打开 {di.name}").triggered.connect(di.action)
             if di.launcher_idx >= 0:
+                if di.path and di.kind != "folder":
+                    m.addAction("以管理员身份打开").triggered.connect(
+                        lambda _=False, p=di.path: _launch_as_admin(p))
+                m.addAction("编辑图标与路径…").triggered.connect(
+                    lambda _=False, i=di.launcher_idx: self._edit_launcher_item(i))
                 m.addAction("从 Dock / 快速启动移除").triggered.connect(lambda _=False, i=idx: self._remove_dock_index(i))
             elif di.sys_key:
                 m.addAction("在 Dock 中隐藏此图标").triggered.connect(lambda _=False, i=idx: self._remove_dock_index(i))
             m.addSeparator()
 
-        zm_menu = m.addMenu("窗口层级")
         cur_zm = self._z_mode()
-        for k, label in (("normal", "普通窗口（不总在最前）"), ("bottom", "贴近桌面底层"), ("top", "始终置顶")):
-            a = zm_menu.addAction(("✓  " if cur_zm == k else "    ") + label)
-            a.triggered.connect(lambda _=False, mode=k: (cfg.set("dock.z_mode", mode), cfg.set("dock.always_on_top", mode == "top"), self.apply_window_mode()))
+        cur_label = {"normal": "普通", "bottom": "桌面底层", "top": "置顶"}.get(cur_zm, "普通")
+        a_zm = m.addAction(f"窗口层级（{cur_label}）…")
+        a_zm.triggered.connect(lambda: QtCore.QTimer.singleShot(
+            0, lambda: self._popup_z_menu(QtGui.QCursor.pos())))
 
         a_hide = m.addAction("靠近边缘自动隐藏")
         a_hide.setCheckable(True)
