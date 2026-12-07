@@ -883,6 +883,13 @@ class DockBar(QtWidgets.QWidget):
             self._t.start()
 
     def _tick(self):
+        # 防止快速划出或弹出新窗口漏掉 leaveEvent 导致 Dock 一直处于悬停放大状态
+        if self._mag_target > 0 and not self._dragging:
+            lpos = QtCore.QPointF(self.mapFromGlobal(QtGui.QCursor.pos()))
+            if not self._hit_band().adjusted(-8, -8, 8, 8).contains(lpos):
+                self._mag_target = 0.0
+                self._hover_idx = -1
+                self._inside_band = False
         changed = False
         if self._mouse_axis >= 0 and abs(self._mouse_axis - self._smooth_axis) > 0.25:
             self._smooth_axis += (self._mouse_axis - self._smooth_axis) * 0.28

@@ -11,6 +11,195 @@ from ..widgets import (Card, Hoverable, IconButton, Label, PillButton, ScrollAre
                        Themed, Tile, fmt_bytes, hbox, painter, vbox)
 from .base import Page
 
+_NL_SUBKEY = (
+    r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current"
+    r"\default$windows.data.bluelightreduction.bluelightreductionstate"
+    r"\windows.data.bluelightreduction.bluelightreductionstate"
+)
+
+
+def _night_light_get() -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _NL_SUBKEY) as k:
+            data, _ = winreg.QueryValueEx(k, "Data")
+        return len(data) > 18 and data[18] == 0x15
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _night_light_toggle() -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _NL_SUBKEY, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+            data, typ = winreg.QueryValueEx(k, "Data")
+            b = bytearray(data)
+            if len(b) < 25:
+                return False
+            on = b[18] == 0x15
+            if on:
+                new_b = b[:18] + b[20:]
+                new_b[18] = 0x13
+            else:
+                new_b = b[:18] + bytearray([0x15, 0x00]) + b[18:]
+                new_b[18] = 0x15
+            for i in range(10, 15):
+                if i < len(new_b):
+                    new_b[i] = (new_b[i] + 1) & 0xFF
+                    if new_b[i] != 0:
+                        break
+            winreg.SetValueEx(k, "Data", 0, typ, bytes(new_b))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _hdr_primary_target():
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+
+    class _LUID(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+    class _HEADER(ctypes.Structure):
+        _fields_ = [("type", wintypes.UINT), ("size", wintypes.UINT), ("adapterId", _LUID), ("id", wintypes.UINT)]
+
+    class _PATH_SRC(ctypes.Structure):
+        _fields_ = [("adapterId", _LUID), ("id", wintypes.UINT), ("modeInfoIdx", wintypes.UINT), ("statusFlags", wintypes.UINT)]
+
+    class _PATH_TGT(ctypes.Structure):
+        _fields_ = [("adapterId", _LUID), ("id", wintypes.UINT), ("modeInfoIdx", wintypes.UINT),
+                    ("outputTechnology", wintypes.UINT), ("rotation", wintypes.UINT), ("scaling", wintypes.UINT),
+                    ("refreshNum", wintypes.UINT), ("refreshDen", wintypes.UINT), ("scanLineOrdering", wintypes.UINT),
+                    ("targetAvailable", wintypes.BOOL), ("statusFlags", wintypes.UINT)]
+
+    class _PATH(ctypes.Structure):
+        _fields_ = [("sourceInfo", _PATH_SRC), ("targetInfo", _PATH_TGT), ("flags", wintypes.DWORD)]
+
+    n_paths = wintypes.UINT(0)
+    n_modes = wintypes.UINT(0)
+    if u32.GetDisplayConfigBufferSizes(2, ctypes.byref(n_paths), ctypes.byref(n_modes)) != 0 or not n_paths.value:
+        return None, None, None
+    paths = (_PATH * n_paths.value)()
+    modes = (ctypes.c_byte * (64 * max(1, n_modes.value)))()
+    if u32.QueryDisplayConfig(2, ctypes.byref(n_paths), paths, ctypes.byref(n_modes), modes, None) != 0:
+        return None, None, None
+    return u32, paths[0].targetInfo.adapterId, paths[0].targetInfo.id
+
+
+def _hdr_get() -> tuple[bool, bool]:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class _INFO(ctypes.Structure):
+            _fields_ = [("type", wintypes.UINT), ("size", wintypes.UINT), ("adapterId", _LUID),
+                        ("id", wintypes.UINT), ("value", wintypes.UINT), ("colorEncoding", wintypes.UINT),
+                        ("bitsPerColorChannel", wintypes.UINT)]
+
+        u32, aid, tid = _hdr_primary_target()
+        if not u32:
+            return False, False
+        info = _INFO(9, ctypes.sizeof(_INFO), _LUID(aid.LowPart, aid.HighPart), tid, 0, 0, 0)
+        if u32.DisplayConfigGetDeviceInfo(ctypes.byref(info)) != 0:
+            return False, False
+        supported = bool(info.value & 0x1)
+        enabled = bool(info.value & 0x2)
+        return supported, enabled
+    except Exception:  # noqa: BLE001
+        return False, False
+
+
+def _hdr_set(enable: bool) -> bool:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class _SET(ctypes.Structure):
+            _fields_ = [("type", wintypes.UINT), ("size", wintypes.UINT), ("adapterId", _LUID),
+                        ("id", wintypes.UINT), ("enableAdvancedColor", wintypes.UINT)]
+
+        u32, aid, tid = _hdr_primary_target()
+        if not u32:
+            return False
+        st = _SET(10, ctypes.sizeof(_SET), _LUID(aid.LowPart, aid.HighPart), tid, 1 if enable else 0)
+        return u32.DisplayConfigSetDeviceInfo(ctypes.byref(st)) == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _audio_devices(flow: int) -> tuple[list[tuple[str, str]], str]:
+    """枚举音频输出(flow=0)或输入(flow=1)设备，返回 ([(id, name), ...], default_id)。"""
+    try:
+        from comtypes import CLSCTX_ALL
+        from pycaw.pycaw import AudioUtilities
+        enum = AudioUtilities.GetDeviceEnumerator()
+        cur_id = ""
+        try:
+            cur_id = enum.GetDefaultAudioEndpoint(flow, 1).GetId()
+        except Exception:  # noqa: BLE001
+            pass
+        col = enum.EnumAudioEndpoints(flow, 1)  # DEVICE_STATE_ACTIVE = 1
+        cnt = col.GetCount()
+        out = []
+        for i in range(cnt):
+            dev = col.Item(i)
+            did = dev.GetId()
+            name = did
+            try:
+                from pycaw.pycaw import AudioUtilities as _AU
+                # 用 pycaw CreateDevice 包装读取友好名称
+                wdev = _AU.CreateDevice(dev)
+                if wdev and wdev.FriendlyName:
+                    name = wdev.FriendlyName
+            except Exception:  # noqa: BLE001
+                pass
+            out.append((did, name))
+        return out, cur_id
+    except Exception:  # noqa: BLE001
+        return [], ""
+
+
+def _set_default_audio(dev_id: str) -> bool:
+    """通过 Windows IPolicyConfig 切换默认音频输入/输出设备。"""
+    try:
+        import ctypes
+        from comtypes import CLSCTX_ALL, CoCreateInstance, GUID, IUnknown, COMMETHOD
+
+        class IPolicyConfig(IUnknown):
+            _iid_ = GUID("{f8679f50-850a-41cf-9c72-430f290290c8}")
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, "GetMixFormat"),
+                COMMETHOD([], ctypes.HRESULT, "GetDeviceFormat"),
+                COMMETHOD([], ctypes.HRESULT, "ResetDeviceFormat"),
+                COMMETHOD([], ctypes.HRESULT, "SetDeviceFormat"),
+                COMMETHOD([], ctypes.HRESULT, "GetProcessingPeriod"),
+                COMMETHOD([], ctypes.HRESULT, "SetProcessingPeriod"),
+                COMMETHOD([], ctypes.HRESULT, "GetShareMode"),
+                COMMETHOD([], ctypes.HRESULT, "SetShareMode"),
+                COMMETHOD([], ctypes.HRESULT, "GetPropertyValue"),
+                COMMETHOD([], ctypes.HRESULT, "SetPropertyValue"),
+                COMMETHOD([], ctypes.HRESULT, "SetDefaultEndpoint",
+                          (["in"], ctypes.c_wchar_p, "wszDeviceId"),
+                          (["in"], ctypes.c_uint, "eRole")),
+                COMMETHOD([], ctypes.HRESULT, "SetEndpointVisibility"),
+            ]
+
+        clsid = GUID("{870af99c-171d-4f9e-af0d-e63df40c2bc9}")
+        pc = CoCreateInstance(clsid, interface=IPolicyConfig, clsctx=CLSCTX_ALL)
+        for role in (0, 1, 2):  # eConsole, eMultimedia, eCommunications
+            pc.SetDefaultEndpoint(dev_id, role)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
 Qt = QtCore.Qt
 MODES = [("rule", "规则"), ("global", "全局"), ("direct", "直连")]
 
@@ -79,19 +268,27 @@ class ControlsPage(Page):
         self.vol.moved.connect(self._set_vol)
         self.vol.icon_clicked.connect(lambda: ctx.audio.toggle_mute())
         self.bri.moved.connect(lambda v: ctx.brightness.set(None, round(v * 100)))
+        self.out_btn = PillButton("输出设备", G.VOLUME, height=26)
+        self.in_btn = PillButton("输入设备", "\uE720", height=26)
+        self.out_btn.clicked.connect(lambda: self._audio_menu(0, self.out_btn))
+        self.in_btn.clicked.connect(lambda: self._audio_menu(1, self.in_btn))
         self.wifi = Tile(G.WIFI, "WLAN")
         self.bt = Tile(G.BT, "蓝牙")
         self.proxy = Tile(G.GLOBE, "系统代理")
         self.tun = Tile(G.BOLT, "TUN 模式")
+        self.night = Tile("\uE708", "护眼模式")
+        self.hdr = Tile(G.SUN, "HDR")
         self._radio = {}
         self._clash = {}
         self.wifi.clicked.connect(lambda: self._toggle("wifi"))
         self.bt.clicked.connect(lambda: self._toggle("bt"))
         self.proxy.clicked.connect(lambda: ctx.clash.set_sysproxy(not self._clash.get("sysproxy")))
         self.tun.clicked.connect(lambda: ctx.clash.set_tun(not self._clash.get("tun")))
+        self.night.clicked.connect(self._toggle_night)
+        self.hdr.clicked.connect(self._toggle_hdr)
         grid = QtWidgets.QGridLayout()
         grid.setSpacing(8)
-        for i, t in enumerate((self.wifi, self.bt, self.proxy, self.tun)):
+        for i, t in enumerate((self.wifi, self.bt, self.proxy, self.tun, self.night, self.hdr)):
             grid.addWidget(t, i // 2, i % 2)
 
         # Clash 卡片
@@ -108,13 +305,53 @@ class ControlsPage(Page):
         openv.clicked.connect(lambda: ctx.clash.open_app())
         self.card.setLayout(vbox(hbox(self.clash_state, None, self.speed, openv, spacing=6),
                                  hbox(self.mode, None, self.node, spacing=8), spacing=6, margins=(14, 10, 10, 10)))
-        left = vbox(self.vol, self.bri, self.card, None, spacing=8)
+        left = vbox(self.vol, hbox(self.out_btn, self.in_btn, spacing=6), self.bri, self.card, None, spacing=8)
         for w in (self.card, self.proxy, self.tun):
             w.hide()
         gw = QtWidgets.QWidget()
         gw.setLayout(grid)
         gw.setFixedWidth(270)
         self.setLayout(hbox((left, 1), vbox(None, gw, None), spacing=10))
+
+    def on_show(self):
+        super().on_show()
+        self._refresh_display_toggles()
+
+    def _refresh_display_toggles(self):
+        nl = _night_light_get()
+        self.night.set_state(bool(nl), "已开启" if nl else "已关闭", True)
+        sup, on = _hdr_get()
+        self.hdr.set_state(bool(on), ("已开启" if on else "已关闭") if sup else "不支持", sup)
+
+    def _audio_menu(self, flow: int, btn: PillButton):
+        devs, cur_id = _audio_devices(flow)
+        m = styled_menu(self)
+        if not devs:
+            m.addAction("未检测到可用设备").setEnabled(False)
+        else:
+            for did, name in devs:
+                act = m.addAction(("✓ " if did == cur_id else "   ") + name)
+                act.triggered.connect(lambda _=False, i=did: _set_default_audio(i))
+        m.exec(btn.mapToGlobal(QtCore.QPoint(0, btn.height() + 4)))
+
+    def _toggle_night(self):
+        if not _night_light_toggle():
+            import os
+            os.startfile("ms-settings:nightlight")  # noqa: S606
+            if self.island:
+                self.island.collapse()
+            return
+        self._refresh_display_toggles()
+
+    def _toggle_hdr(self):
+        sup, on = _hdr_get()
+        if not sup or not _hdr_set(not on):
+            import os
+            os.startfile("ms-settings:display")  # noqa: S606
+            if self.island:
+                self.island.collapse()
+            return
+        self._refresh_display_toggles()
 
     def _toggle(self, kind: str):
         """可用就切换开关；检测不到（台式机没蓝牙 / 驱动不支持）时打开对应的系统设置页。"""

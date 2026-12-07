@@ -931,9 +931,15 @@ class CompactView:
         title = self.media.get("title", "")
         artist = self.media.get("artist", "")
         text = f"{title}  ·  {artist}" if artist else title
-        idx, line, _tr = self.lyric_now()
+        idx, line, tr = self.lyric_now()
         if line:
-            text = line
+            lmode = cfg.get("media.lyrics_mode", "orig") or "orig"
+            if lmode == "trans" and tr:
+                text = tr
+            elif lmode == "both" and tr:
+                text = f"{line}  ·  {tr}"
+            else:
+                text = line
         if idx != self._lyr_idx:                      # 换行：旧行上移淡出，新行从下方淡入
             self._lyr_prev = self._lyr_cur if self._lyr_idx != -2 else ""
             self._lyr_idx, self._lyr_t = idx, t

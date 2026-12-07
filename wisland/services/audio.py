@@ -446,6 +446,29 @@ def _init_worker():
         pass
 
 
+def _gamma_set(pct: int) -> bool:
+    """当显示器不支持 DDC/CI 与 WMI 硬件调光时，通过 GDI GammaRamp 实现软件亮度调节。"""
+    try:
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        hdc = u32.GetDC(None)
+        if not hdc:
+            return False
+        try:
+            scale = 0.35 + 0.65 * (max(0, min(100, int(pct))) / 100.0)
+            ramp = (W.WORD * (256 * 3))()
+            for i in range(256):
+                v = min(65535, max(0, int(i * 257 * scale)))
+                ramp[i] = v
+                ramp[256 + i] = v
+                ramp[512 + i] = v
+            return bool(gdi32.SetDeviceGammaRamp(hdc, ctypes.byref(ramp)))
+        finally:
+            u32.ReleaseDC(None, hdc)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class BrightnessService(QtCore.QObject):
     """显示器亮度。
 
@@ -534,6 +557,8 @@ class BrightnessService(QtCore.QObject):
             nm = desc if desc.lower() not in generic else (names.get(m["device"]) or f"显示器 {i + 1}")
             m["name"] = nm
             m["num"] = i + 1
+        if not mons:
+            mons = [{"id": "gamma", "name": "主显示器（软件调光）", "brightness": getattr(self, "_gamma_val", 100), "method": "gamma"}]
         self.monitors = mons
         self._emit()
         if not any(m["method"] for m in mons):
@@ -555,6 +580,9 @@ class BrightnessService(QtCore.QObject):
             if (monitor_id is None or m["id"] == monitor_id) and m["brightness"] != value:
                 m["brightness"] = value
                 dirty = True
+        if any(m.get("method") == "gamma" for m in self.monitors) or not self.monitors:
+            self._gamma_val = value
+            _gamma_set(value)
         if dirty:
             self._emit()
         if not self._debounce.isActive() and not self._busy:

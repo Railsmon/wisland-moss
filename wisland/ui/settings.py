@@ -1238,6 +1238,21 @@ class SettingsWindow(QtWidgets.QWidget):
                     rl.addWidget(QtWidgets.QLabel("隐藏"))
                     rl.addWidget(sw_hide)
                     dev_lay.addWidget(row)
+            hidden_list = [str(x) for x in (cfg.get("wireless.hidden") or []) if str(x).strip()]
+            if hidden_list:
+                hrow = QtWidgets.QWidget()
+                hrow.setStyleSheet("background:transparent")
+                hl = QtWidgets.QHBoxLayout(hrow)
+                hl.setContentsMargins(0, 6, 0, 0)
+                hl.setSpacing(8)
+                hlbl = QtWidgets.QLabel(f"已隐藏 {len(hidden_list)} 个设备（{', '.join(hidden_list[:3])}{'…' if len(hidden_list) > 3 else ''}）")
+                hlbl.setFont(ui_font(11.5))
+                hlbl.setStyleSheet(f"color:{_TEXT2}")
+                btn_unhide = self._btn("恢复显示")
+                btn_unhide.clicked.connect(lambda: (cfg.set("wireless.hidden", []), self.ctx.wireless.refresh(), _rebuild_devs()))
+                hl.addWidget(hlbl, 1)
+                hl.addWidget(btn_unhide)
+                dev_lay.addWidget(hrow)
 
         def _on_wireless_update(state: dict):
             import shiboken6
@@ -1295,6 +1310,11 @@ class SettingsWindow(QtWidgets.QWidget):
         sw_auto.toggled.connect(lambda on: cfg.set("media.auto_show", on))
         sw_lyr = ToggleSwitch(bool(cfg.get("media.lyrics", True)))
         sw_lyr.toggled.connect(lambda on: cfg.set("media.lyrics", on))
+        seg_lyr = SegGroup(
+            [("orig", "仅原文"), ("both", "原文 + 翻译"), ("trans", "仅翻译")],
+            cfg.get("media.lyrics_mode", "orig") or "orig",
+        )
+        seg_lyr.changed.connect(lambda m: (cfg.set("media.lyrics_mode", m), self.ctx.island._kick()))
         sw_ne = ToggleSwitch(bool(cfg.get("media.netease_log", True)))
         sw_ne.toggled.connect(lambda on: cfg.set("media.netease_log", on))
 
@@ -1302,6 +1322,7 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(_build_card([
             _setting_row("播放时自动切到音乐视图", sw_auto, "暂停 8 秒后自动切回原视图"),
             _setting_row("收起态显示滚动歌词", sw_lyr, "优先网易云同步歌词，未匹配时回退 LRCLIB"),
+            _setting_row("歌词显示模式", seg_lyr, "网易云歌词含翻译时可切换仅原文、双语或仅翻译"),
             _setting_row("读取网易云本地日志", sw_ne, "获取歌名、进度与网易云歌曲 ID"),
         ]))
 
@@ -1485,9 +1506,9 @@ class SettingsWindow(QtWidgets.QWidget):
         btn_open.clicked.connect(lambda: (self.ctx.island.expand("usage"), self.ctx.island.raise_()))
 
         sw_codex = ToggleSwitch(bool(cfg.get("usage.show_codex", True)))
-        sw_codex.toggled.connect(lambda on: cfg.set("usage.show_codex", on))
+        sw_codex.toggled.connect(lambda on: (cfg.set("usage.show_codex", on), _refresh_usage_page()))
         sw_ds = ToggleSwitch(bool(cfg.get("usage.show_deepseek", True)))
-        sw_ds.toggled.connect(lambda on: cfg.set("usage.show_deepseek", on))
+        sw_ds.toggled.connect(lambda on: (cfg.set("usage.show_deepseek", on), _refresh_usage_page()))
         sw_alert = ToggleSwitch(bool(cfg.get("usage.low_alert", True)))
         sw_alert.toggled.connect(lambda on: cfg.set("usage.low_alert", on))
         st_thresh = Stepper(int(cfg.get("usage.alert_threshold") or 10), 1, 500, 5, "元")

@@ -77,10 +77,11 @@ class UsagePage(Page):
                 it.widget().deleteLater()
         self.fields.clear()
 
-        specs: list[tuple[str, tuple[str, ...]]] = [
-            ("DeepSeek", ("tokens", "balance")),
-            ("Codex", ("session", "limits")),
-        ]
+        specs: list[tuple[str, tuple[str, ...]]] = []
+        if cfg.get("usage.show_deepseek", True):
+            specs.append(("DeepSeek", ("tokens", "balance")))
+        if cfg.get("usage.show_codex", True):
+            specs.append(("Codex", ("session", "limits")))
         for i, pv in enumerate(cfg.get("usage.providers") or []):
             name = str(pv.get("name") or f"模型 {i + 1}")
             specs.append((name, (f"custom_{i}",)))
@@ -121,12 +122,15 @@ class UsagePage(Page):
             count = latest_session_tokens()
             return "最近本机会话暂无 token 记录" if count is None else f"最近本机会话累计 {count:,} tokens"
 
-        jobs: dict[str, object] = {
-            "tokens": tokens,
-            "balance": self.ctx.translate.balance,
-            "session": session,
-            "limits": codex_limits,
-        }
+        jobs: dict[str, object] = {}
+        if "tokens" in self.fields:
+            jobs["tokens"] = tokens
+        if "balance" in self.fields:
+            jobs["balance"] = self.ctx.translate.balance
+        if "session" in self.fields:
+            jobs["session"] = session
+        if "limits" in self.fields:
+            jobs["limits"] = codex_limits
         for i, pv in enumerate(cfg.get("usage.providers") or []):
             k = f"custom_{i}"
             if k in self.fields:
