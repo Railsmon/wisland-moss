@@ -280,6 +280,29 @@ class Island(QtWidgets.QWidget):
         self._bd_fade_t0 = 0.0
         self._shell_msg = 0
         self._dirty = QtCore.QRect()
+        # ---- 绘制缓存 / 脏标记 ----
+        self._paint_dirty = True
+        self._geom_t = 0.0
+        self._shadow_pm: QtGui.QPixmap | None = None
+        self._shadow_key = None
+        self._gloss_key = None
+        self._gloss_brush: QtGui.QBrush | None = None
+        self._tint_key = None
+        self._tint_brush: QtGui.QBrush | None = None
+        self._rim_key = None
+        self._rim_brush: QtGui.QBrush | None = None
+        # 静态底（阴影 + 毛玻璃 + 色调 + 光泽 + 轮廓）整块烘焙成离屏位图：
+        # 形状不变时每帧只贴图，不再逐帧做 3 次 fillPath + 2 次 strokePath。
+        self._chrome_cur: tuple | None = None
+        self._chrome_prev: tuple | None = None
+        self._chrome_key = None
+        self._plain_path: QtGui.QPainterPath | None = None
+        self._path_plain = False
+        # 尺寸提示缓存：收起态不必每帧重算（内含字体度量，开销不小）
+        self._size_hint: tuple[float, float] | None = None
+        self._size_t = 0.0
+        # HSHELL_FLASH 去重：同一窗口句柄 1.5s 内只处理一次
+        self._flash_seen: dict[int, float] = {}
 
         # ---- 展开内容 ----
         self.content = QtWidgets.QWidget(self)
@@ -316,7 +339,7 @@ class Island(QtWidgets.QWidget):
         self._dbl_filter = _BlankDoubleClick(self)
         QtWidgets.QApplication.instance().installEventFilter(self._dbl_filter)
         self.backdrop.ready.connect(self._on_backdrop)
-        theme.changed.connect(self.update)
+        theme.changed.connect(self._on_theme_changed)
 
         self._place_initial()
         self.refresh_pages()
@@ -687,14 +710,63 @@ class Island(QtWidgets.QWidget):
         if self.timer.interval() != interval:
             self.timer.setInterval(interval)
 
+    def _active_ms(self) -> int:
+        fps = clamp(float(cfg.get("island.fps_active", 60) or 60), 15.0, 144.0)
+        return max(4, round(1000.0 / fps))
+
+    def _idle_ms(self) -> int:
+        fps = clamp(float(cfg.get("island.fps_idle", 24) or 24), 5.0, 60.0)
+        return max(15, round(1000.0 / fps))
+
+    def _media_ms(self) -> int:
+        """仅因播放 / 字幕 / 提醒而需要重绘时的帧率（默认 30，够顺且省一半 CPU）。"""
+        fps = clamp(float(cfg.get("island.fps_media", 30) or 30), 5.0, 144.0)
+        return max(8, round(1000.0 / fps))
+
+    def retune_fps(self):
+        """设置页改帧率后立即生效。"""
+        if self.timer.isActive():
+            self._set_frame_interval(self._frame_ms())
+        self._paint_dirty = True
+
+    def _frame_ms(self) -> int:
+        if self._wants_active_fps():
+            return self._active_ms()
+        if self.compact.busy():
+            return self._media_ms()
+        return self._idle_ms()
+
+    def _wants_active_fps(self) -> bool:
+        if self.expanded or self.mode != "anchored":
+            return True
+        if self._hover_on or abs(self.hover_anim.x) > 0.01 or abs(self.poke.x) > 0.01:
+            return True
+        if self.drips or self._bd_prev is not None:
+            return True
+        for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s):
+            if not s.rest:
+                return True
+        return False
+
+    def _size_target(self) -> tuple[float, float]:
+        """收起态的尺寸提示：内含字体度量，0.15s 内复用上次结果。"""
+        if self.expanded or self.mode != "anchored":
+            return self.target_size()
+        now = time.perf_counter()
+        if self._size_hint is None or now - self._size_t >= 0.15:
+            self._size_hint = self.target_size()
+            self._size_t = now
+        return self._size_hint
+
     def _kick(self):
+        self._paint_dirty = True
         if not self.timer.isActive():
-            self._set_frame_interval(16)
+            self._set_frame_interval(self._active_ms())
             self._last = time.perf_counter()
             self.timer.start()
         elif self.mode != "anchored" or not (self.sw.rest and self.sh.rest and self.poke.rest and self.hover_anim.rest):
-            # 从空闲态进入展开、拖动、悬停缓冲或按压时，立即恢复 60fps。
-            self._set_frame_interval(16)
+            # 从空闲态进入展开、拖动、悬停缓冲或按压时，立即恢复活跃帧率。
+            self._set_frame_interval(self._active_ms())
 
     def _needs_frames(self) -> bool:
         if self.mode != "anchored" or self.drips or self._bd_prev is not None:
@@ -719,7 +791,7 @@ class Island(QtWidgets.QWidget):
                 self.fx.to(cp.x())
                 self.fy.to(cp.y())
         if not self.expanded:
-            cw, ch = self.target_size()
+            cw, ch = self._size_target()
             if abs(self.sw.target - cw) > 0.5 or abs(self.sh.target - ch) > 0.5:
                 if self.content_a.x < 0.12:
                     self.sw.to(cw, 220, 0.88)
@@ -751,8 +823,13 @@ class Island(QtWidgets.QWidget):
             # 小形象看向光标；靠近时开心
             c = self.body.center() + QtCore.QPointF(self._win_origin)
             rel = QtCore.QPointF(QtGui.QCursor.pos()) - c
+            near = abs(rel.x()) < self.body.width() / 2 + 40 and abs(rel.y()) < self.body.height() / 2 + 40
+            old = self.compact.look
+            if (abs(rel.x() - old.x()) > 0.6 or abs(rel.y() - old.y()) > 0.6
+                    or self.compact.near != near):
+                self._paint_dirty = True
             self.compact.look = rel
-            self.compact.near = abs(rel.x()) < self.body.width() / 2 + 40 and abs(rel.y()) < self.body.height() / 2 + 40
+            self.compact.near = near
         if self.expanded:
             # 展开态：越过目标后不再回落到目标以下（保留过冲回弹，但不会比内容小）
             for sp, key in ((self.sw, "w"), (self.sh, "h")):
@@ -798,15 +875,32 @@ class Island(QtWidgets.QWidget):
                     self.veil.setGeometry(self.content.geometry())
                 self.veil.update()
 
-        self._update_geometry()
+        idle_settled = (self.mode == "anchored" and not self.expanded and self.sw.rest and self.sh.rest
+                        and self.poke.rest and self.hover_anim.rest and not self._hover_on
+                        and not self.drips and self._bd_prev is None)
+        pet_frame = (not self.expanded and self.compact_a.x > 0.01 and self.compact.needs_frame())
+        repaint = bool(self._paint_dirty or (not idle_settled) or pet_frame)
+        # 几何只在形状 / 位置真的可能变化时重算：背景交叉淡入期间只需要重绘，不必重算轮廓
+        shape_moving = (self.mode != "anchored" or self.expanded or not (self.sw.rest and self.sh.rest)
+                        or not self.poke.rest or not self.hover_anim.rest or bool(self.drips))
+        wave_on = (self.mode == "anchored" and not self.expanded
+                   and self.compact.mode() == "media" and self.compact.playing())
+        geom_due = shape_moving or wave_on or (now - self._geom_t >= 0.25)
+        if repaint and geom_due:
+            self._geom_t = now
+            self._update_geometry(repaint=True)
+        elif repaint:
+            self.update()
+        if repaint:
+            self._paint_dirty = False
         if not self._needs_frames() and self.mode == "anchored":
             self.timer.stop()
-            self._set_frame_interval(16)
+            self._set_frame_interval(self._active_ms())
         elif self.mode == "anchored" and self.sw.rest and self.sh.rest and self.poke.rest and self.hover_anim.rest and not self.expanded:
-            # 只有常态动画：表情 / 音乐律动 / 提醒时 60fps，空闲（只有圆角呼吸）时 30fps
-            self._set_frame_interval(16 if self.compact.busy() else 33)
+            # 收起空闲：默认 24fps；仅播放 / 字幕时 30fps；悬停 / 展开 / 拖动才回到活跃帧率
+            self._set_frame_interval(self._frame_ms())
         else:
-            self._set_frame_interval(16)
+            self._set_frame_interval(self._active_ms())
 
     # ================================================================ 形状计算
     def _nearest_edge(self, body: QtCore.QRectF) -> tuple[str, float]:
@@ -825,7 +919,7 @@ class Island(QtWidgets.QWidget):
         return {"top": body.top() - line, "bottom": line - body.bottom(),
                 "left": body.left() - line, "right": line - body.right()}[edge]
 
-    def _update_geometry(self, force: bool = False):
+    def _update_geometry(self, force: bool = False, repaint: bool = True):
         strip = self.edge_strip and self.mode == "anchored" and not self.expanded
         w = max(STRIP_DEPTH if self.edge_strip else 40.0, self.sw.x)
         h = max(STRIP_DEPTH if self.edge_strip else 24.0, self.sh.x)
@@ -1039,6 +1133,11 @@ class Island(QtWidgets.QWidget):
                 path = path.united(dp)
         path.setFillRule(Qt.FillRule.WindingFill)
 
+        # 朴素轮廓（不含波动 / 按压 / 颈部 / 水滴）始终记一份：静态底按它烘焙，
+        # 真实轮廓在波动时只需"裁剪 + 贴图"，不必每帧重画毛玻璃与阴影。
+        self._plain_path = body_path(lbody, radii)
+        self._path_plain = (path is body_p)
+
         old = self.path.boundingRect().toAlignedRect()
         self.path = path
         self.body = lbody
@@ -1063,7 +1162,8 @@ class Island(QtWidgets.QWidget):
 
         # ---- 毛玻璃采样（后台线程）：覆盖当前形状 + 目标形状，一次截图够整段展开动画用 ----
         self._request_backdrop()
-        self.update(dirty)
+        if repaint:
+            self.update(dirty)
 
     def _content_rect(self, tw, th, lbody: QtCore.QRectF | None = None) -> QtCore.QRect:
         """内容区：贴着吸附边、沿边居中（窗口坐标）。"""
@@ -1097,7 +1197,7 @@ class Island(QtWidgets.QWidget):
     def _request_backdrop(self):
         moving = self.mode != "anchored" or not (self.sw.rest and self.sh.rest)
         if self.mode == "anchored":
-            tw, th = self.target_size()
+            tw, th = self._size_target()
             strip = self.edge_strip and not self.expanded
             tc = self._center_on_edge(self.edge, self._anchor_along(tw, th), self._anchored_gap(strip), tw, th)
             g = QtCore.QRectF(tc.x() - tw / 2, tc.y() - th / 2, tw, th).toAlignedRect()
@@ -1121,7 +1221,7 @@ class Island(QtWidgets.QWidget):
             interval = 1 / 40
         else:
             fps = max(2.0, float(cfg.get("island.blur_fps", 10)))
-            interval = 1 / (fps if self.expanded else min(fps, 3.0))   # 收起静止时身后画面变化不敏感
+            interval = 1 / (fps if self.expanded else min(fps, 2.0))   # 收起静止时身后画面变化不敏感
             if self.capture_visible():
                 # 参与截图时，每次取背景都要临时把自己排除约 17ms：静止时降低频率，
                 # 让截图 / 录屏几乎总能拍到灵动岛（动画、拖动时仍高频刷新）
@@ -1137,6 +1237,169 @@ class Island(QtWidgets.QWidget):
             self._bd_prev = self._bd_shown            # 旧背景淡出、新背景淡入
             self._bd_fade_t0 = time.perf_counter()
         self._kick()
+
+    def _on_theme_changed(self):
+        self._shadow_key = None
+        self._gloss_key = None
+        self._tint_key = None
+        self._rim_key = None
+        self._chrome_key = None
+        self._chrome_prev = None
+        self._paint_dirty = True
+        self.update()
+
+    # ---------------------------------------------------------------- 静态底缓存
+    CHROME_PAD = 14          # 位图四周留白：够放阴影与轮廓描边
+
+    def _chrome_signature(self) -> tuple:
+        bb = self.body
+        return (round(bb.left(), 1), round(bb.top(), 1), round(bb.width(), 1), round(bb.height(), 1),
+                self.shape, bool(self.expanded), bool(self.edge_strip), theme.dark,
+                id(self.backdrop.state[0]), self._win_origin.x(), self._win_origin.y())
+
+    def _bake_chrome(self, plain: QtGui.QPainterPath):
+        """把「阴影 + 毛玻璃 + 色调 + 光泽 + 轮廓」按朴素轮廓烘焙成两张位图。
+
+        返回 (整块静态底, 只有内部填充, 贴图位置)：形状不变时直接贴整块；
+        轮廓在波动 / 按压时先裁剪再贴内部填充。
+        """
+        bb = plain.boundingRect()
+        pad = self.CHROME_PAD
+        rect = bb.adjusted(-pad, -pad, pad, pad)
+        w = max(1, math.ceil(rect.width()))
+        h = max(1, math.ceil(rect.height()))
+
+        def new_pm():
+            pm = QtGui.QPixmap(w, h)
+            pm.fill(Qt.GlobalColor.transparent)
+            pp = QtGui.QPainter(pm)
+            pp.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            pp.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+            pp.translate(-rect.left(), -rect.top())
+            return pm, pp
+
+        # 1) 内部填充：毛玻璃 + 色调 + 光泽
+        fill_pm, fp = new_pm()
+        self._fill_glass(fp, plain, crossfade=False)
+        fp.end()
+
+        # 2) 整块：阴影 + 内部填充 + 轮廓
+        chrome_pm, cp = new_pm()
+        sp = plain.translated(0, 1.5)
+        for wdt, a in ((14, 5), (8, 9), (4, 14)):
+            cp.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
+        cp.drawPixmap(rect.topLeft(), fill_pm)
+        cp.strokePath(plain, QtGui.QPen(theme.outline(), 1.6))
+        cp.strokePath(plain, QtGui.QPen(self._rim_for(bb), 1.0))
+        cp.end()
+        return chrome_pm, fill_pm, rect
+
+    def _blit_chrome(self, p: QtGui.QPainter, path: QtGui.QPainterPath, pack) -> None:
+        chrome_pm, fill_pm, rect = pack
+        if self._path_plain:
+            p.drawPixmap(rect.topLeft(), chrome_pm)
+            return
+        # 轮廓在波动 / 按压：裁剪到真实轮廓后贴内部填充，再补两道描边
+        plain = self._plain_path
+        p.save()
+        p.setClipPath(path)
+        p.drawPixmap(rect.topLeft(), fill_pm)
+        p.restore()
+        # 贴边时轮廓比朴素圆角多出「耳朵 / 颈部」那一小块：位图填充只覆盖朴素轮廓，
+        # 不补的话两角只剩描边、看起来「没有颜色」。这里用同一套玻璃 + 色调 + 光泽补上。
+        if plain is not None:
+            extra = path.subtracted(plain)
+            if not extra.isEmpty():
+                self._fill_glass(p, extra, crossfade=False)
+        p.strokePath(path, QtGui.QPen(theme.outline(), 1.6))
+        p.strokePath(path, QtGui.QPen(self._rim_for(self.body), 1.0))
+
+    def _paint_chrome(self, p: QtGui.QPainter, path: QtGui.QPainterPath) -> bool:
+        """静态底能走缓存就贴图并返回 True；否则返回 False 交给逐帧绘制。"""
+        plain = self._plain_path
+        if plain is None:
+            return False
+        if self.drips or not (self.sw.rest and self.sh.rest and self.poke.rest and self.hover_anim.rest):
+            return False                     # 形状还在动：重建位图反而更贵
+        key = self._chrome_signature()
+        if self._chrome_cur is None or key != self._chrome_key:
+            # 背景换新：上一张留作淡出层，交叉淡入期间两层叠画
+            if self._chrome_cur is not None and self._bd_prev is not None:
+                self._chrome_prev = self._chrome_cur
+            self._chrome_cur = self._bake_chrome(plain)
+            self._chrome_key = key
+        self._bd_shown = self.backdrop.state
+        fade = (time.perf_counter() - self._bd_fade_t0) / 0.18 if self._bd_prev is not None else 1.0
+        if fade < 1.0 and self._chrome_prev is not None:
+            self._blit_chrome(p, path, self._chrome_prev)
+            p.setOpacity(max(0.0, fade))
+            self._blit_chrome(p, path, self._chrome_cur)
+            p.setOpacity(1.0)
+        else:
+            self._blit_chrome(p, path, self._chrome_cur)
+            if self._bd_prev is not None and fade >= 1.0:
+                self._bd_prev = None
+                self._chrome_prev = None
+        return True
+
+    def _paint_shadow(self, p: QtGui.QPainter, path: QtGui.QPainterPath):
+        """固定阴影缓存：形状静止时复用离屏位图，避免每帧 3 次 strokePath。"""
+        # 展开 / 拖动 / 按压时形状每帧都在变，重建位图反而更贵，直接用描边。
+        static = (self.sw.rest and self.sh.rest and self.poke.rest and self.hover_anim.rest
+                  and not self.drips)
+        if not static:
+            sp = path.translated(0, 1.5)
+            for wdt, a in ((14, 5), (8, 9), (4, 14)):
+                p.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
+            return
+        # 轮廓在波动时也按朴素轮廓烘焙：阴影本身是糊的，看不出差别，但缓存命中率大幅提高
+        src = self._plain_path if self._plain_path is not None else path
+        bb = src.boundingRect()
+        key = (int(round(bb.width())), int(round(bb.height())), self.edge,
+               self.shape, bool(self.expanded), bool(self.edge_strip))
+        if self._shadow_pm is None or key != self._shadow_key:
+            rect = bb.adjusted(-12, -12, 12, 12)
+            pm = QtGui.QPixmap(max(1, math.ceil(rect.width())), max(1, math.ceil(rect.height())))
+            pm.fill(Qt.GlobalColor.transparent)
+            pp = QtGui.QPainter(pm)
+            pp.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            pp.translate(-rect.left(), -rect.top())
+            sp = src.translated(0, 1.5)
+            for wdt, a in ((14, 5), (8, 9), (4, 14)):
+                pp.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
+            pp.end()
+            self._shadow_pm = pm
+            self._shadow_key = key
+        p.drawPixmap(QtCore.QPointF(bb.left() - 12, bb.top() - 12), self._shadow_pm)
+
+    def _tint_for(self, bb: QtCore.QRectF) -> QtGui.QBrush:
+        key = (round(bb.left(), 1), round(bb.top(), 1), round(bb.right(), 1),
+               round(bb.bottom(), 1), theme.dark)
+        if self._tint_brush is None or key != self._tint_key:
+            self._tint_brush = theme.tint_brush(bb)
+            self._tint_key = key
+        return self._tint_brush
+
+    def _gloss_for(self, bb: QtCore.QRectF) -> QtGui.QBrush:
+        key = (round(bb.top(), 1), round(bb.bottom(), 1), theme.dark)
+        if self._gloss_brush is None or key != self._gloss_key:
+            g = QtGui.QLinearGradient(0, bb.top(), 0, bb.bottom())
+            g.setColorAt(0, QtGui.QColor(255, 255, 255, 26 if not theme.dark else 14))
+            g.setColorAt(0.5, QtGui.QColor(255, 255, 255, 0))
+            g.setColorAt(1, QtGui.QColor(255, 255, 255, 10))
+            self._gloss_brush = QtGui.QBrush(g)
+            self._gloss_key = key
+        return self._gloss_brush
+
+    def _rim_for(self, bb: QtCore.QRectF) -> QtGui.QBrush:
+        key = (round(bb.top(), 1), round(bb.bottom(), 1), theme.dark)
+        if self._rim_brush is None or key != self._rim_key:
+            g = QtGui.QLinearGradient(0, bb.top(), 0, bb.bottom())
+            g.setColorAt(0, theme.rim_top())
+            g.setColorAt(1, theme.rim_bottom())
+            self._rim_brush = QtGui.QBrush(g)
+            self._rim_key = key
+        return self._rim_brush
 
     # ================================================================ 绘制
     def paintEvent(self, e):
@@ -1154,27 +1417,23 @@ class Island(QtWidgets.QWidget):
             p.strokePath(path, QtGui.QPen(theme.rim_top(), 0.8))
             self._bd_prev = None
             return
-        # 1) 柔和阴影（几层半透明描边，廉价近似）
-        sp = path.translated(0, 1.5)
-        for wdt, a in ((14, 5), (8, 9), (4, 14)):
-            p.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
-        self._paint_glass(p, path)
-        bb = self.body
-        # 4) 轮廓：外侧极淡暗线 + 内侧高光边
-        p.strokePath(path, QtGui.QPen(theme.outline(), 1.6))
-        rg = QtGui.QLinearGradient(0, bb.top(), 0, bb.bottom())
-        rg.setColorAt(0, theme.rim_top())
-        rg.setColorAt(1, theme.rim_bottom())
-        p.strokePath(path, QtGui.QPen(QtGui.QBrush(rg), 1.0))
-        self._paint_rest(p, path, bb)
+        # 1) 静态底：能走离屏缓存就只贴图（阴影 / 毛玻璃 / 色调 / 光泽 / 轮廓一次搞定）
+        if not self._paint_chrome(p, path):
+            self._paint_shadow(p, path)
+            self._paint_glass(p, path)
+            bb = self.body
+            # 4) 轮廓：外侧极淡暗线 + 内侧高光边
+            p.strokePath(path, QtGui.QPen(theme.outline(), 1.6))
+            p.strokePath(path, QtGui.QPen(self._rim_for(bb), 1.0))
+        self._paint_rest(p, path, self.body)
 
-    def _paint_glass(self, p: QtGui.QPainter, path: QtGui.QPainterPath, crossfade: bool = True):
-        """毛玻璃底 + 色调 + 光泽（灵动岛本体与内容渐显面纱共用）。"""
+    def _fill_glass(self, p: QtGui.QPainter, path: QtGui.QPainterPath, crossfade: bool = True):
+        """毛玻璃底 + 色调 + 光泽（灵动岛本体、内容渐显面纱与离屏烘焙共用）。"""
         base_opacity = p.opacity()
         # 2) 毛玻璃底（新截图与上一张交叉淡入，避免跳变）
         state = self.backdrop.state
         br = self.backdrop.brush_for(state, self._win_origin)
-        fade = (time.perf_counter() - self._bd_fade_t0) / 0.25 if self._bd_prev is not None else 1.0
+        fade = (time.perf_counter() - self._bd_fade_t0) / 0.18 if self._bd_prev is not None else 1.0
         if fade < 1.0:
             prev = self.backdrop.brush_for(self._bd_prev, self._win_origin)
             if prev is not None:
@@ -1192,14 +1451,14 @@ class Island(QtWidgets.QWidget):
                 p.fillPath(path, QtGui.QColor(128, 128, 128, 200))
         if crossfade:
             self._bd_shown = state
-        # 3) 色调 + 纵向光泽
-        p.fillPath(path, theme.tint_brush(self.body))
+        # 3) 色调 + 纵向光泽（同一尺寸下复用画刷）
+        p.fillPath(path, self._tint_for(self.body))
         bb = self.body
-        g = QtGui.QLinearGradient(0, bb.top(), 0, bb.bottom())
-        g.setColorAt(0, QtGui.QColor(255, 255, 255, 26 if not theme.dark else 14))
-        g.setColorAt(0.5, QtGui.QColor(255, 255, 255, 0))
-        g.setColorAt(1, QtGui.QColor(255, 255, 255, 10))
-        p.fillPath(path, g)
+        p.fillPath(path, self._gloss_for(bb))
+
+    # 兼容旧调用点
+    def _paint_glass(self, p: QtGui.QPainter, path: QtGui.QPainterPath, crossfade: bool = True):
+        self._fill_glass(p, path, crossfade)
 
     def _paint_rest(self, p: QtGui.QPainter, path: QtGui.QPainterPath, bb: QtCore.QRectF):
         # 5) 常态动画：沿边缘缓慢游走的流光
@@ -1594,8 +1853,13 @@ class Island(QtWidgets.QWidget):
             elif self._shell_msg and msg.message == self._shell_msg:
                 if int(msg.wParam) == HSHELL_FLASH:
                     hw = int(msg.lParam or 0)
-                    print(f"[shell] HSHELL_FLASH hwnd={hw}", flush=True)
-                    self.flash.emit(hw)
+                    now = time.monotonic()
+                    # 同一窗口句柄 1.5s 内只分发一次，避免连续 flash 刷屏 / 刷日志
+                    if now - self._flash_seen.get(hw, 0.0) >= 1.5:
+                        self._flash_seen[hw] = now
+                        if len(self._flash_seen) > 256:
+                            self._flash_seen = {k: v for k, v in self._flash_seen.items() if now - v < 30}
+                        self.flash.emit(hw)
         except Exception:  # noqa: BLE001
             pass
         return False, 0
@@ -1627,3 +1891,4 @@ class Island(QtWidgets.QWidget):
 
 
 _ = G
+

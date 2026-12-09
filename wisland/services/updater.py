@@ -8,11 +8,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import urllib.error
 import urllib.request
 from typing import Any
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 REPO_URL = "https://github.com/Railsmon/wisland-moss"
 RELEASES_URL = f"{REPO_URL}/releases"
 API_LATEST = "https://api.github.com/repos/Railsmon/wisland-moss/releases/latest"
@@ -53,6 +54,20 @@ def _url_candidates(url: str, use_mirrors: bool = True) -> list[str]:
     return list(dict.fromkeys(candidates))
 
 
+_DIRECT_OPENER = None
+_DIRECT_LOCK = threading.Lock()
+
+
+def _direct_opener():
+    """绕过环境代理的 opener 只建一次（每次 build_opener 都要重读系统证书库）。"""
+    global _DIRECT_OPENER
+    if _DIRECT_OPENER is None:
+        with _DIRECT_LOCK:
+            if _DIRECT_OPENER is None:
+                _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return _DIRECT_OPENER
+
+
 def _open_one(url: str, timeout: float):
     """对单个地址先使用系统默认网络设置，再尝试不使用环境代理的直连。"""
     request = urllib.request.Request(
@@ -72,8 +87,7 @@ def _open_one(url: str, timeout: float):
 
     # 再显式绕过环境代理，避免失效代理配置阻断直连。
     try:
-        direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        return direct_opener.open(request, timeout=timeout)
+        return _direct_opener().open(request, timeout=timeout)
     except Exception as exc:  # noqa: BLE001
         errors.append(exc)
 

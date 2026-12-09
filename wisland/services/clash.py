@@ -158,6 +158,22 @@ def read_sysproxy() -> tuple[bool, str]:
         return False, ""
 
 
+_SYSPROXY_CACHE: tuple[float, tuple[bool, str]] = (0.0, (False, ""))
+_SYSPROXY_TTL = 2.0
+
+
+def read_sysproxy_cached() -> tuple[bool, str]:
+    """系统代理状态 2 秒内复用，避免每秒轮询都读一次注册表。"""
+    global _SYSPROXY_CACHE
+    now = time.monotonic()
+    ts, val = _SYSPROXY_CACHE
+    if now - ts < _SYSPROXY_TTL:
+        return val
+    val = read_sysproxy()
+    _SYSPROXY_CACHE = (now, val)
+    return val
+
+
 def write_sysproxy(enable: bool, port: int):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INET_KEY, 0, winreg.KEY_SET_VALUE) as k:
         winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, 1 if enable else 0)
@@ -188,6 +204,10 @@ class ClashService(QtCore.QObject):
         self._thread: threading.Thread | None = None
         self._last_totals: tuple[float, int, int] | None = None
         self._last_proxies_t = 0.0
+        self._cfg_sig: tuple | None = None
+        self._detect_t = 0.0
+        self._detect_gap = 2.0
+        self._fail_wait = 3.0
         self._proxy_info: dict = {"group": "", "node": "", "nodes": [], "delay": None}
         self.last: dict = {}
 
@@ -205,11 +225,17 @@ class ClashService(QtCore.QObject):
 
     # ---------- config / transport ----------
     def _load_config(self):
+        """读 Clash 配置。文件没改过就复用上次结果，避免每次探测都解析 YAML。"""
         d = expand(cfg.get("clash.config_dir") or "")
         for name in ("config.yaml", "clash-verge.yaml"):
             p = os.path.join(d, name)
-            if not os.path.exists(p):
+            try:
+                st = os.stat(p)
+            except OSError:
                 continue
+            sig = (p, st.st_mtime_ns, st.st_size)
+            if sig == self._cfg_sig:
+                return
             try:
                 import yaml
                 with open(p, encoding="utf-8") as f:
@@ -219,9 +245,14 @@ class ClashService(QtCore.QObject):
             self._secret = str(c.get("secret") or "")
             self._controller = str(c.get("external-controller") or "")
             self._pipe_cfg = str(c.get("external-controller-pipe") or "")
+            self._cfg_sig = sig
             return
 
     def _detect(self):
+        now = time.monotonic()
+        if now - self._detect_t < self._detect_gap:
+            return                      # 刚探测失败过：冷却期内不再重连
+        self._detect_t = now
         self._load_config()
         self._transport = ""
         if self._controller:
@@ -234,12 +265,17 @@ class ClashService(QtCore.QObject):
                 if r.status_code < 500:
                     self._controller = host
                     self._transport = "http"
+                    self._detect_gap = 2.0
                     return
             except Exception:  # noqa: BLE001
                 pass
         self._pipe = find_pipe(self._pipe_cfg)
         if self._pipe:
             self._transport = "pipe"
+            self._detect_gap = 2.0
+            return
+        # 探测失败：下次探测间隔翻倍（2s → 30s 封顶），Clash 没开时不再空转
+        self._detect_gap = min(30.0, max(2.0, self._detect_gap * 2))
 
     def _auth(self) -> dict:
         return {"Authorization": f"Bearer {self._secret}"} if self._secret else {}
@@ -289,16 +325,19 @@ class ClashService(QtCore.QObject):
             t0 = time.monotonic()
             try:
                 d = self._poll()
+                self._fail_wait = 3.0
             except Exception as e:  # noqa: BLE001
-                en, _ = read_sysproxy()
+                en, _ = read_sysproxy_cached()
                 self._last_totals = None
                 down_err = isinstance(e, (FileNotFoundError, _net.TransportError)) or "未运行" in str(e)
                 d = {"ok": False, "error": "Clash 未运行" if down_err else f"Clash 连接失败：{str(e)[:60]}",
                      "running": False, "mode": "", "tun": False, "up": 0, "down": 0, "conns": 0,
                      "group": "", "node": "", "nodes": [], "delay": None, "sysproxy": en, "transport": ""}
+                # Clash 没开时退避：3s → 6s → 12s → 30s，别让线程一直空转重连
+                self._fail_wait = min(30.0, self._fail_wait * 2)
             self.last = d
             self.updated.emit(d)
-            wait = (1.0 if d.get("ok") else 3.0) - (time.monotonic() - t0)
+            wait = (1.0 if d.get("ok") else self._fail_wait) - (time.monotonic() - t0)
             self._wake.wait(max(0.05, wait))
             self._wake.clear()
 
@@ -323,7 +362,7 @@ class ClashService(QtCore.QObject):
                 self._last_proxies_t = time.time()
             except Exception:  # noqa: BLE001
                 pass
-        en, _srv = read_sysproxy()
+        en, _srv = read_sysproxy_cached()
         pi = self._proxy_info
         return {"ok": True, "error": "", "running": True, "mode": mode, "tun": tun,
                 "up": up, "down": down, "conns": len(conn.get("connections") or []),
@@ -368,21 +407,32 @@ class ClashService(QtCore.QObject):
         self._last_proxies_t = 0
         self._wake.set()
 
+    def _reset_detect(self):
+        """用户手动操作时立刻重新探测，不受失败退避冷却影响。"""
+        self._detect_t = 0.0
+        self._detect_gap = 2.0
+        self._wake.set()
+
     # ---------- controls ----------
     def set_mode(self, mode: str):
         if mode not in ("rule", "global", "direct"):
             return
+        self._reset_detect()
         run_bg(self._request, "PATCH", "/configs", {"mode": mode}, on_done=self._after_change)
 
     def select(self, group: str, name: str):
+        self._reset_detect()
         run_bg(self._request, "PUT", "/proxies/" + quote(group, safe=""), {"name": name},
                on_done=self._after_change)
 
     def set_tun(self, enable: bool):
+        self._reset_detect()
         run_bg(self._request, "PATCH", "/configs", {"tun": {"enable": bool(enable)}}, on_done=self._after_change)
 
     def test_delay(self, name: str, cb: Callable[[int | None], None]):
         """测速 -> cb(ms 或 None)（主线程回调）。"""
+        self._reset_detect()
+
         def work():
             path = (f"/proxies/{quote(name, safe='')}/delay?timeout=3000&url={quote(DELAY_URL, safe='')}")
             try:

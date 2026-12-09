@@ -183,6 +183,7 @@ def main():
     from .services.translate import TranslateService
     from .services.weather import WeatherService, weather_glyph
     from .services.wireless import WirelessService
+    from .services.wifi import WifiService
     from .services.focus import FocusService
     from .services.todo import TodoService
     from .services.schedule import ScheduleService
@@ -208,10 +209,13 @@ def main():
     ctx.mailcheck = MailCheckService()
     ctx.wireless = WirelessService()
     ctx.bluetooth = BluetoothService()
+    ctx.wifi = WifiService()
     ctx.focus = FocusService()
     ctx.todo = TodoService()
     ctx.schedule = ScheduleService()
     ctx.perf = PerfService()
+    if cfg.get("island.show_perf", False):
+        ctx.perf.watching = 1        # 收起态要显示性能：按 1 秒采样
     from .live.service import LiveService
     ctx.live = LiveService()
     from .learn.service import LearnService
@@ -539,7 +543,7 @@ def main():
         island._kick()
 
     def on_low_battery(dev):
-        island.activity({"glyph": G.BATTERY, "color": QtGui.QColor("#ff5a52"),
+        island.activity({"glyph": G.BATTERY, "color": theme.sem("danger"),
                          "title": f"{dev.get('name', '无线设备')} 电量低",
                          "sub": f"剩余 {dev.get('pct', 0)}%"}, 4.5)
 
@@ -547,20 +551,29 @@ def main():
     ctx.wireless.low_battery.connect(on_low_battery)
 
     def on_perf(st):
+        # 收起态只有开了「显示性能」才画 CPU；否则别每秒把空闲帧率踢起来重绘
+        if not cfg.get("island.show_perf", False):
+            return
         compact.perf = st
         island._kick()
     ctx.perf.updated.connect(on_perf)
 
     def on_focus_changed(d):
-        compact.pomodoro = d
-        island._kick()
+        # 健康检查每 15s 会带着 sit_seconds 变化重发一次；收起态只关心番茄钟，
+        # 没有实际变化就不要 _kick，否则会周期性把空闲帧率拉回 60fps 造成 CPU 尖峰。
+        key = (d.get("phase"), bool(d.get("running")), int(d.get("remaining_s") or 0),
+               int(d.get("total_s") or 0))
+        if getattr(compact, "_pomo_key", None) != key:
+            compact._pomo_key = key
+            compact.pomodoro = d
+            island._kick()
 
     def on_pomo_alert(a):
-        col = QtGui.QColor("#e84c3d" if a.get("phase") == "focus" else "#35c98e")
+        col = theme.sem("danger") if a.get("phase") == "focus" else theme.sem("ok")
         island.activity({"glyph": G.TIMER, "color": col, "title": a.get("title", ""), "sub": a.get("sub", "")}, 5.0)
 
     def on_health_alert(a):
-        col = QtGui.QColor("#38bdf8" if a.get("kind") == "water" else "#f59e0b")
+        col = theme.sem("info") if a.get("kind") == "water" else theme.sem("warn")
         island.activity({"glyph": G.CLOCK, "color": col, "title": a.get("title", ""), "sub": a.get("sub", "")}, 5.5)
 
     ctx.focus.changed.connect(on_focus_changed)
@@ -568,11 +581,11 @@ def main():
     ctx.focus.health_alert.connect(on_health_alert)
 
     def on_todo_reminder(a):
-        island.activity({"glyph": G.TASKS, "color": QtGui.QColor("#f59e0b"),
+        island.activity({"glyph": G.TASKS, "color": theme.sem("warn"),
                          "title": a.get("title", ""), "sub": a.get("sub", "")}, 5.5)
 
     def on_schedule_reminder(a):
-        island.activity({"glyph": G.CALENDAR, "color": QtGui.QColor("#8b5cf6"),
+        island.activity({"glyph": G.CALENDAR, "color": theme.sem("purple"),
                          "title": a.get("title", ""), "sub": a.get("sub", "")}, 5.5)
 
     ctx.todo.reminder.connect(on_todo_reminder)

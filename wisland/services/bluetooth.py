@@ -67,8 +67,27 @@ async def _paired_async() -> list[dict]:
             paired = bool(info.pairing.is_paired) if info.pairing is not None else True
         except Exception:  # noqa: BLE001
             paired = True
-        out.append({"id": info.id, "name": info.name or "蓝牙设备", "paired": paired})
+        out.append({"id": info.id, "name": info.name or "蓝牙设备", "paired": paired,
+                    "connected": await _connected_async(info.id)})
     return out
+
+
+async def _connected_async(device_id: str) -> bool:
+    """读取设备当前是否已连接（BluetoothConnectionStatus.CONNECTED == 1）。"""
+    if BluetoothDevice is None:
+        return False
+    try:
+        dev = await BluetoothDevice.from_id_async(device_id)
+        if dev is None:
+            return False
+        st = dev.connection_status
+        try:
+            return int(st) == 1
+        except Exception:  # noqa: BLE001
+            s = str(st).upper()
+            return s.endswith("CONNECTED") and "DISCONNECTED" not in s
+    except Exception:  # noqa: BLE001
+        return False
 
 
 async def _scan_async(seconds: float) -> list[dict]:
@@ -83,7 +102,8 @@ async def _scan_async(seconds: float) -> list[dict]:
     def on_added(_sender, info):
         try:
             if info.id and info.id not in found:
-                found[info.id] = {"id": info.id, "name": info.name or "蓝牙设备", "paired": False}
+                found[info.id] = {"id": info.id, "name": info.name or "蓝牙设备", "paired": False,
+                                 "connected": False}
         except Exception:  # noqa: BLE001
             pass
 

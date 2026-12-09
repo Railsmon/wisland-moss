@@ -4,9 +4,27 @@ from __future__ import annotations
 
 import json
 import socket
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+
+# opener（含 HTTPS 处理器与 SSL 上下文）只建一次：每次 build_opener() 都会重新
+# create_default_context() + load_default_certs()，读一遍系统证书库，几十毫秒就没了。
+_OPENERS: dict[bool, urllib.request.OpenerDirector] = {}
+_OPENERS_LOCK = threading.Lock()
+
+
+def _opener(trust_env: bool) -> urllib.request.OpenerDirector:
+    op = _OPENERS.get(trust_env)
+    if op is None:
+        with _OPENERS_LOCK:
+            op = _OPENERS.get(trust_env)
+            if op is None:
+                op = (urllib.request.build_opener() if trust_env
+                      else urllib.request.build_opener(urllib.request.ProxyHandler({})))
+                _OPENERS[trust_env] = op
+    return op
 
 
 class TransportError(Exception):
@@ -57,7 +75,7 @@ def request(
         sep = "&" if "?" in url else "?"
         url = url + sep + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, data=content, headers=headers or {}, method=method.upper())
-    opener = urllib.request.build_opener() if trust_env else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = _opener(trust_env)
     try:
         with opener.open(req, timeout=timeout) as resp:
             return Response(resp.status, resp.read())

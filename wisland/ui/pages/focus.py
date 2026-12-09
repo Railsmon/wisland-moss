@@ -13,7 +13,7 @@ Qt = QtCore.Qt
 
 
 def _draw_drop(p: QtGui.QPainter, cx: float, cy: float, r: float):
-    col = QtGui.QColor("#38bdf8")
+    col = theme.sem("info")
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(col)
     path = QtGui.QPainterPath()
@@ -50,7 +50,7 @@ class PomodoroRing(QtWidgets.QWidget, Themed):
         p.drawEllipse(r)
         frac = 1.0 - (self.remaining_s / self.total_s) if self.phase != "idle" else 0.0
         if frac > 0.001:
-            col = QtGui.QColor("#e84c3d" if self.phase == "focus" else "#35c98e")
+            col = theme.sem("danger") if self.phase == "focus" else theme.sem("ok")
             p.setPen(QtGui.QPen(col, 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawArc(r, 90 * 16, -round(360 * 16 * max(0.0, min(1.0, frac))))
         cx, cy = r.center().x(), r.center().y()
@@ -69,9 +69,10 @@ class PomodoroRing(QtWidgets.QWidget, Themed):
 
 
 class MiniBar(QtWidgets.QWidget, Themed):
-    def __init__(self, color: str, parent=None):
+    def __init__(self, color=None, token: str | None = None, parent=None):
         super().__init__(parent)
-        self.color = QtGui.QColor(color)
+        self.token = token
+        self.color = None if token else QtGui.QColor(color)
         self.frac = 0.0
         self.setFixedHeight(6)
         self._hook_theme()
@@ -87,7 +88,7 @@ class MiniBar(QtWidgets.QWidget, Themed):
         p.setBrush(theme.track())
         p.drawRoundedRect(r, 3, 3)
         if self.frac > 0.01:
-            p.setBrush(self.color)
+            p.setBrush(theme.sem(self.token) if self.token else self.color)
             p.drawRoundedRect(QtCore.QRectF(r.x(), r.y(), max(6.0, r.width() * self.frac), r.height()), 3, 3)
 
 
@@ -128,7 +129,7 @@ class FocusPage(Page):
         water_card = Card(radius=18)
         self.water_val = Label("0 / 2000 ml", 14, W.DemiBold, num=True,
                                align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.water_bar = MiniBar("#38bdf8")
+        self.water_bar = MiniBar(token="info")
         self.water_sub = Label("", 11, level=3)
         self.btn_water = PillButton("+250 ml 喝一杯", height=28)
         self.btn_water.clicked.connect(lambda: ctx.focus.drink_water())
@@ -141,12 +142,12 @@ class FocusPage(Page):
 
         # ---- 右下：久坐提醒 ----
         sit_card = Card(radius=18)
-        sit_ic = Label(G.CLOCK, 14, color=QtGui.QColor("#f59e0b"))
+        sit_ic = Label(G.CLOCK, 14, token="warn")
         sit_ic.font_ = icon_font(15)
         sit_ic.setFixedWidth(20)
         self.sit_val = Label("0 分钟", 14, W.DemiBold, num=True,
                              align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.sit_bar = MiniBar("#f59e0b")
+        self.sit_bar = MiniBar(token="warn")
         self.sit_sub = Label("", 11, level=3)
         self.btn_stand = PillButton("起身了", G.CHECK, height=28)
         self.btn_snooze = PillButton("延后 10 分", height=28)

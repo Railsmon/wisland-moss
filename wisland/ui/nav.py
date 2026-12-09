@@ -329,7 +329,7 @@ class NavBar(QtWidgets.QWidget):
                 p.restore()
             n = self.badges.get(key, 0)
             if n:
-                p.setBrush(QtGui.QColor("#ff453a"))
+                p.setBrush(theme.sem("danger"))
                 p.setPen(Qt.PenStyle.NoPen)
                 p.drawEllipse(QtCore.QPointF(r.x() + ICON_W / 2 + 7, r.y() + 8), 3.2, 3.2)
         # 调整顺序模式：虚线框跟随平滑位置

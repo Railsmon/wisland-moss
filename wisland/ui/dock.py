@@ -13,14 +13,17 @@ import ctypes
 import math
 import os
 import subprocess
+import time
 from ctypes import wintypes
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.config import cfg, expand
+from .anim import Spring, clamp
 from .pages.launch import file_icon, make_launch_entry
 from .pages.system import styled_menu
 from .theme import G, W, icon_font, theme, ui_font
+
 
 Qt = QtCore.Qt
 _VK_LWIN = 0x5B
@@ -147,7 +150,7 @@ class _DragGhost(QtWidgets.QWidget):
             # 右上角红色删除圆徽章 + 底部「松手移除」胶囊
             badge = QtCore.QRectF(icon_r.right() - 14, icon_r.top() - 2, 18, 18)
             p.setPen(QtCore.Qt.PenStyle.NoPen)
-            p.setBrush(QtGui.QColor("#ef4444"))
+            p.setBrush(theme.sem("danger"))
             p.drawEllipse(badge)
             p.setFont(icon_font(9))
             p.setPen(QtGui.QColor("#ffffff"))
@@ -211,8 +214,13 @@ class DockBar(QtWidgets.QWidget):
         self._hidden_by_auto = False
         self._auto_leave_at = 0.0
 
-        self._t = QtCore.QTimer(self, interval=16, timeout=self._tick)
+        self._t = QtCore.QTimer(self, interval=8, timeout=self._tick)
         self._t.setTimerType(Qt.TimerType.PreciseTimer)
+        self._last_t = time.perf_counter()
+        # 波浪跟随用弹簧（按真实时间步进，帧率变化时手感不变）：
+        #   _axis_sp 跟随鼠标轴向位置，_mag_sp 控制放大强度进出
+        self._axis_sp = Spring(0.0, 900.0, 1.0, 0.15)
+        self._mag_sp = Spring(0.0, 800.0, 1.0, 0.008)
         self._run_timer = QtCore.QTimer(self, interval=2500, timeout=self._poll_running)
         self._auto_timer = QtCore.QTimer(self, interval=90, timeout=self._poll_auto_hide)
         theme.changed.connect(self.update)
@@ -568,7 +576,8 @@ class DockBar(QtWidgets.QWidget):
 
     # ---------------------------------------------------------------- 波浪放大算法
     def _sigma(self) -> float:
-        return self._icon_size() * 1.48
+        # 波浪宽度：越窄，鼠标下的图标越接近满倍率、两侧衰减越快，放大观感更明显
+        return self._icon_size() * 1.12
 
     def _scale_for(self, base_c: float, axis: float) -> float:
         ms = self._max_scale()
@@ -606,12 +615,12 @@ class DockBar(QtWidgets.QWidget):
         if axis >= 0 and self._mag > 0.002:
             offsets = [0.0] * n
             for i in range(n):
-                extra_i = (scales[i] - 1.0) * icon * 0.52
+                extra_i = (scales[i] - 1.0) * icon * 0.62
                 for j in range(n):
                     if j < i:
-                        offsets[j] -= extra_i * (0.55 ** abs(j - i))
+                        offsets[j] -= extra_i * (0.6 ** abs(j - i))
                     elif j > i:
-                        offsets[j] += extra_i * (0.55 ** abs(j - i))
+                        offsets[j] += extra_i * (0.6 ** abs(j - i))
             shifted = [self._base_centers[i] + offsets[i] for i in range(n)]
             min_gap = gap * 0.85
             for i in range(1, n):
@@ -640,7 +649,7 @@ class DockBar(QtWidgets.QWidget):
                         jump = abs(math.sin(elapsed / 0.68 * math.pi * 2.0)) * math.exp(-elapsed * 2.4) * (icon * 0.48)
                     else:
                         self.icons[i].bounce_t = 0.0
-                lift = (sc - 1.0) * (icon * 0.16) + jump
+                lift = (sc - 1.0) * (icon * 0.22) + jump
                 rects.append(QtCore.QRectF(cx - sz / 2, base_bottom - sz - lift, sz, sz))
             first_l = rects[0].left() - shelf_pad
             last_r = rects[-1].right() + shelf_pad
@@ -690,15 +699,37 @@ class DockBar(QtWidgets.QWidget):
         return u.adjusted(-12, -10, 12, 10)
 
     def _hit_icon(self, pos: QtCore.QPointF) -> int:
-        best = -1
-        best_d = 1e9
-        for i, r in enumerate(self._cur_rects):
-            if r.adjusted(-6, -8, 6, 12).contains(pos):
-                c = r.center().y() if self._is_vertical() else r.center().x()
-                d = abs(self._axis(pos) - c)
-                if d < best_d:
-                    best_d = d
-                    best = i
+        """命中图标：按静态基准中心取最近的一个，图标之间的缝隙也算命中。
+
+        之前用当前（已被波浪推开的）图标矩形判定，鼠标划过两个图标之间的缝隙时
+        会判成"没悬停"，名称气泡随之消失再重现，看起来就是划过去顿一下。
+        """
+        n = len(self.icons)
+        if n == 0:
+            return -1
+        axis = self._axis(pos)
+        centers = self._base_centers
+        if len(centers) != n:
+            centers = [
+                (r.center().y() if self._is_vertical() else r.center().x())
+                for r in self._cur_rects
+            ]
+            if len(centers) != n:
+                return -1
+        icon = self._icon_size()
+        gap = self._icon_gap()
+        lo, hi = min(centers), max(centers)
+        # 最外侧再多给半个间距，超出才认为没有悬停
+        if axis < lo - icon * 0.5 - gap * 0.5 - 2.0 or axis > hi + icon * 0.5 + gap * 0.5 + 2.0:
+            return -1
+        if not self._hit_band().contains(pos):
+            return -1
+        best = min(range(n), key=lambda i: abs(centers[i] - axis))
+        cur = self._hover_idx
+        if 0 <= cur < n and cur != best:
+            # 迟滞：鼠标正好压在两个图标的交界处来回抖时，别让名称气泡来回闪
+            if abs(centers[cur] - axis) - abs(centers[best] - axis) < 3.0:
+                return cur
         return best
 
     def mousePressEvent(self, e):
@@ -860,55 +891,69 @@ class DockBar(QtWidgets.QWidget):
         self._inside_band = in_band
         if in_band:
             self._mouse_axis = self._axis(pos)
-            if self._smooth_axis < 0:
-                self._smooth_axis = self._mouse_axis
             self._mag_target = 1.0
             self._hover_idx = self._hit_icon(pos)
         else:
             self._mag_target = 0.0
             self._hover_idx = -1
+        self._wake()
+
+    def _wake(self):
+        """启动动画计时器（重新起算时间步，避免第一帧 dt 过大）。"""
         if not self._t.isActive():
+            self._last_t = time.perf_counter()
             self._t.start()
 
     def leaveEvent(self, e):
         if self._dragging:
             return
-        self._inside_band = False
-        self._mag_target = 0.0
-        self._hover_idx = -1
-        if not self._t.isActive():
-            self._t.start()
+        # 不要在这里立刻收起：窗口被重新置顶、图标放大重绘时，Windows 会发来"假" leaveEvent
+        # （实测此时 widgetAt(光标) 仍然是 DockBar 自己），一收到就收放会让鼠标划过图标时顿一下。
+        # 真正离开由 _tick 里的光标位置校验负责，这里只需要保证计时器在跑。
+        self._wake()
 
     def _tick(self):
+        now = time.perf_counter()
+        dt = min(0.05, max(1 / 480, now - self._last_t))
+        self._last_t = now
         # 防止快速划出或弹出新窗口漏掉 leaveEvent 导致 Dock 一直处于悬停放大状态
         if self._mag_target > 0 and not self._dragging:
-            lpos = QtCore.QPointF(self.mapFromGlobal(QtGui.QCursor.pos()))
-            if not self._hit_band().adjusted(-8, -8, 8, 8).contains(lpos):
+            if not self.isVisible():
+                # Dock 被隐藏（关闭/自动隐藏）时立刻收放，避免计时器空转
                 self._mag_target = 0.0
                 self._hover_idx = -1
                 self._inside_band = False
-        changed = False
-        if self._mouse_axis >= 0 and abs(self._mouse_axis - self._smooth_axis) > 0.25:
-            self._smooth_axis += (self._mouse_axis - self._smooth_axis) * 0.28
-            changed = True
-        elif self._mouse_axis >= 0:
-            self._smooth_axis = self._mouse_axis
+            else:
+                lpos = QtCore.QPointF(self.mapFromGlobal(QtGui.QCursor.pos()))
+                if not self._hit_band().adjusted(-8, -8, 8, 8).contains(lpos):
+                    self._mag_target = 0.0
+                    self._hover_idx = -1
+                    self._inside_band = False
 
-        if abs(self._mag_target - self._mag) > 0.004:
-            rate = 0.24 if self._mag_target > self._mag else 0.16
-            self._mag += (self._mag_target - self._mag) * rate
-            changed = True
-        else:
-            self._mag = self._mag_target
+        # 轴向跟随：刚进入时直接贴到鼠标位置，之后用弹簧平滑追（带一点惯性，滑动更跟手）
+        if self._mouse_axis >= 0:
+            if self._smooth_axis < 0:
+                self._axis_sp.snap(self._mouse_axis)
+                self._smooth_axis = self._mouse_axis
+            self._axis_sp.to(self._mouse_axis)
+        self._mag_sp.to(self._mag_target)
 
-        if any(di.bounce_t > 0 for di in self.icons):
-            changed = True
+        self._axis_sp.step(dt)
+        self._mag_sp.step(dt)
+        mag = clamp(self._mag_sp.x, 0.0, 1.0)
+        if self._mouse_axis >= 0:
+            self._smooth_axis = self._axis_sp.x
+        self._mag = mag
+
+        changed = (not self._axis_sp.rest) or (not self._mag_sp.rest) \
+            or abs(self._mag_target - self._mag) > 0.004 or any(di.bounce_t > 0 for di in self.icons)
 
         self._recompute_wave()
         self.update()
-        if not changed and abs(self._mag_target - self._mag) <= 0.004:
+        if not changed:
             if self._mag_target == 0.0:
                 self._mag = 0.0
+                self._mag_sp.snap(0.0)
                 self._smooth_axis = -1.0
                 self._mouse_axis = -1.0
                 self._recompute_wave()
@@ -958,8 +1003,7 @@ class DockBar(QtWidgets.QWidget):
             return
         if 0 <= idx < len(self.icons):
             self.icons[idx].bounce_t = QtCore.QTime.currentTime().msecsSinceStartOfDay() / 1000.0
-            if not self._t.isActive():
-                self._t.start()
+            self._wake()
             try:
                 self.icons[idx].action()
             except Exception:  # noqa: BLE001

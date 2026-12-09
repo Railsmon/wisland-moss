@@ -312,7 +312,7 @@ class Hourly(QtWidgets.QWidget, Themed):
             pop = it.get("pop") or 0
             if pop >= 0.2:
                 p.setFont(ui_font(10, num=True))
-                p.setPen(QtGui.QColor("#4f9cff"))
+                p.setPen(theme.sem("info"))
                 p.drawText(QtCore.QRectF(x, 62, cw, 14), Qt.AlignmentFlag.AlignCenter, f"{round(pop * 100)}%")
 
 
@@ -355,7 +355,7 @@ class Daily(QtWidgets.QWidget, Themed):
             pop = it.get("pop") or 0
             if pop >= 0.2:
                 p.setFont(ui_font(10, num=True))
-                p.setPen(QtGui.QColor("#4f9cff"))
+                p.setPen(theme.sem("info"))
                 p.drawText(QtCore.QRectF(70, y, 26, rh), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                            f"{round(pop * 100)}%")
             p.setFont(ui_font(12, num=True))
@@ -372,8 +372,8 @@ class Daily(QtWidgets.QWidget, Themed):
             x0 = bx + bw * (it["min"] - lo) / span
             x1 = bx + bw * (it["max"] - lo) / span
             g2 = QtGui.QLinearGradient(bx, 0, bx + bw, 0)
-            g2.setColorAt(0, QtGui.QColor("#5ac8fa"))
-            g2.setColorAt(1, QtGui.QColor("#ff9f0a"))
+            g2.setColorAt(0, theme.sem("info"))
+            g2.setColorAt(1, theme.sem("warn"))
             p.setBrush(g2)
             p.drawRoundedRect(QtCore.QRectF(x0, y + rh / 2 - 2.5, max(5, x1 - x0), 5), 2.5, 2.5)
 

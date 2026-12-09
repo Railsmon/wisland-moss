@@ -59,7 +59,7 @@ class _Tee:
 
 
 os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
-_log = open(os.path.join(ROOT, "data", "wisland.log"), "a", encoding="utf-8", buffering=1)
+_log = open(os.path.join(ROOT, "data", "wisland.log"), "a", encoding="utf-8", buffering=64 * 1024)
 sys.stdout = _Tee(sys.stdout, _log)
 sys.stderr = _Tee(sys.stderr, _log)
 

@@ -8,8 +8,9 @@ from ...core.bg import run_bg
 from ..anim import clamp
 from ..theme import UI_FONT, G, W, icon_font, theme, ui_font
 from ..widgets import (Card, Hoverable, IconButton, Label, PillButton, ScrollArea, Segmented, Slider, Sparkline,
-                       Themed, Tile, fmt_bytes, hbox, painter, vbox)
+                        SplitTile, Themed, Tile, fmt_bytes, hbox, painter, vbox)
 from .base import Page
+from .radios import SUB_H, BtSubView, WifiSubView
 
 _NL_SUBKEY = (
     r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current"
@@ -276,16 +277,20 @@ class ControlsPage(Page):
         self._audio_names = {0: {}, 1: {}}
         self.out_btn.clicked.connect(lambda: self._audio_menu(0, self.out_btn))
         self.in_btn.clicked.connect(lambda: self._audio_menu(1, self.in_btn))
-        self.wifi = Tile(G.WIFI, "WLAN")
-        self.bt = Tile(G.BT, "蓝牙")
+        self.wifi = SplitTile(G.WIFI, "WLAN")
+        self.bt = SplitTile(G.BT, "蓝牙")
         self.proxy = Tile(G.GLOBE, "系统代理")
         self.tun = Tile(G.BOLT, "TUN 模式")
         self.night = Tile("\uE708", "护眼模式")
         self.hdr = Tile(G.SUN, "HDR")
         self._radio = {}
         self._clash = {}
+        self._base_h = self.height
+        # 左半磁贴切换开关，右半 ">" 打开页内子页面（Windows 11 快捷设置风格）
         self.wifi.clicked.connect(lambda: self._toggle("wifi"))
-        self.bt.clicked.connect(self._open_bluetooth)
+        self.wifi.more_clicked.connect(lambda: self._open_sub("wifi"))
+        self.bt.clicked.connect(lambda: self._toggle("bt"))
+        self.bt.more_clicked.connect(lambda: self._open_sub("bt"))
         self.proxy.clicked.connect(lambda: ctx.clash.set_sysproxy(not self._clash.get("sysproxy")))
         self.tun.clicked.connect(lambda: ctx.clash.set_tun(not self._clash.get("tun")))
         self.night.clicked.connect(self._toggle_night)
@@ -314,12 +319,19 @@ class ControlsPage(Page):
             w.hide()
         gw = QtWidgets.QWidget()
         gw.setLayout(grid)
-        gw.setFixedWidth(270)
-        self.setLayout(hbox((left, 1), vbox(None, gw, None), spacing=10))
-
-    def on_show(self):
-        super().on_show()
-        self._refresh_display_toggles()
+        gw.setFixedWidth(286)
+        main = QtWidgets.QWidget()
+        main.setLayout(hbox((left, 1), vbox(None, gw, None), spacing=10))
+        # 主视图 / 蓝牙子页面 / WLAN 子页面 在同一页内切换，岛高度跟着变
+        self.views = QtWidgets.QStackedWidget()
+        self.bt_sub = BtSubView(ctx)
+        self.wifi_sub = WifiSubView(ctx)
+        self.views.addWidget(main)
+        self.views.addWidget(self.bt_sub)
+        self.views.addWidget(self.wifi_sub)
+        self.bt_sub.back.connect(self._close_sub)
+        self.wifi_sub.back.connect(self._close_sub)
+        self.setLayout(vbox((self.views, 1), spacing=0))
 
     def _refresh_display_toggles(self):
         nl = _night_light_get()
@@ -385,14 +397,22 @@ class ControlsPage(Page):
             return
         self._refresh_display_toggles()
 
-    def _open_bluetooth(self):
-        """点蓝牙磁贴：没有适配器时直接开系统设置，否则打开设备/配对面板。"""
-        if not self._radio.get("bt_available", True):
-            self._toggle("bt")
+    def _open_sub(self, kind: str):
+        """点磁贴右半的 ">"：在页内打开蓝牙 / WLAN 子页面，并把岛撑高。"""
+        view = self.bt_sub if kind == "bt" else self.wifi_sub
+        self.views.setCurrentWidget(view)
+        view.set_radio(self._radio)
+        view.on_open()
+        self.set_height(SUB_H)
+
+    def _close_sub(self):
+        if self.views.currentIndex() == 0:
             return
-        from ..btpanel import BluetoothPanel
-        panel = BluetoothPanel(self.ctx, self.window())
-        panel.exec()
+        cur = self.views.currentWidget()
+        if hasattr(cur, "on_close"):
+            cur.on_close()
+        self.views.setCurrentIndex(0)
+        self.set_height(self._base_h)
 
     def _toggle(self, kind: str):
         """可用就切换开关；检测不到（台式机没蓝牙 / 驱动不支持）时打开对应的系统设置页。"""
@@ -438,6 +458,8 @@ class ControlsPage(Page):
         bt_ok = d.get("bt_available", True)
         self.bt.set_state(bool(d.get("bt_on")),
                           ("已开启" if d.get("bt_on") else "已关闭") if bt_ok else "未检测到 · 点击打开设置", bt_ok)
+        self.bt_sub.set_radio(d)
+        self.wifi_sub.set_radio(d)
 
     def set_clash(self, d: dict):
         self._clash = d
@@ -482,8 +504,13 @@ class ControlsPage(Page):
 
     def on_show(self):
         super().on_show()
+        self._refresh_display_toggles()
         self.ctx.brightness.refresh()
         self.ctx.radio.refresh()
+
+    def on_hide(self):
+        super().on_hide()
+        self._close_sub()
 
 
 # ======================================================================== 窗口切换
@@ -600,86 +627,3 @@ class TasksPage(Page):
         super().on_hide()
         self.timer.stop()
 
-
-# ======================================================================== 性能
-class Meter(Card):
-    def __init__(self, title: str, color: str, parent=None):
-        super().__init__(parent, 18)
-        self.t = Label(title, 12, W.DemiBold, level=2)
-        self.v = Label("--", 22, W.DemiBold, num=True)
-        self.v.setFixedHeight(30)
-        self.sub = Label("", 10.5, level=3)
-        self.spark = Sparkline(color=QtGui.QColor(color), fixed_max=100)
-        self.spark.setFixedHeight(40)
-        self.setLayout(vbox(hbox(self.t, None, self.sub), self.v, self.spark, spacing=0, margins=(12, 8, 12, 8)))
-
-
-class PerfPage(Page):
-    key, glyph, title, height = "perf", G.PULSE, "性能", 296
-
-    def __init__(self, ctx):
-        super().__init__(ctx)
-        self.cpu = Meter("CPU", "#4f8cff")
-        self.gpu = Meter("GPU", "#bf5af2")
-        self.mem = Meter("内存", "#30d158")
-        self.net = Card(radius=18)
-        self.net_up = Label("", 12, W.Medium, num=True)
-        self.net_dn = Label("", 12, W.Medium, num=True)
-        self.disk = Label("", 11, level=3, num=True)
-        self.sp_up = Sparkline(color=QtGui.QColor("#ff9f0a"))
-        self.sp_dn = Sparkline(color=QtGui.QColor("#64d2ff"))
-        for s in (self.sp_up, self.sp_dn):
-            s.setFixedHeight(28)
-        self.net.setLayout(vbox(hbox(Label("网络", 12, W.DemiBold, level=2), None, self.disk),
-                                hbox(self.net_up, (self.sp_up, 1), spacing=6),
-                                hbox(self.net_dn, (self.sp_dn, 1), spacing=6), spacing=2, margins=(12, 8, 12, 8)))
-        self.top = Label("", 11.5, level=2, wrap=True)
-        self.top.setFixedHeight(84)
-        topcard = Card(radius=18)
-        topcard.setLayout(vbox(Label("占用最高", 12, W.DemiBold, level=2), self.top, spacing=2, margins=(12, 8, 12, 8)))
-        self.setLayout(vbox(hbox(self.cpu, self.gpu, self.mem, spacing=8),
-                            hbox((self.net, 3), (topcard, 2), spacing=8), spacing=8))
-        self.ttimer = QtCore.QTimer(self, interval=3000, timeout=self._top)
-        for l in (self.net_up, self.net_dn):
-            l.setFixedWidth(84)
-
-    def set_data(self, d: dict):
-        if not self.active:
-            return
-        h = d.get("history") or {}
-        self.cpu.v.setText(f"{d.get('cpu', 0):.0f}%")
-        self.cpu.spark.set_values(h.get("cpu") or [])
-        cores = d.get("cpu_per_core") or []
-        self.cpu.sub.setText(f"{len(cores)} 线程" if cores else "")
-        g = d.get("gpu")
-        self.gpu.v.setText("--" if g is None else f"{g:.0f}%")
-        self.gpu.spark.set_values([x for x in (h.get("gpu") or []) if x is not None])
-        gm = d.get("gpu_mem")
-        self.gpu.sub.setText(f"显存 {fmt_bytes(gm)}" if gm else "")
-        self.mem.v.setText(f"{d.get('mem_pct', 0):.0f}%")
-        self.mem.spark.set_values(h.get("mem") or [])
-        self.mem.sub.setText(f"{fmt_bytes(d.get('mem_used', 0))} / {fmt_bytes(d.get('mem_total', 0))}")
-        self.net_up.setText(f"↑ {fmt_bytes(d.get('net_up', 0), True)}")
-        self.net_dn.setText(f"↓ {fmt_bytes(d.get('net_down', 0), True)}")
-        self.sp_up.set_values(h.get("net_up") or [])
-        self.sp_dn.set_values(h.get("net_down") or [])
-        self.disk.setText(f"磁盘 读 {fmt_bytes(d.get('disk_r', 0), True)} · 写 {fmt_bytes(d.get('disk_w', 0), True)}")
-
-    def _top(self):
-        def done(rows):
-            if rows:
-                self.top.setText("\n".join(f"{r['name'].removesuffix('.exe')[:18]:<18}  {r['cpu']:.1f}%  {fmt_bytes(r['mem'])}"
-                                           for r in rows[:4]))
-        run_bg(self.ctx.perf.top_processes, 4, on_done=done)
-
-    def on_show(self):
-        super().on_show()
-        st = getattr(self.ctx.perf, "state", None)
-        if st:
-            self.set_data(st)
-        self._top()
-        self.ttimer.start()
-
-    def on_hide(self):
-        super().on_hide()
-        self.ttimer.stop()

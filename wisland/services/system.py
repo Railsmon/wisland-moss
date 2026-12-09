@@ -1118,6 +1118,7 @@ class PerfService(QtCore.QObject):
 
     updated = QtCore.Signal(dict)
     INTERVAL = 1.0
+    IDLE_INTERVAL = 5.0     # 没有页面在看性能数据时降到 5 秒一次
     HISTORY = 60
 
     def __init__(self, parent=None, per_core: bool = True):
@@ -1131,6 +1132,7 @@ class PerfService(QtCore.QObject):
         self._procs: dict[int, object] = {}
         self._proc_lock = threading.Lock()
         self._last_gpu = None
+        self.watching = 0            # 正在看性能数据的页面数（>0 才按 1 秒采样）
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -1158,13 +1160,17 @@ class PerfService(QtCore.QObject):
         except Exception:  # noqa: BLE001
             disk0 = None
         pdh.sample()
-        while not self._stop.wait(self.INTERVAL):
+        while True:
+            # 没人看性能页时降到 5 秒一次；历史曲线仍然是 60 点，只是粒度变粗
+            interval = self.INTERVAL if self.watching > 0 else self.IDLE_INTERVAL
+            if self._stop.wait(interval):
+                break
             try:
                 now = time.monotonic()
                 dt = max(1e-3, now - last_t)
                 last_t = now
                 cpu = psutil.cpu_percent(None)
-                cores = psutil.cpu_percent(None, percpu=True) if self.per_core else []
+                cores = psutil.cpu_percent(None, percpu=True) if (self.per_core and self.watching > 0) else []
                 vm = psutil.virtual_memory()
                 net = psutil.net_io_counters()
                 up = max(0.0, (net.bytes_sent - net0.bytes_sent) / dt)
@@ -1196,7 +1202,9 @@ class PerfService(QtCore.QObject):
                       "disk_r": dr, "disk_w": dw,
                       "history": {k: list(v) for k, v in h.items()}}
                 self.state = st
-                self.updated.emit(st)
+                if self.watching > 0:
+                    # 没人看时不发信号，收起态也就不用每秒重绘一次
+                    self.updated.emit(st)
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
         pdh.close()

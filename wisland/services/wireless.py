@@ -76,6 +76,7 @@ _DEVPKEY_CONNECTED = _DEVPROPKEY(_guid("{83DA6326-97A6-4088-9453-A1923F573B29}")
 _DIGCF_PRESENT = 0x2
 _DIGCF_ALLCLASSES = 0x4
 _DIGCF_DEVICEINTERFACE = 0x10
+_BT_CLASS_GUID = _guid("{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}")   # GUID_DEVCLASS_BLUETOOTH
 _setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD]
 _setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
 _setupapi.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_SP_DEVINFO_DATA)]
@@ -846,13 +847,26 @@ def _read_hid_battery(iface: dict) -> dict | None:
         _k32.CloseHandle(h)
 
 
+_VENDOR_CACHE: list[dict] = []
+_VENDOR_CACHE_T = 0.0
+_VENDOR_TTL = 120.0          # 2.4G 私有协议轮询较贵，电量变化慢，降频到 2 分钟
+
+
 def scan_hid_batteries() -> list[dict]:
     """枚举所有 HID 集合：先读取厂商 2.4G 接收器私有协议，再补充标准 HID 电量上报。"""
+    global _VENDOR_CACHE, _VENDOR_CACHE_T
     try:
         ifaces = _enum_hid_interfaces()
     except Exception:  # noqa: BLE001
         return []
-    out = _scan_24g_vendor(ifaces)
+    now = time.monotonic()
+    if not _VENDOR_CACHE or now - _VENDOR_CACHE_T >= _VENDOR_TTL:
+        try:
+            _VENDOR_CACHE = _scan_24g_vendor(ifaces)
+            _VENDOR_CACHE_T = now
+        except Exception:  # noqa: BLE001
+            pass
+    out = list(_VENDOR_CACHE)
     seen_vid_pid = {
         tuple(d.get("addr", "").split(":")[1:3])
         for d in out
@@ -987,7 +1001,7 @@ def _bt_connected_keys() -> tuple[set[str], set[str]]:
     """收集当前在线（Connected=1）设备的蓝牙地址与名称，用于判断电量节点是否属于在线设备。"""
     addrs: set[str] = set()
     names: set[str] = set()
-    hdev = _setupapi.SetupDiGetClassDevsW(None, None, None, _DIGCF_PRESENT | _DIGCF_ALLCLASSES)
+    hdev = _setupapi.SetupDiGetClassDevsW(ctypes.byref(_BT_CLASS_GUID), None, None, _DIGCF_PRESENT)
     if not hdev or hdev == _INVALID_HANDLE_VALUE:
         return addrs, names
     devinfo = _SP_DEVINFO_DATA()
@@ -1013,7 +1027,7 @@ def _bt_connected_keys() -> tuple[set[str], set[str]]:
 
 def scan_wireless_devices() -> list[dict]:
     """扫描当前已连接且支持电量上报的无线/蓝牙（含 BLE）与 2.4G 接收器设备列表。"""
-    hdev = _setupapi.SetupDiGetClassDevsW(None, None, None, _DIGCF_PRESENT | _DIGCF_ALLCLASSES)
+    hdev = _setupapi.SetupDiGetClassDevsW(ctypes.byref(_BT_CLASS_GUID), None, None, _DIGCF_PRESENT)
     if not hdev or hdev == _INVALID_HANDLE_VALUE:
         return []
     devinfo = _SP_DEVINFO_DATA()

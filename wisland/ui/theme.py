@@ -104,11 +104,17 @@ class G:
     GAME = "\uE7FC"
     BATTERY = "\uE83F"
     DEVICES = "\uE770"
+    PHONE = "\uE8EA"       # 手机（蓝牙设备列表图标）
     PALETTE = "\uE790"
     PIN_POS = "\uE707"
     INFO = "\uE946"
     CALENDAR = "\uE787"   # 日历
     TASKS = "\uE9D5"      # 待办 / 任务清单
+    CHEVRON_RIGHT = "\uE76C"
+    CHEVRON_LEFT = "\uE76B"
+    BACK = "\uE72B"
+    LOCK = "\uE72E"
+    SIGNAL = "\uE704"     # 无线信号（列表里的网络 / 设备占位）
 
 
 def ui_font(px: float, weight: QtGui.QFont.Weight = QtGui.QFont.Weight.Normal, num: bool = False) -> QtGui.QFont:
@@ -310,6 +316,9 @@ class Theme(QtCore.QObject):
     def qss_color(self, c: QtGui.QColor) -> str:
         return f"rgba({c.red()},{c.green()},{c.blue()},{c.alpha()})"
 
+    def sem(self, name: str, a: float = 1.0) -> QtGui.QColor:
+        return sem(name, a)
+
 
 KIND_COLORS = {
     "qq": QtGui.QColor("#12b7f5"),
@@ -319,4 +328,82 @@ KIND_COLORS = {
     "other": QtGui.QColor("#8e8e93"),
 }
 
+
+# 语义色：各主题单独调过对比度，页面里不要再写死十六进制
+SEMANTIC = {
+    "dark": {"ok": "#35c98e", "warn": "#f59e0b", "danger": "#ff5a52",
+             "info": "#4f9cff", "purple": "#a78bfa"},
+    "light": {"ok": "#0a8f63", "warn": "#c2620a", "danger": "#d42c25",
+              "info": "#2f6fe0", "purple": "#7c4ddb"},
+    "rouge": {"ok": "#5fe0b0", "warn": "#ffb454", "danger": "#ff6b81",
+              "info": "#7cc4ff", "purple": "#c79bff"},
+    "sky": {"ok": "#06805a", "warn": "#c2620a", "danger": "#d42c25",
+            "info": "#1667c9", "purple": "#6d4bd8"},
+}
+
+
+# 设置中心色板：跟随时下主题，保证设置窗口与灵动岛 / Dock 观感一致
+SETTINGS_PALETTES = {
+    "dark": {
+        "sidebar": "#17181c", "content": "#1e1f24", "card": "#26272d", "border": "#33353d",
+        "text1": "#f2f3f5", "text2": "#a4a8b3", "text3": "#737885",
+        "accent": "#3b82f6", "accent_hover": "#2f6fe0", "on_accent": "#ffffff",
+        "ok": "#35c98e", "off": "#4a4d57", "toggle": "#35c98e",
+        "seg_bg": "#2a2c33", "seg_border": "#3a3d46", "seg_on": "#3d404a",
+        "hover": "#30323a", "input": "#1b1c21",
+        "nav_on": "#2f3139", "nav_hover": "#26282f", "nav_text": "#c9ccd4",
+        "scroll": "rgba(255,255,255,45)",
+    },
+    "light": {
+        "sidebar": "#eff1f5", "content": "#f7f8fb", "card": "#ffffff", "border": "#e5e7eb",
+        "text1": "#111827", "text2": "#6b7280", "text3": "#9ca3af",
+        "accent": "#2563eb", "accent_hover": "#1d4ed8", "on_accent": "#ffffff",
+        "ok": "#22c55e", "off": "#d1d5db", "toggle": "#22c55e",
+        "seg_bg": "#e7ebf2", "seg_border": "#d7dce6", "seg_on": "#ffffff",
+        "hover": "#e5e7eb", "input": "#f9fafb",
+        "nav_on": "#e2e6ef", "nav_hover": "#e7eaf0", "nav_text": "#374151",
+        "scroll": "rgba(0,0,0,45)",
+    },
+    "rouge": {
+        "sidebar": "#0d0d10", "content": "#131317", "card": "#1c1c22", "border": "#2e2e37",
+        "text1": "#f6f6f8", "text2": "#b9b3bd", "text3": "#7d7783",
+        "accent": "#FF7CA2", "accent_hover": "#f0608c", "on_accent": "#141416",
+        "ok": "#5fe0b0", "off": "#4a4650", "toggle": "#FF7CA2",
+        "seg_bg": "#221f26", "seg_border": "#3a3340", "seg_on": "#3d3542",
+        "hover": "#2c2731", "input": "#17161b",
+        "nav_on": "#2b242d", "nav_hover": "#221e26", "nav_text": "#d8d2dc",
+        "scroll": "rgba(255,124,162,60)",
+    },
+    "sky": {
+        "sidebar": "#e9f3fb", "content": "#f4f7fb", "card": "#ffffff", "border": "#d6e3ef",
+        "text1": "#0c2038", "text2": "#4a637d", "text3": "#8499ad",
+        "accent": "#1667c9", "accent_hover": "#1257ad", "on_accent": "#ffffff",
+        "ok": "#06805a", "off": "#c9d6e2", "toggle": "#1667c9",
+        "seg_bg": "#dfeaf5", "seg_border": "#c8d9e8", "seg_on": "#ffffff",
+        "hover": "#dbe8f4", "input": "#f7fafd",
+        "nav_on": "#d5e6f5", "nav_hover": "#e1edf8", "nav_text": "#27425e",
+        "scroll": "rgba(12,32,56,45)",
+    },
+}
+
+
+def settings_palette(override: str | None = None) -> dict:
+    """设置中心色板。
+
+    override 为 "light" / "dark" 时强制用对应色板（设置界面独立外观）；
+    其余情况（"follow" / None）跟随灵动岛当前皮肤。
+    """
+    if override in SETTINGS_PALETTES:
+        return SETTINGS_PALETTES[override]
+    return SETTINGS_PALETTES.get(theme.pal_name or "dark", SETTINGS_PALETTES["dark"])
+
+
+def sem(name: str, a: float = 1.0) -> QtGui.QColor:
+    """语义色（ok / warn / danger / info / purple），按当前主题取色。"""
+    c = QtGui.QColor(SEMANTIC.get(theme.pal_name or "dark", SEMANTIC["dark"]).get(name, "#8e8e93"))
+    c.setAlphaF(max(0.0, min(1.0, a)))
+    return c
+
+
 theme = Theme()
+

@@ -51,6 +51,23 @@ _TEXT_RE = re.compile(r"<text\b([^>]*?)(?<!/)>(.*?)</text>", re.S | re.I)
 _LAUNCH_RE = re.compile(r"<toast\b[^>]*?\blaunch\s*=\s*\"([^\"]+)\"", re.S | re.I)
 _SKIP_SENDER = {"qq", "tim", "微信", "weixin", "wechat", "新消息", "系统通知"}
 
+# QQ/TIM 的托盘、天气、频道、更新器等壳窗口也会闪任务栏，但它们不是聊天窗口
+_FLASH_SHELL_TITLES = {
+    "qq", "tim", "qq消息", "微信", "wechat", "weixin", "新消息", "系统通知",
+    "天气", "qq空间", "qq邮箱", "qq音乐", "qq频道", "qq看点", "腾讯文档",
+    "腾讯会议", "腾讯新闻", "qq运动", "qq钱包", "qq游戏", "qq直播", "qq阅读",
+    "qq小程序", "qq安全中心", "qq安全", "安全中心", "登录", "登录qq", "设置",
+    "更新", "检查更新", "版本更新", "主面板",
+}
+_FLASH_SHELL_RE = re.compile(
+    r"^(qq|tim|微信|wechat|weixin)[\s\-–—_]*(登录|设置|更新|检查更新|主面板|快捷登录|"
+    r"天气|频道|看点|空间|邮箱|音乐|文档|会议|小程序|游戏|直播|阅读|运动|钱包|安全|帮助)$", re.I)
+
+
+def _is_shell_window(title: str) -> bool:
+    t = (title or "").strip().lower()
+    return (not t) or t in _FLASH_SHELL_TITLES or bool(_FLASH_SHELL_RE.match(t))
+
 
 def toast_launch(payload) -> str:
     """从 toast XML 里取出 launch 深链（没有则返回空串）。"""
@@ -157,7 +174,8 @@ def toast_first_text(payload) -> str:
         for t in candidates:
             if t.lower() not in _SKIP_SENDER:
                 return t
-        return candidates[0]
+        # 只剩应用名（QQ / 微信 / 新消息…）说明这条 toast 没有真实会话内容，不能当成新消息
+        return ""
     except Exception:  # noqa: BLE001
         return ""
 
@@ -483,12 +501,14 @@ class NotifyService(QtCore.QObject):
     def on_flash(self, hwnd: int):
         try:
             ihwnd = int(hwnd)
+            n = _user32.GetWindowTextLengthW(ihwnd)
+            tb = ctypes.create_unicode_buffer(n + 1)
+            _user32.GetWindowTextW(ihwnd, tb, n + 1)
             # 不可见或无标题的后台辅助窗口（如 Electron 离屏容器）不触发误报
             if not _user32.IsWindowVisible(ihwnd) or _user32.GetWindowTextLengthW(ihwnd) <= 0:
                 return
             fg = int(_user32.GetForegroundWindow() or 0)
             exe = exe_of_hwnd(ihwnd)
-            print(f"[flash] hwnd={ihwnd} fg={fg} exe={exe!r}", flush=True)
             # 正在前台聊天查看的窗口自身闪烁不再重复弹“新消息”
             if ihwnd == fg or not exe:
                 return
@@ -498,9 +518,11 @@ class NotifyService(QtCore.QObject):
             procs.update({str(k).lower(): v for k, v in (cfg.get("notify.flash_processes") or {}).items()})
             m = procs.get(exe.lower())
             if not m:
-                print(f"[flash] {exe} 未在 notify.flash_processes 里配置", flush=True)
                 return
             kind = m.get("kind", exe)
+            # QQ 的托盘 / 天气 / 频道 / 更新器等壳窗口闪动不代表有新会话消息
+            if kind in ("qq", "wechat") and _is_shell_window(tb.value):
+                return
             now = time.time()
             # 记下闪动的窗口：QQ/微信 新消息通常会先闪对应的聊天窗口，点卡片时直接切回去
             self._last_hwnd[kind] = (ihwnd, now)
@@ -607,12 +629,16 @@ class NotifyService(QtCore.QObject):
                 if not m:
                     continue
                 kind = m.get("kind", "other")
+                sender = ""
+                if kind in ("qq", "wechat"):
+                    sender = toast_first_text(payload)
+                    # 只有应用名、没有会话/发件人的 toast，多半是登录/更新/广告类系统通知
+                    if not sender:
+                        continue
                 d = {"kind": kind, "name": m.get("name", kind), "source": "toast",
                      "time": filetime_to_epoch(arrival)}
                 if kind in ("qq", "wechat"):
-                    s = toast_first_text(payload)
-                    if s:
-                        d["sender"] = s
+                    d["sender"] = sender
                     uri = toast_launch(payload)
                     if uri:
                         d["launch"] = uri

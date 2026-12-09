@@ -28,6 +28,9 @@ DEFAULTS: dict = {
         "collapse_delay_ms": 320,
         "exclude_from_capture": False,  # False = 灵动岛出现在截图 / 录屏里（取背景时只临时排除自己）
         "blur_fps": 8,
+        "fps_active": 60,            # 展开 / 拖动 / 悬停时的动画帧率
+        "fps_media": 30,             # 仅播放 / 字幕 / 提醒时的帧率（比活跃帧率省一半 CPU）
+        "fps_idle": 24,              # 收起空闲时的动画帧率（20–30 更省电）
         "scale": 1.0,
         "shape": "capsule",         # capsule = 胶囊 / notch = 刘海（更方、贴近屏幕边）
         "default_tab": "home",

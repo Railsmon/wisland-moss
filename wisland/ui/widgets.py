@@ -192,13 +192,14 @@ class Label(QtWidgets.QWidget, Themed):
 
     def __init__(self, text: str = "", px: float = 13, weight=W.Normal, level: int = 1, parent=None,
                  align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, num: bool = False,
-                 color: QtGui.QColor | None = None, wrap: bool = False):
+                 color: QtGui.QColor | None = None, wrap: bool = False, token: str | None = None):
         super().__init__(parent)
         self._text = text
         self.font_ = ui_font(px, weight, num)
         self.level = level
         self.align = align
         self.color = color
+        self.token = token          # 语义色名，主题切换时自动跟随
         self.wrap = wrap
         fm = QtGui.QFontMetrics(self.font_)
         if not wrap:
@@ -234,7 +235,8 @@ class Label(QtWidgets.QWidget, Themed):
     def paintEvent(self, e):
         p = painter(self)
         p.setFont(self.font_)
-        c = self.color or (theme.text() if self.level == 1 else theme.text2() if self.level == 2 else theme.text3())
+        c = (theme.sem(self.token) if self.token else self.color) or (
+            theme.text() if self.level == 1 else theme.text2() if self.level == 2 else theme.text3())
         p.setPen(c)
         r = QtCore.QRectF(self.rect())
         if self.wrap:
@@ -415,6 +417,208 @@ class Tile(Hoverable):
                        fm.elidedText(self.title, Qt.TextElideMode.ElideRight, int(tw)))
 
 
+class Switch(QtWidgets.QWidget, Themed):
+    """主题化开关：圆角轨道 + 白色滑块，带弹性动画（岛内子页面顶栏用）。"""
+    toggled = QtCore.Signal(bool)
+
+    def __init__(self, on: bool = False, parent=None, w: int = 44, h: int = 24):
+        super().__init__(parent)
+        self._on = bool(on)
+        self._pos = Spring(1.0 if on else 0.0, 520, 0.85, 0.01)
+        self._t = QtCore.QTimer(self, interval=16, timeout=self._tick)
+        self._last = time.perf_counter()
+        self.setFixedSize(w, h)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hook_theme()
+
+    def is_on(self) -> bool:
+        return self._on
+
+    def set_on(self, on: bool):
+        on = bool(on)
+        if on != self._on:
+            self._on = on
+            self._pos.to(1.0 if on else 0.0)
+            self._kick()
+
+    def _kick(self):
+        if not self._t.isActive():
+            self._last = time.perf_counter()
+            self._t.start()
+
+    def _tick(self):
+        now = time.perf_counter()
+        dt = min(0.05, now - self._last)
+        self._last = now
+        self._pos.step(dt)
+        self.update()
+        if self._pos.rest:
+            self._t.stop()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.set_on(not self._on)
+            self.toggled.emit(self._on)
+        e.accept()
+
+    def paintEvent(self, e):
+        p = painter(self)
+        r = QtCore.QRectF(self.rect())
+        t = clamp(self._pos.x, 0.0, 1.0)
+        off = theme.track()
+        on = theme.on_color()
+        col = QtGui.QColor(
+            round(off.red() + (on.red() - off.red()) * t),
+            round(off.green() + (on.green() - off.green()) * t),
+            round(off.blue() + (on.blue() - off.blue()) * t),
+            round(off.alpha() + (255 - off.alpha()) * t))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        d = r.height() - 4
+        x = r.x() + 2 + (r.width() - d - 4) * t
+        p.setBrush(QtGui.QColor("#ffffff"))
+        p.drawEllipse(QtCore.QRectF(x, r.y() + 2, d, d))
+
+
+class SplitTile(Hoverable):
+    """Windows 11 风格分体磁贴：左半切换开关，右半 ">" 打开页内子页面。
+
+    on 时整块磁贴填充强调色（与系统快捷设置一致）；右半单独悬停高亮。
+    """
+    more_clicked = QtCore.Signal()
+
+    def __init__(self, glyph: str, title: str, parent=None, height: int = 52, split: int = 30):
+        super().__init__(parent)
+        self.glyph = glyph
+        self.title = title
+        self.sub = ""
+        self.on = False
+        self.enabled_ = True
+        self.on_spring = Spring(0, 380, 0.85, 0.005)
+        self._more_hover = Spring(0, 420, 1.0, 0.01)
+        self._split = split
+        self._zone = 0                     # 0=左半 1=右半（">"）
+        self.setMouseTracking(True)
+        self.setFixedHeight(height)
+        self.setMinimumWidth(120)
+
+    def set_state(self, on: bool, sub: str = "", enabled: bool = True):
+        changed = on != self.on or sub != self.sub or enabled != self.enabled_
+        self.on, self.sub, self.enabled_ = on, sub, enabled
+        self.on_spring.to(1.0 if on else 0.0)
+        if changed:
+            self._kick()
+
+    def _more_rect(self) -> QtCore.QRectF:
+        r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        return QtCore.QRectF(r.right() - self._split, r.y(), self._split, r.height())
+
+    def _tick(self):
+        self.on_spring.step(0.016)
+        self._more_hover.step(0.016)
+        super()._tick()
+        if not self.on_spring.rest and not self._timer.isActive():
+            self._timer.start()
+
+    def _sync_zone(self, pos: QtCore.QPointF):
+        z = 1 if self._more_rect().contains(pos) else 0
+        if z != self._zone:
+            self._zone = z
+        self._more_hover.to(1.0 if z else 0.0)
+        self._kick()
+
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        self._sync_zone(e.position())
+
+    def mouseMoveEvent(self, e):
+        self._sync_zone(e.position())
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e)
+        self._more_hover.to(0.0)
+        self._kick()
+
+    def mouseReleaseEvent(self, e):
+        self._press.to(0)
+        self._kick()
+        if self.rect().contains(e.position().toPoint()) and e.button() == Qt.MouseButton.LeftButton:
+            if self._more_rect().contains(e.position()):
+                self.more_clicked.emit()
+            else:
+                self.clicked.emit()
+        e.accept()
+
+    def paintEvent(self, e):
+        p = painter(self)
+        r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        s = self.press_scale()
+        p.translate(r.center())
+        p.scale(s, s)
+        p.translate(-r.center())
+        t = clamp(self.on_spring.x, 0.0, 1.0)
+        off = theme.card(1.0 + 0.5 * self._hover.x)
+        on = theme.on_color()
+        bg = QtGui.QColor(
+            round(off.red() + (on.red() - off.red()) * t),
+            round(off.green() + (on.green() - off.green()) * t),
+            round(off.blue() + (on.blue() - off.blue()) * t),
+            round(off.alpha() + (on.alpha() - off.alpha()) * t))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(r, 16, 16)
+
+        mr = self._more_rect()
+        # 右半悬停高亮（on 时用白色半透明，off 时用主题 hover 色）
+        mh = clamp(self._more_hover.x, 0.0, 1.0)
+        if mh > 0.01:
+            hi = QtGui.QColor(255, 255, 255, round(46 * mh)) if t > 0.5 else theme.hover()
+            if t <= 0.5:
+                hi.setAlphaF(hi.alphaF() * mh)
+            p.setBrush(hi)
+            p.drawRoundedRect(mr.adjusted(3, 3, -3, -3), 12, 12)
+        # 分隔线
+        div = QtGui.QColor(255, 255, 255, 60) if t > 0.5 else theme.text(0.14)
+        p.setPen(QtGui.QPen(div, 1))
+        p.drawLine(QtCore.QPointF(mr.left(), r.y() + 12), QtCore.QPointF(mr.left(), r.bottom() - 12))
+
+        a = 1.0 if self.enabled_ else 0.45
+        fg = theme.on_fg(a) if t > 0.5 else theme.text(a)
+        fg2 = theme.on_fg(0.78 * a) if t > 0.5 else theme.text2(a)
+        d = r.height() - 16
+        cr = QtCore.QRectF(r.x() + 8, r.y() + 8, d, d)
+        if t <= 0.5:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.track())
+            p.drawEllipse(cr)
+        p.setFont(icon_font(15))
+        p.setPen(fg)
+        p.drawText(cr, Qt.AlignmentFlag.AlignCenter, self.glyph)
+        tx = cr.right() + 9
+        tw = mr.left() - tx - 4
+        p.setFont(ui_font(12.5, W.DemiBold))
+        p.setPen(fg)
+        fm = QtGui.QFontMetrics(p.font())
+        if self.sub:
+            p.drawText(QtCore.QRectF(tx, r.y() + 7, tw, r.height() / 2 - 5),
+                       Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft,
+                       fm.elidedText(self.title, Qt.TextElideMode.ElideRight, int(tw)))
+            p.setFont(ui_font(11))
+            fm2 = QtGui.QFontMetrics(p.font())
+            p.setPen(fg2)
+            p.drawText(QtCore.QRectF(tx, r.center().y() + 1, tw, r.height() / 2 - 6),
+                       Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
+                       fm2.elidedText(self.sub, Qt.TextElideMode.ElideRight, int(tw)))
+        else:
+            p.drawText(QtCore.QRectF(tx, r.y(), tw, r.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                       fm.elidedText(self.title, Qt.TextElideMode.ElideRight, int(tw)))
+        # ">"
+        p.setFont(icon_font(12))
+        p.setPen(theme.on_fg(0.9) if t > 0.5 else theme.text(0.72))
+        p.drawText(mr, Qt.AlignmentFlag.AlignCenter, "\uE76C")
+
+
 class Segmented(QtWidgets.QWidget, Themed):
     """分段选择：选中项半透明白色圆角底，底块弹性滑动。"""
     changed = QtCore.Signal(int)
@@ -466,10 +670,12 @@ class Segmented(QtWidgets.QWidget, Themed):
 
 
 class Sparkline(QtWidgets.QWidget, Themed):
-    def __init__(self, parent=None, color: QtGui.QColor | None = None, fixed_max: float | None = None):
+    def __init__(self, parent=None, color: QtGui.QColor | None = None, fixed_max: float | None = None,
+                 token: str | None = None):
         super().__init__(parent)
         self.values: list[float] = []
         self.color = color
+        self.token = token          # 语义色名（ok/warn/danger/info/purple），主题切换时自动跟随
         self.fixed_max = fixed_max
         self.baseline: float | None = None
         self._hook_theme()
@@ -492,7 +698,7 @@ class Sparkline(QtWidgets.QWidget, Themed):
         n = len(vs)
         pts = [QtCore.QPointF(r.x() + r.width() * i / (n - 1), r.bottom() - (v - lo) / (hi - lo) * r.height())
                for i, v in enumerate(vs)]
-        col = QtGui.QColor(self.color or theme.text(0.8))
+        col = theme.sem(self.token) if self.token else QtGui.QColor(self.color or theme.text(0.8))
         path = QtGui.QPainterPath(pts[0])
         for pt in pts[1:]:
             path.lineTo(pt)

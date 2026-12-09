@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..theme import G, W, theme, ui_font
-from ..widgets import Card, Label, Sparkline, fmt_bytes, hbox, painter, vbox
+from ..widgets import Card, Label, Sparkline, Themed, fmt_bytes, hbox, painter, vbox
 from .base import Page
 
 Qt = QtCore.Qt
@@ -17,17 +17,22 @@ def _fmt_rate(n: float | None) -> str:
     return fmt_bytes(n, per_s=True) + "/s"
 
 
-class Gauge(QtWidgets.QWidget):
+class Gauge(QtWidgets.QWidget, Themed):
     """环形百分比仪表 + 标题 + 副标题。"""
 
-    def __init__(self, title: str, color, parent=None):
+    def __init__(self, title: str, color=None, token: str | None = None, parent=None):
         super().__init__(parent)
         self.title = title
         self.color = color
+        self.token = token
         self.value: float | None = None
         self.sub = ""
         self.setFixedHeight(96)
         self.setMinimumWidth(120)
+        self._hook_theme()
+
+    def _col(self) -> QtGui.QColor:
+        return theme.sem(self.token) if self.token else QtGui.QColor(self.color)
 
     def set_value(self, v: float | None, sub: str = ""):
         self.value = v
@@ -43,7 +48,7 @@ class Gauge(QtWidgets.QWidget):
         p.drawEllipse(ring)
         v = self.value
         if v is not None:
-            col = QtGui.QColor(self.color)
+            col = self._col()
             pen = QtGui.QPen(col, 6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
             p.setPen(pen)
             span = -360 * max(0.0, min(100.0, v)) / 100
@@ -67,14 +72,14 @@ class PerfPage(Page):
     def __init__(self, ctx):
         super().__init__(ctx)
         self.state: dict = {}
-        self.cpu = Gauge("CPU", theme.on_color())
-        self.mem = Gauge("内存", QtGui.QColor("#f59e0b"))
-        self.gpu = Gauge("显卡", QtGui.QColor("#8b5cf6"))
-        self.cpu_spark = Sparkline(color=theme.on_color(), fixed_max=100)
+        self.cpu = Gauge("CPU", token="info")
+        self.mem = Gauge("内存", token="warn")
+        self.gpu = Gauge("显卡", token="purple")
+        self.cpu_spark = Sparkline(token="info", fixed_max=100)
         self.cpu_spark.setFixedHeight(40)
-        self.mem_spark = Sparkline(color=QtGui.QColor("#f59e0b"), fixed_max=100)
+        self.mem_spark = Sparkline(token="warn", fixed_max=100)
         self.mem_spark.setFixedHeight(40)
-        self.gpu_spark = Sparkline(color=QtGui.QColor("#8b5cf6"), fixed_max=100)
+        self.gpu_spark = Sparkline(token="purple", fixed_max=100)
         self.gpu_spark.setFixedHeight(40)
         self.net = Label("", 12, num=True)
         self.disk = Label("", 12, num=True)
@@ -145,5 +150,11 @@ class PerfPage(Page):
 
     def on_show(self):
         super().on_show()
+        # 页面可见时才让 PerfService 按 1 秒采样，离开后回到 5 秒
+        self.ctx.perf.watching += 1
         if self.ctx.perf.state:
             self._render(self.ctx.perf.state)
+
+    def on_hide(self):
+        super().on_hide()
+        self.ctx.perf.watching = max(0, self.ctx.perf.watching - 1)

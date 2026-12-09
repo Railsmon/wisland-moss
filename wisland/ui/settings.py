@@ -10,39 +10,44 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..core.config import CONFIG_PATH, DATA_DIR, cfg
 from ..core.mem import trim_working_set
 from .compact import draw_battery_ring, draw_tomato
-from .theme import THEME_NAMES, UI_FONT, G, W, icon_font, ui_font
+from .theme import THEME_NAMES, UI_FONT, G, W, icon_font, settings_palette, theme, ui_font
 
 Qt = QtCore.Qt
 
-_BG_SIDEBAR = "#eff1f5"
-_BG_CONTENT = "#f7f8fb"
-_BG_CARD = "#ffffff"
-_BORDER = "#e5e7eb"
-_TEXT1 = "#111827"
-_TEXT2 = "#6b7280"
-_TEXT3 = "#9ca3af"
-_ACCENT = "#2563eb"
-_GREEN = "#22c55e"
+
+class _Pal:
+    """设置中心色板：默认跟随灵动岛皮肤；也可在设置里单独固定为浅色 / 深色。"""
+
+    def __init__(self):
+        self.refresh()
+
+    def refresh(self):
+        from ..core.config import cfg as _cfg
+        for k, v in settings_palette(_cfg.get("ui.settings_theme", "follow")).items():
+            setattr(self, k, v)
+
+
+P = _Pal()
 
 
 def _card_frame() -> QtWidgets.QFrame:
     f = QtWidgets.QFrame()
     f.setObjectName("scard")
-    f.setStyleSheet(f"#scard{{background:{_BG_CARD};border:1px solid {_BORDER};border-radius:12px}}")
+    f.setStyleSheet(f"#scard{{background:{P.card};border:1px solid {P.border};border-radius:12px}}")
     return f
 
 
 def _sep() -> QtWidgets.QFrame:
     line = QtWidgets.QFrame()
     line.setFixedHeight(1)
-    line.setStyleSheet(f"background:{_BORDER};border:none")
+    line.setStyleSheet(f"background:{P.border};border:none")
     return line
 
 
 def _section_label(text: str) -> QtWidgets.QLabel:
     lbl = QtWidgets.QLabel(text)
     lbl.setFont(ui_font(12, W.Medium))
-    lbl.setStyleSheet(f"color:{_TEXT2};background:transparent;padding-left:2px")
+    lbl.setStyleSheet(f"color:{P.text2};background:transparent;padding-left:2px")
     return lbl
 
 
@@ -75,7 +80,7 @@ class ToggleSwitch(QtWidgets.QWidget):
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         r = QtCore.QRectF(self.rect())
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QtGui.QColor(_GREEN if self._checked else "#d1d5db"))
+        p.setBrush(QtGui.QColor(P.toggle if self._checked else P.off))
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
         d = r.height() - 4
         x = r.right() - d - 2 if self._checked else r.x() + 2
@@ -97,7 +102,7 @@ class SegGroup(QtWidgets.QWidget):
         lay = QtWidgets.QHBoxLayout(self)
         lay.setContentsMargins(3, 3, 3, 3)
         lay.setSpacing(2)
-        self.setStyleSheet("#segGroup{background:#e7ebf2;border:1px solid #d7dce6;border-radius:9px}")
+        self.setStyleSheet(f"#segGroup{{background:{P.seg_bg};border:1px solid {P.seg_border};border-radius:9px}}")
         for k, label in items:
             b = QtWidgets.QPushButton(label)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -120,11 +125,11 @@ class SegGroup(QtWidgets.QWidget):
         for k, b in self._btns.items():
             on = k == self.current
             b.setStyleSheet(
-                f"QPushButton{{background:{'#ffffff' if on else 'transparent'};"
-                f"color:{_TEXT1 if on else _TEXT2};"
-                f"border:{'1px solid #cfd6e2' if on else 'none'};"
+                f"QPushButton{{background:{P.seg_on if on else 'transparent'};"
+                f"color:{P.text1 if on else P.text2};"
+                f"border:{'1px solid ' + P.seg_border if on else 'none'};"
                 f"font-weight:{'600' if on else '400'};border-radius:7px;padding:0 12px}}"
-                f"QPushButton:hover{{color:{_TEXT1}}}"
+                f"QPushButton:hover{{color:{P.text1}}}"
             )
 
 
@@ -138,9 +143,9 @@ class Stepper(QtWidgets.QWidget):
         self.suffix = suffix
         self.setFixedHeight(30)
         btn_style = (
-            f"QPushButton{{background:#f3f4f6;border:1px solid {_BORDER};border-radius:14px;"
-            f"color:{_TEXT1};font-weight:600}}"
-            f"QPushButton:hover{{background:#e5e7eb}}"
+            f"QPushButton{{background:{P.seg_bg};border:1px solid {P.border};border-radius:14px;"
+            f"color:{P.text1};font-weight:600}}"
+            f"QPushButton:hover{{background:{P.hover}}}"
         )
         b_dec = QtWidgets.QPushButton("−")
         b_inc = QtWidgets.QPushButton("+")
@@ -155,7 +160,7 @@ class Stepper(QtWidgets.QWidget):
         box.setMinimumWidth(84)
         box.setFixedHeight(28)
         box.setStyleSheet(
-            f"#stepperBox{{background:#f3f4f6;border:1px solid {_BORDER};border-radius:8px}}"
+            f"#stepperBox{{background:{P.seg_bg};border:1px solid {P.border};border-radius:8px}}"
         )
         box_lay = QtWidgets.QHBoxLayout(box)
         box_lay.setContentsMargins(8, 0, 8, 0)
@@ -166,7 +171,7 @@ class Stepper(QtWidgets.QWidget):
         self.edit.setFont(ui_font(12.5, W.Medium, num=True))
         self.edit.setValidator(QtGui.QIntValidator(min(0, lo), max(hi, 999999), self))
         self.edit.setFrame(False)
-        self.edit.setStyleSheet(f"QLineEdit{{background:transparent;border:none;color:{_TEXT1};padding:0}}")
+        self.edit.setStyleSheet(f"QLineEdit{{background:transparent;border:none;color:{P.text1};padding:0}}")
         self.edit.setMinimumWidth(36)
         self.edit.editingFinished.connect(self._commit_edit)
         self.edit.returnPressed.connect(self.edit.clearFocus)
@@ -175,7 +180,7 @@ class Stepper(QtWidgets.QWidget):
         if suffix:
             suf = QtWidgets.QLabel(suffix)
             suf.setFont(ui_font(11.5, W.Medium))
-            suf.setStyleSheet(f"color:{_TEXT2};background:transparent;border:none")
+            suf.setStyleSheet(f"color:{P.text2};background:transparent;border:none")
             box_lay.addWidget(suf)
 
         b_dec.clicked.connect(lambda: self._bump(-self.step))
@@ -218,7 +223,7 @@ def _setting_row(title: str, control: QtWidgets.QWidget, sub: str = "") -> QtWid
     w.setStyleSheet("background:transparent")
     t = QtWidgets.QLabel(title)
     t.setFont(ui_font(13.5, W.Medium))
-    t.setStyleSheet(f"color:{_TEXT1};background:transparent")
+    t.setStyleSheet(f"color:{P.text1};background:transparent")
     left = QtWidgets.QVBoxLayout()
     left.setContentsMargins(0, 0, 0, 0)
     left.setSpacing(2)
@@ -226,7 +231,7 @@ def _setting_row(title: str, control: QtWidgets.QWidget, sub: str = "") -> QtWid
     if sub:
         s = QtWidgets.QLabel(sub)
         s.setFont(ui_font(11.5))
-        s.setStyleSheet(f"color:{_TEXT2};background:transparent")
+        s.setStyleSheet(f"color:{P.text2};background:transparent")
         s.setWordWrap(True)
         left.addWidget(s)
     lay = QtWidgets.QHBoxLayout(w)
@@ -351,8 +356,8 @@ class IslandPreviewBanner(QtWidgets.QWidget):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         r = QtCore.QRectF(self.rect())
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QtGui.QColor("#0f172a"))
+        p.setPen(QtGui.QPen(QtGui.QColor(P.border), 1))
+        p.setBrush(QtGui.QColor(P.card))
         p.drawRoundedRect(r, 12, 12)
 
         items = [
@@ -367,45 +372,46 @@ class IslandPreviewBanner(QtWidgets.QWidget):
             48 if items[3][1] else 0) + (62 if items[4][1] else 0)
         pill_w = max(140.0, min(r.width() - 32, pill_w))
         pr = QtCore.QRectF((r.width() - pill_w) / 2, 12, pill_w, 34)
-        p.setBrush(QtGui.QColor("#1e293b"))
-        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 40), 1))
+        # 胶囊用灵动岛当前主题的玻璃底，和真实收起态保持一致
+        p.setBrush(theme.tint_brush(pr))
+        p.setPen(QtGui.QPen(theme.rim_top(), 1))
         p.drawRoundedRect(pr, 17, 17)
 
         x = pr.x() + 14
         cy = pr.center().y()
         if show_time:
             p.setFont(ui_font(13, W.Bold, num=True))
-            p.setPen(QtGui.QColor("#f8fafc"))
+            p.setPen(theme.text())
             p.drawText(QtCore.QRectF(x, pr.y(), 46, pr.height()), Qt.AlignmentFlag.AlignVCenter, "22:50")
             x += 50
         if items[1][1]:
             p.setFont(icon_font(12))
-            p.setPen(QtGui.QColor("#fde047"))
+            p.setPen(theme.sem("warn"))
             p.drawText(QtCore.QRectF(x, pr.y(), 16, pr.height()), Qt.AlignmentFlag.AlignCenter, G.SUN)
             p.setFont(ui_font(12, W.Medium, num=True))
-            p.setPen(QtGui.QColor("#e2e8f0"))
+            p.setPen(theme.text2())
             p.drawText(QtCore.QRectF(x + 18, pr.y(), 28, pr.height()), Qt.AlignmentFlag.AlignVCenter, "14°")
             x += 50
         if items[2][1]:
             draw_battery_ring(p, QtCore.QRectF(x, cy - 10, 20, 20), 41, G.HEADSET)
             p.setFont(ui_font(11, W.DemiBold, num=True))
-            p.setPen(QtGui.QColor("#facc15"))
+            p.setPen(theme.sem("warn"))
             p.drawText(QtCore.QRectF(x + 22, pr.y(), 28, pr.height()), Qt.AlignmentFlag.AlignVCenter, "41%")
             x += 54
         if items[3][1]:
             draw_battery_ring(p, QtCore.QRectF(x, cy - 10, 20, 20), 88, G.BATTERY, charging=True)
             p.setFont(ui_font(11, W.DemiBold, num=True))
-            p.setPen(QtGui.QColor("#35c98e"))
+            p.setPen(theme.sem("ok"))
             p.drawText(QtCore.QRectF(x + 22, pr.y(), 28, pr.height()), Qt.AlignmentFlag.AlignVCenter, "88%")
             x += 50
         if items[4][1]:
             draw_tomato(p, x + 7, cy, 6.5)
             p.setFont(ui_font(11.5, W.DemiBold, num=True))
-            p.setPen(QtGui.QColor("#f87171"))
+            p.setPen(theme.sem("danger"))
             p.drawText(QtCore.QRectF(x + 17, pr.y(), 42, pr.height()), Qt.AlignmentFlag.AlignVCenter, "25:00")
 
         p.setFont(ui_font(11))
-        p.setPen(QtGui.QColor("#94a3b8"))
+        p.setPen(QtGui.QColor(P.text3))
         p.drawText(QtCore.QRectF(r.x(), pr.bottom() + 8, r.width(), 22), Qt.AlignmentFlag.AlignCenter,
                    "上方胶囊实时预览收起态显示的组件；左右停靠时将自动转为竖向紧凑排列")
 
@@ -424,24 +430,80 @@ class SettingsWindow(QtWidgets.QWidget):
         self.setWindowIcon(app_icon())
         self.resize(940, 640)
         self.setMinimumSize(840, 560)
-        self.setStyleSheet(f"QWidget{{font-family:'{UI_FONT}';color:{_TEXT1}}}")
+        self._root: QtWidgets.QHBoxLayout | None = None
+        self._build_ui()
+        # 主题切换（手动或自动跟随背景）后整页重建，色板与灵动岛保持一致
+        theme.changed.connect(self._on_theme_changed)
+
+    def _on_theme_changed(self):
+        if not self.isVisible():
+            return
+        self._build_ui(self._current_tab())
+
+    def _current_tab(self) -> str:
+        idx = self.stack.currentIndex()
+        for k, i in self._tab_index.items():
+            if i == idx:
+                return k
+        return ""
+
+    @staticmethod
+    def _window_qss() -> str:
+        """统一控件外观：滑块、下拉、输入框、滚动条、提示框都跟随时下主题。"""
+        return (
+            f"QWidget{{font-family:'{UI_FONT}';color:{P.text1}}}"
+            f"QToolTip{{background:{P.card};color:{P.text1};border:1px solid {P.border};padding:4px 6px}}"
+            f"QSlider::groove:horizontal{{height:4px;border-radius:2px;background:{P.seg_border}}}"
+            f"QSlider::sub-page:horizontal{{height:4px;border-radius:2px;background:{P.accent}}}"
+            f"QSlider::handle:horizontal{{width:14px;height:14px;margin:-6px 0;border-radius:7px;"
+            f"background:{P.card};border:1px solid {P.border}}}"
+            f"QSlider::groove:vertical{{width:4px;border-radius:2px;background:{P.seg_border}}}"
+            f"QSlider::add-page:vertical{{width:4px;border-radius:2px;background:{P.accent}}}"
+            f"QSlider::handle:vertical{{width:14px;height:14px;margin:0 -6px;border-radius:7px;"
+            f"background:{P.card};border:1px solid {P.border}}}"
+            f"QComboBox{{background:{P.input};border:1px solid {P.border};border-radius:8px;padding:0 10px;color:{P.text1}}}"
+            f"QComboBox::drop-down{{border:none;width:18px}}"
+            f"QComboBox QAbstractItemView{{background:{P.card};color:{P.text1};border:1px solid {P.border};"
+            f"selection-background-color:{P.accent};selection-color:{P.on_accent};outline:none}}"
+            f"QLineEdit{{background:{P.input};border:1px solid {P.border};border-radius:8px;padding:0 10px;color:{P.text1}}}"
+            f"QLineEdit:focus{{border:1px solid {P.accent}}}"
+            "QScrollBar:vertical{width:6px;background:transparent}"
+            f"QScrollBar::handle:vertical{{background:{P.scroll};border-radius:3px}}"
+            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0}"
+            "QScrollBar:horizontal{height:6px;background:transparent}"
+            f"QScrollBar::handle:horizontal{{background:{P.scroll};border-radius:3px}}"
+        )
+
+    def _build_ui(self, focus: str = "general"):
+        """（重新）搭建窗口外壳与当前页。主题变化时只重建外壳 + 当前页，其余页面按需懒建。"""
+        P.refresh()
+        if self._root is not None:
+            while self._root.count():
+                it = self._root.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.setParent(None)
+                    w.deleteLater()
+            QtWidgets.QWidget().setLayout(self._root)  # 丢弃旧布局
+            self._root = None
+        self.setStyleSheet(self._window_qss())
 
         # ---- 左侧导航 ----
         sidebar = QtWidgets.QWidget()
         sidebar.setFixedWidth(184)
-        sidebar.setStyleSheet(f"background:{_BG_SIDEBAR};border-right:1px solid {_BORDER}")
+        sidebar.setStyleSheet(f"background:{P.sidebar};border-right:1px solid {P.border}")
         sb_lay = QtWidgets.QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(10, 14, 10, 14)
         sb_lay.setSpacing(2)
 
         self._nav_btns: dict[str, QtWidgets.QPushButton] = {}
         self.stack = QtWidgets.QStackedWidget()
-        self.stack.setStyleSheet(f"background:{_BG_CONTENT}")
+        self.stack.setStyleSheet(f"background:{P.content}")
 
         def add_group(title: str):
             g = QtWidgets.QLabel(title)
             g.setFont(ui_font(11, W.Medium))
-            g.setStyleSheet(f"color:{_TEXT3};background:transparent;padding:8px 8px 3px 8px")
+            g.setStyleSheet(f"color:{P.text3};background:transparent;padding:8px 8px 3px 8px")
             sb_lay.addWidget(g)
 
         def add_tab(key: str, glyph: str, title: str, builder: Callable[[], QtWidgets.QWidget]):
@@ -453,30 +515,17 @@ class SettingsWindow(QtWidgets.QWidget):
             b.clicked.connect(lambda _=False, k=key: self.select_tab(k))
             sb_lay.addWidget(b)
             self._nav_btns[key] = b
-            # 用 ScrollArea 包装每个设置页
-            sc = QtWidgets.QScrollArea()
-            sc.setWidgetResizable(True)
-            sc.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-            sc.setStyleSheet(f"QScrollArea{{background:{_BG_CONTENT};border:none}}"
-                             "QScrollBar:vertical{width:6px;background:transparent}"
-                             "QScrollBar::handle:vertical{background:rgba(0,0,0,45);border-radius:3px}")
-            inner = QtWidgets.QWidget()
-            inner.setStyleSheet(f"background:{_BG_CONTENT}")
-            v = QtWidgets.QVBoxLayout(inner)
-            v.setContentsMargins(24, 20, 24, 24)
-            v.setSpacing(14)
-            hdr = QtWidgets.QLabel(title)
-            hdr.setFont(ui_font(20, W.Bold))
-            hdr.setStyleSheet(f"color:{_TEXT1};background:transparent;padding-bottom:2px")
-            v.addWidget(hdr)
-            v.addWidget(builder())
-            v.addStretch(1)
-            sc.setWidget(inner)
-            self.stack.addWidget(sc)
+            # 页面懒建：先放一个空占位，第一次切到该页时才真正搭建（皮肤切换不必重建全部 13 页）
+            self._tab_builders[key] = builder
+            self._tab_titles[key] = title
+            self.stack.addWidget(QtWidgets.QWidget())
             self._tab_index[key] = self.stack.count() - 1
             _ = glyph
 
         self._tab_index: dict[str, int] = {}
+        self._tab_builders: dict[str, Callable[[], QtWidgets.QWidget]] = {}
+        self._tab_titles: dict[str, str] = {}
+        self._tab_built: set[str] = set()
         add_group("灵动岛")
         add_tab("general", G.GEAR, "通用", self._build_general)
         add_tab("appearance", G.PALETTE, "外观", self._build_appearance)
@@ -500,18 +549,48 @@ class SettingsWindow(QtWidgets.QWidget):
         root.setSpacing(0)
         root.addWidget(sidebar)
         root.addWidget(self.stack, 1)
-        self.select_tab("general")
+        self._root = root
+        self.select_tab(focus if focus in self._tab_index else "general")
+
+    def _ensure_page(self, key: str):
+        """首次切到某页时才搭建它；皮肤切换后旧页面全部作废，按需重建。"""
+        if key in self._tab_built:
+            return
+        idx = self._tab_index[key]
+        sc = QtWidgets.QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        sc.setStyleSheet(f"QScrollArea{{background:{P.content};border:none}}")
+        inner = QtWidgets.QWidget()
+        inner.setStyleSheet(f"background:{P.content}")
+        v = QtWidgets.QVBoxLayout(inner)
+        v.setContentsMargins(24, 20, 24, 24)
+        v.setSpacing(14)
+        hdr = QtWidgets.QLabel(self._tab_titles.get(key, ""))
+        hdr.setFont(ui_font(20, W.Bold))
+        hdr.setStyleSheet(f"color:{P.text1};background:transparent;padding-bottom:2px")
+        v.addWidget(hdr)
+        v.addWidget(self._tab_builders[key]())
+        v.addStretch(1)
+        sc.setWidget(inner)
+        old = self.stack.widget(idx)
+        self.stack.removeWidget(old)
+        self.stack.insertWidget(idx, sc)
+        if old is not None:
+            old.deleteLater()
+        self._tab_built.add(key)
 
     def select_tab(self, key: str):
         if key not in self._tab_index:
             return
+        self._ensure_page(key)
         self.stack.setCurrentIndex(self._tab_index[key])
         for k, b in self._nav_btns.items():
             on = k == key
             b.setStyleSheet(
                 f"QPushButton{{text-align:left;padding:0 12px;border:none;border-radius:8px;"
-                f"background:{'#e2e6ef' if on else 'transparent'};color:{_TEXT1 if on else '#374151'}}}"
-                f"QPushButton:hover{{background:{'#e2e6ef' if on else '#e7eaf0'}}}"
+                f"background:{P.nav_on if on else 'transparent'};color:{P.text1 if on else P.nav_text}}}"
+                f"QPushButton:hover{{background:{P.nav_on if on else P.nav_hover}}}"
             )
 
     def _line_input(self, value: str, placeholder: str = "", password: bool = False, width: int = 240) -> QtWidgets.QLineEdit:
@@ -521,7 +600,7 @@ class SettingsWindow(QtWidgets.QWidget):
         ed.setFixedWidth(width)
         if password:
             ed.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        ed.setStyleSheet(f"QLineEdit{{background:#f9fafb;border:1px solid {_BORDER};border-radius:8px;padding:0 10px;color:{_TEXT1}}}")
+        ed.setStyleSheet(f"QLineEdit{{background:{P.input};border:1px solid {P.border};border-radius:8px;padding:0 10px;color:{P.text1}}}")
         return ed
 
     def _btn(self, text: str, primary: bool = False) -> QtWidgets.QPushButton:
@@ -530,11 +609,11 @@ class SettingsWindow(QtWidgets.QWidget):
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.setFont(ui_font(12, W.Medium))
         if primary:
-            b.setStyleSheet(f"QPushButton{{background:{_ACCENT};color:#fff;border:none;border-radius:8px;padding:0 14px}}"
-                            "QPushButton:hover{background:#1d4ed8}")
+            b.setStyleSheet(f"QPushButton{{background:{P.accent};color:{P.on_accent};border:none;border-radius:8px;padding:0 14px}}"
+                            f"QPushButton:hover{{background:{P.accent_hover}}}")
         else:
-            b.setStyleSheet(f"QPushButton{{background:#f3f4f6;color:{_TEXT1};border:1px solid {_BORDER};border-radius:8px;padding:0 14px}}"
-                            "QPushButton:hover{background:#e5e7eb}")
+            b.setStyleSheet(f"QPushButton{{background:{P.seg_bg};color:{P.text1};border:1px solid {P.border};border-radius:8px;padding:0 14px}}"
+                            f"QPushButton:hover{{background:{P.hover}}}")
         return b
 
     # ---------------- 通用 ----------------
@@ -648,6 +727,16 @@ class SettingsWindow(QtWidgets.QWidget):
         seg_theme = SegGroup(THEME_NAMES, cfg.get("island.theme", "auto"))
         seg_theme.changed.connect(lambda m: (cfg.set("island.theme", m), theme.set_mode(m)))
 
+        # 设置界面自己的浅色 / 深色模式：默认跟随灵动岛皮肤
+        seg_ui = SegGroup([("follow", "跟随皮肤"), ("light", "浅色"), ("dark", "深色")],
+                          cfg.get("ui.settings_theme", "follow"))
+
+        def _set_ui_theme(m: str):
+            cfg.set("ui.settings_theme", m)
+            self._build_ui(self._current_tab())   # 只重建外壳 + 当前页
+
+        seg_ui.changed.connect(_set_ui_theme)
+
         seg_mode = SegGroup([("hover", "悬停展开"), ("always", "常驻展开"), ("never", "长关")],
                             self.ctx.island.expand_mode())
         seg_mode.changed.connect(self.ctx.island.set_expand_mode)
@@ -663,6 +752,17 @@ class SettingsWindow(QtWidgets.QWidget):
         st_collapse.changed.connect(lambda v: cfg.set("island.collapse_delay_ms", v))
         st_blur = Stepper(int(cfg.get("island.blur_fps") or 8), 2, 30, 2, "fps")
         st_blur.changed.connect(lambda v: cfg.set("island.blur_fps", v))
+        st_fps_idle = Stepper(int(cfg.get("island.fps_idle") or 24), 10, 60, 2, "fps")
+        st_fps_media = Stepper(int(cfg.get("island.fps_media") or 30), 10, 120, 5, "fps")
+        st_fps_active = Stepper(int(cfg.get("island.fps_active") or 60), 30, 120, 5, "fps")
+
+        def _set_fps(key: str, v: int):
+            cfg.set(key, int(v))
+            self.ctx.island.retune_fps()
+
+        st_fps_idle.changed.connect(lambda v: _set_fps("island.fps_idle", v))
+        st_fps_media.changed.connect(lambda v: _set_fps("island.fps_media", v))
+        st_fps_active.changed.connect(lambda v: _set_fps("island.fps_active", v))
         sw_hover = ToggleSwitch(bool(cfg.get("island.hover_anim", True)))
         sw_hover.toggled.connect(lambda on: (cfg.set("island.hover_anim", on), self.ctx.island._kick()))
 
@@ -703,7 +803,7 @@ class SettingsWindow(QtWidgets.QWidget):
         size_lbl = QtWidgets.QLabel(f"{size_slider.value()}%")
         size_lbl.setFixedWidth(40)
         size_lbl.setFont(ui_font(12.5, W.Medium, num=True))
-        size_lbl.setStyleSheet(f"color:{_TEXT1}")
+        size_lbl.setStyleSheet(f"color:{P.text1}")
         btn_reset = self._btn("恢复默认")
         size_slider.valueChanged.connect(lambda v: (size_lbl.setText(f"{v}%"),
                                                      self.ctx.island.set_scale(v / 100.0)))
@@ -715,6 +815,7 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(_section_label("样式与交互"))
         lay.addWidget(_build_card([
             _setting_row("皮肤", seg_theme, "经典 / 奶油 / 毛玻璃浅深 / 悬浮云等配色，跟随背景自动为默认"),
+            _setting_row("设置界面外观", seg_ui, "设置窗口单独用浅色或深色；默认跟随上方皮肤"),
             _setting_row("展开方式", seg_mode, "长关状态下双击灵动岛或由本界面切换恢复"),
             _setting_row("收起时显示极简细边", sw_strip, "仅在贴边保留 4 像素细条，悬停即展开"),
             _setting_row("可穿透模式", sw_pt, "鼠标可穿透收起态灵动岛，仅保留右键菜单"),
@@ -729,6 +830,9 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("鼠标悬停过渡动画", sw_hover, "鼠标滑到收起态灵动岛上时柔光高亮并轻微放大"),
             _setting_row("悬停展开延迟", st_hover),
             _setting_row("移开收起延迟", st_collapse),
+            _setting_row("空闲帧率", st_fps_idle, "收起且无悬停、播放时使用；20–30fps 更省电，默认 24"),
+            _setting_row("播放帧率", st_fps_media, "仅播放音乐 / 字幕 / 提醒时使用，默认 30，比活跃帧率省一半 CPU"),
+            _setting_row("活跃帧率", st_fps_active, "展开、悬停、拖动时的动画上限，默认 60"),
             _setting_row("毛玻璃采样帧率", st_blur, "适当降低可进一步省电"),
         ]))
         lay.addWidget(_section_label("收起态轮换"))
@@ -749,7 +853,7 @@ class SettingsWindow(QtWidgets.QWidget):
         cb_screen = QtWidgets.QComboBox()
         cb_screen.setFixedHeight(30)
         cb_screen.setMinimumWidth(220)
-        cb_screen.setStyleSheet(f"QComboBox{{background:#f9fafb;border:1px solid {_BORDER};border-radius:8px;padding:0 10px}}")
+        cb_screen.setStyleSheet(f"QComboBox{{background:{P.input};border:1px solid {P.border};border-radius:8px;padding:0 10px;color:{P.text1}}}")
         cb_screen.addItem("跟随主屏", "")
         screens = QtGui.QGuiApplication.screens()
         cur_scr = cfg.get("island.screen_name") or ""
@@ -813,6 +917,9 @@ class SettingsWindow(QtWidgets.QWidget):
 
             def on_chg(on):
                 cfg.set(key, on)
+                if key == "island.show_perf":
+                    # 收起态要显示性能时才让 PerfService 按 1 秒推送
+                    self.ctx.perf.watching = max(0, self.ctx.perf.watching + (1 if on else -1))
                 preview.update()
                 self.ctx.island._kick()
             sw.toggled.connect(on_chg)
@@ -841,7 +948,7 @@ class SettingsWindow(QtWidgets.QWidget):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setStyleSheet(
                 "QToolButton{background:transparent;border:1px solid rgba(120,120,120,0.38);"
-                f"border-radius:6px;color:{_TEXT2};font-size:13px}}"
+                f"border-radius:6px;color:{P.text2};font-size:13px}}"
                 "QToolButton:hover{background:rgba(120,120,120,0.12)}")
             b.clicked.connect(cb)
             return b
@@ -996,7 +1103,7 @@ class SettingsWindow(QtWidgets.QWidget):
         op_lbl = QtWidgets.QLabel(f"{op_sl.value()}%")
         op_lbl.setFixedWidth(40)
         op_lbl.setFont(ui_font(12.5, W.Medium, num=True))
-        op_lbl.setStyleSheet(f"color:{_TEXT1}")
+        op_lbl.setStyleSheet(f"color:{P.text1}")
         btn_full_t = self._btn("全透明")
         op_sl.valueChanged.connect(lambda v: (
             op_lbl.setText(f"{v}%"),
@@ -1039,7 +1146,7 @@ class SettingsWindow(QtWidgets.QWidget):
         zoom_lbl = QtWidgets.QLabel(f"{zoom_sl.value() / 10:.1f}×")
         zoom_lbl.setFixedWidth(40)
         zoom_lbl.setFont(ui_font(12.5, W.Medium, num=True))
-        zoom_lbl.setStyleSheet(f"color:{_TEXT1}")
+        zoom_lbl.setStyleSheet(f"color:{P.text1}")
         btn_z_off = self._btn("不放大")
         zoom_sl.valueChanged.connect(lambda v: (
             zoom_lbl.setText(f"{v / 10:.1f}×"),
@@ -1219,7 +1326,7 @@ class SettingsWindow(QtWidgets.QWidget):
             if not devs:
                 empty = QtWidgets.QLabel("暂未检测到支持电量上报的设备（蓝牙耳机请确认已在蓝牙模式下连接，鼠标/键盘请先唤醒）")
                 empty.setFont(ui_font(12.5))
-                empty.setStyleSheet(f"color:{_TEXT2}")
+                empty.setStyleSheet(f"color:{P.text2}")
                 dev_lay.addWidget(empty)
             else:
                 aliases = {str(k): str(v) for k, v in (cfg.get("wireless.aliases") or {}).items()}
@@ -1247,7 +1354,7 @@ class SettingsWindow(QtWidgets.QWidget):
                     suffix = "（休眠）" if d.get("asleep") else ("（充电中）" if d.get("charging") else "")
                     pct = QtWidgets.QLabel(f"{d.get('pct', 0)}%{suffix}")
                     pct.setFont(ui_font(13, W.DemiBold, num=True))
-                    pct.setStyleSheet(f"color:{_TEXT1}")
+                    pct.setStyleSheet(f"color:{P.text1}")
                     sw_hide = ToggleSwitch(raw.casefold() in hidden)
                     sw_hide.setToolTip("隐藏该设备")
 
@@ -1266,7 +1373,7 @@ class SettingsWindow(QtWidgets.QWidget):
                         str(d.get("kind") or ""), "设备")
                     ktag = QtWidgets.QLabel(kind_txt)
                     ktag.setFont(ui_font(11))
-                    ktag.setStyleSheet(f"color:{_TEXT2}")
+                    ktag.setStyleSheet(f"color:{P.text2}")
                     rl.addWidget(ktag)
                     rl.addWidget(pct)
                     rl.addWidget(QtWidgets.QLabel("隐藏"))
@@ -1281,7 +1388,7 @@ class SettingsWindow(QtWidgets.QWidget):
                 hl.setSpacing(8)
                 hlbl = QtWidgets.QLabel(f"已隐藏 {len(hidden_list)} 个设备（{', '.join(hidden_list[:3])}{'…' if len(hidden_list) > 3 else ''}）")
                 hlbl.setFont(ui_font(11.5))
-                hlbl.setStyleSheet(f"color:{_TEXT2}")
+                hlbl.setStyleSheet(f"color:{P.text2}")
                 btn_unhide = self._btn("恢复显示")
                 btn_unhide.clicked.connect(lambda: (cfg.set("wireless.hidden", []), self.ctx.wireless.refresh(), _rebuild_devs()))
                 hl.addWidget(hlbl, 1)
@@ -1586,7 +1693,7 @@ class SettingsWindow(QtWidgets.QWidget):
             if not provs:
                 empty = QtWidgets.QLabel("暂未添加自定义 API 供应商，点击右上角「+ 添加」接入 GPT / Gemini / 千问 / 中转站")
                 empty.setFont(ui_font(11.5))
-                empty.setStyleSheet(f"color:{_TEXT2}")
+                empty.setStyleSheet(f"color:{P.text2}")
                 prov_lay.addWidget(empty)
                 return
             rows = []
@@ -1674,7 +1781,7 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lbl_status = QtWidgets.QLabel(f"当前版本：v{APP_VERSION}")
         lbl_status.setFont(ui_font(12))
-        lbl_status.setStyleSheet(f"color:{_TEXT2}")
+        lbl_status.setStyleSheet(f"color:{P.text2}")
 
         btn_check = self._btn("检查更新", primary=True)
         btn_repo = self._btn("打开 GitHub")
@@ -1767,6 +1874,10 @@ class SettingsWindow(QtWidgets.QWidget):
         return box
 
     def closeEvent(self, e):
+        try:
+            theme.changed.disconnect(self._on_theme_changed)
+        except (RuntimeError, TypeError):
+            pass
         self.closed.emit()
         super().closeEvent(e)
         QtCore.QTimer.singleShot(150, lambda: trim_working_set(collect=True))

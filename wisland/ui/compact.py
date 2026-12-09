@@ -27,11 +27,11 @@ SUB_HOLD_S = 7.0    # 最后一句字幕之后保留多久再回到原来的视�
 
 def _bat_color(pct: int, alpha: float = 1.0) -> QtGui.QColor:
     if pct <= 20:
-        c = QtGui.QColor("#ff5a52")
+        c = theme.sem("danger")
     elif pct <= 50:
-        c = QtGui.QColor("#f59e0b")
+        c = theme.sem("warn")
     else:
-        c = QtGui.QColor("#35c98e")
+        c = theme.sem("ok")
     c.setAlphaF(alpha)
     return c
 
@@ -56,23 +56,38 @@ def draw_battery_ring(p: QtGui.QPainter, rect: QtCore.QRectF, pct: int, glyph: s
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawEllipse(ring)
     if pct > 0:
-        col = QtGui.QColor("#35c98e") if charging else _bat_color(pct, alpha)
+        col = theme.sem("ok") if charging else _bat_color(pct, alpha)
         col.setAlphaF(alpha)
         p.setPen(QtGui.QPen(col, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawArc(ring, 90 * 16, -round(360 * 16 * pct / 100))
     p.setFont(icon_font(max(8, round(rect.height() * 0.44))))
     p.setPen(theme.text(0.92 * alpha))
     p.drawText(rect, Qt.AlignmentFlag.AlignCenter, glyph)
+    if charging:
+        # 充电标志：环右上角一枚绿色小圆底 + 闪电，避免只靠绿色描边区分
+        p.save()
+        r = max(3.6, rect.height() * 0.19)
+        c = QtCore.QPointF(rect.right() - r - 0.2, rect.top() + r + 0.2)
+        bg = theme.sem("ok")
+        bg.setAlphaF(alpha)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawEllipse(c, r, r)
+        p.setPen(QtGui.QColor(255, 255, 255, int(235 * alpha)))
+        p.setFont(icon_font(max(6, round(rect.height() * 0.30))))
+        p.drawText(QtCore.QRectF(c.x() - r, c.y() - r, r * 2, r * 2),
+                   Qt.AlignmentFlag.AlignCenter, G.BOLT)
+        p.restore()
 
 
 def draw_tomato(p: QtGui.QPainter, cx: float, cy: float, r: float, alpha: float = 1.0):
     """绘制小番茄图标（用于收起态番茄钟）。"""
-    body = QtGui.QColor("#e84c3d")
+    body = theme.sem("danger")
     body.setAlphaF(alpha)
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(body)
     p.drawEllipse(QtCore.QPointF(cx, cy + r * 0.1), r, r * 0.88)
-    leaf = QtGui.QColor("#35c98e")
+    leaf = theme.sem("ok")
     leaf.setAlphaF(alpha)
     p.setBrush(leaf)
     path = QtGui.QPainterPath()
@@ -353,6 +368,7 @@ class CompactView:
         self.views = ["clock", "pet", "music"]
         self.view = "clock"
         self._view_t = -10.0
+        self._last_frame_t = time.monotonic()
         self.look = QtCore.QPointF(0, 0)      # 光标相对胶囊中心的位置（形象的眼睛会看过去）
         self.near = False                      # 光标在附近（形象开心）
         self.pet = PetFace()
@@ -469,8 +485,27 @@ class CompactView:
         return m
 
     def busy(self) -> bool:
-        """是否需要持续动画帧。"""
-        return self.mode() in ("media", "activity", "pet", "subtitle") or time.monotonic() - self._view_t < 1.4
+        """是否需要活跃帧率（仅音乐 / 字幕 / 提醒 / 播放中，不含自动轮换视图）。"""
+        return self.mode() in ("media", "activity", "subtitle") or self.playing()
+
+    def needs_frame(self) -> bool:
+        """收起空闲时是否真的需要重绘；没有变化就由 island 跳过 paint。"""
+        m = self.mode()
+        if m in ("media", "activity", "subtitle") or self.playing():
+            return True
+        now = time.monotonic()
+        pet = self.pet
+        # 眨眼到点 / 眨眼进行中
+        if now >= pet.blink_at:
+            return True
+        # 情绪、视线、眼睑等弹簧仍在运动
+        for sp in (pet.ex, pet.ey, pet.lh, pet.rh, pet.tired, pet.wide, pet.morph, pet.blush):
+            if not sp.rest:
+                return True
+        # 非小形象视图至少每秒刷新一次时间 / 电量
+        if m != "pet" and now - self._last_frame_t >= 1.0:
+            return True
+        return False
 
     def is_vertical(self) -> bool:
         return self.edge in ("left", "right")
@@ -571,6 +606,7 @@ class CompactView:
     def paint(self, p: QtGui.QPainter, r: QtCore.QRectF, alpha: float, peak: float):
         if alpha <= 0.01 or r.width() < 40:
             return
+        self._last_frame_t = time.monotonic()
         m = self.mode()
         fade = ease_out((time.monotonic() - self._mode_t) / 0.28)
         a = alpha * fade
@@ -765,7 +801,7 @@ class CompactView:
             draw_tomato(p, x + 8, cy, 7.0, a)
             sec = max(0, int(pm.get("remaining_s", 0)))
             p.setFont(ui_font(12, W.DemiBold, num=True))
-            p.setPen(QtGui.QColor("#e84c3d") if pm.get("phase") == "focus" else QtGui.QColor("#35c98e"))
+            p.setPen(theme.sem("danger") if pm.get("phase") == "focus" else theme.sem("ok"))
             p.drawText(QtCore.QRectF(x + 18, r.y(), 42, r.height()), Qt.AlignmentFlag.AlignVCenter,
                        f"{sec // 60:02d}:{sec % 60:02d}")
         if it["perf"]:
@@ -838,7 +874,7 @@ class CompactView:
             draw_tomato(p, cx, y + 8, 6.5, a)
             sec = max(0, int(pm.get("remaining_s", 0)))
             p.setFont(ui_font(10, W.DemiBold, num=True))
-            p.setPen(QtGui.QColor("#e84c3d") if pm.get("phase") == "focus" else QtGui.QColor("#35c98e"))
+            p.setPen(theme.sem("danger") if pm.get("phase") == "focus" else theme.sem("ok"))
             p.drawText(QtCore.QRectF(r.x(), y + 19, w, 13), Qt.AlignmentFlag.AlignCenter,
                        f"{sec // 60:02d}:{sec % 60:02d}")
             y += 36.0
