@@ -10,7 +10,7 @@
 
 ### 1. 独立安装包（推荐）
 
-前往 [GitHub Releases](https://github.com/Railsmon/wisland-moss/releases/latest) 下载 `wsl-moss-0.1.0-windows-x64-setup.exe`（自带 Python 运行时与全部依赖，开箱即用）：
+前往 [GitHub Releases](https://github.com/Railsmon/wisland-moss/releases/latest) 下载 `wsl-moss-0.4.1-windows-x64-setup.exe`（自带 Python 运行时与全部依赖，开箱即用）：
 
 - **首次安装**：选择安装目录（默认 `%LOCALAPPDATA%\Programs\Wisland`），支持创建桌面与开始菜单快捷方式。
 - **版本检测与覆盖升级**：安装向导会自动检测已安装版本号，支持覆盖升级并保留原有 `config.json` 与 `data` 数据。
