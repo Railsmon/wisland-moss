@@ -43,6 +43,20 @@ class _Cancelled(Exception):
     pass
 
 
+def list_models(key: str, base: str) -> list[str]:
+    """GET /models 抓取该接口可用的模型名（OpenAI 兼容，DeepSeek / 中转站都支持）。"""
+    import httpx
+    if not key:
+        raise RuntimeError("未设置 API Key")
+    url = (base or DEFAULT_BASE_URL).rstrip("/") + "/models"
+    r = httpx.get(url, headers={"Authorization": f"Bearer {key}"},
+                  timeout=httpx.Timeout(15.0, connect=6.0), follow_redirects=True)
+    r.raise_for_status()
+    data = (r.json() or {}).get("data") or []
+    names = {str(m.get("id")) for m in data if isinstance(m, dict) and m.get("id")}
+    return sorted(names)
+
+
 def friendly_error(e: Exception) -> str:
     import httpx
     if isinstance(e, httpx.HTTPStatusError):

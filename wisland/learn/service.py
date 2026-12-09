@@ -170,7 +170,7 @@ class LearnService(QtCore.QObject):
             return
         self._syncing = True
         url = self.anki_url()
-        deck = str(cfg.get("learn.deck", "日语::生词") or "日语::生词")
+        deck = str(cfg.get("learn.deck", "") or "Default")
 
         def job():
             from . import wordbook
@@ -239,9 +239,10 @@ class LearnService(QtCore.QObject):
         book = wordbook.get()
         ids = [c.id for c in book.all() if c.exported < 1]
         cards = [c for c in (book.get(i) for i in ids) if c]
-        n = anki.export_apkg(cards, path, str(cfg.get("learn.deck", "日语::生词") or "日语::生词"))
+        n = anki.export_apkg(cards, path, str(cfg.get("learn.deck", "") or "Default"))
         book.mark_exported(ids, 1)
         return n
 
 
 _ = time
+

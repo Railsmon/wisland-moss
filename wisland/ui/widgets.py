@@ -8,7 +8,7 @@ import time
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .anim import Spring, clamp
-from .theme import W, icon_font, theme, ui_font
+from .theme import G, W, icon_font, theme, ui_font
 
 Qt = QtCore.Qt
 AA = QtGui.QPainter.RenderHint.Antialiasing
@@ -149,13 +149,15 @@ class PillButton(Hoverable):
         self.text = text
         self.glyph = glyph
         self.primary = primary
+        self.min_w = 0          # >0 时允许被压到这个宽度（文字自动省略），避免把整行撑宽
         self.setFixedHeight(height)
         self._fit()
 
     def _fit(self):
         fm = QtGui.QFontMetrics(ui_font(12.5, W.Medium))
         w = fm.horizontalAdvance(self.text) + 26 + (20 if self.glyph else 0)
-        self.setMinimumWidth(min(w, self.maximumWidth()))
+        # min_w > 0 时固定最小宽度：文字在 paintEvent 里省略，不会把整行撑宽
+        self.setMinimumWidth(self.min_w or min(w, self.maximumWidth()))
 
     def set_text(self, t: str):
         self.text = t
@@ -617,6 +619,29 @@ class SplitTile(Hoverable):
         p.setFont(icon_font(12))
         p.setPen(theme.on_fg(0.9) if t > 0.5 else theme.text(0.72))
         p.drawText(mr, Qt.AlignmentFlag.AlignCenter, "\uE76C")
+
+
+class MixerChip(Hoverable):
+    """音量条右侧的「音量合成器」入口：只画一个 ">"（与 WLAN / 蓝牙磁贴的箭头一致）。"""
+
+    def __init__(self, parent=None, w: int = 30, h: int = 34):
+        super().__init__(parent)
+        self.setFixedSize(w, h)
+        self.setToolTip("音量合成器")
+
+    def paintEvent(self, e):
+        p = painter(self)
+        r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        s = self.press_scale()
+        p.translate(r.center())
+        p.scale(s, s)
+        p.translate(-r.center())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(theme.card(1.0 + 0.6 * self._hover.x))
+        p.drawRoundedRect(r, 10, 10)
+        p.setFont(icon_font(11))
+        p.setPen(theme.text(0.72 + 0.16 * self._hover.x))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, G.CHEVRON_RIGHT)
 
 
 class Segmented(QtWidgets.QWidget, Themed):

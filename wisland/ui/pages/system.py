@@ -7,10 +7,10 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ...core.bg import run_bg
 from ..anim import clamp
 from ..theme import UI_FONT, G, W, icon_font, theme, ui_font
-from ..widgets import (Card, Hoverable, IconButton, Label, PillButton, ScrollArea, Segmented, Slider, Sparkline,
-                        SplitTile, Themed, Tile, fmt_bytes, hbox, painter, vbox)
+from ..widgets import (Card, Hoverable, IconButton, Label, MixerChip, PillButton, ScrollArea, Segmented, Slider,
+                        Sparkline, SplitTile, Themed, Tile, fmt_bytes, hbox, painter, vbox)
 from .base import Page
-from .radios import SUB_H, BtSubView, WifiSubView
+from .radios import SUB_H, BtSubView, MixerSubView, WifiSubView
 
 _NL_SUBKEY = (
     r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current"
@@ -268,11 +268,15 @@ class ControlsPage(Page):
         self.bri = Slider(G.SUN)
         self.vol.moved.connect(self._set_vol)
         self.vol.icon_clicked.connect(lambda: ctx.audio.toggle_mute())
+        self.mixer_btn = MixerChip()
+        self.mixer_btn.clicked.connect(lambda: self._open_sub("mixer"))
         self.bri.moved.connect(lambda v: ctx.brightness.set(None, round(v * 100)))
         self.out_btn = PillButton("输出设备", G.VOLUME, height=26)
         self.in_btn = PillButton("输入设备", "\uE720", height=26)
         self.out_btn.setMaximumWidth(130)
         self.in_btn.setMaximumWidth(130)
+        # 允许被压窄并省略文字：左列只有 220px，不能因为设备名长就把右侧磁贴挤出岛外
+        self.out_btn.min_w = self.in_btn.min_w = 62
         self._audio_cur = {0: "", 1: ""}
         self._audio_names = {0: {}, 1: {}}
         self.out_btn.clicked.connect(lambda: self._audio_menu(0, self.out_btn))
@@ -303,18 +307,20 @@ class ControlsPage(Page):
         # Clash 卡片
         self.card = Card(radius=18)
         self.mode = Segmented([n for _, n in MODES])
-        self.mode.setFixedWidth(168)
+        self.mode.setFixedWidth(128)
         self.mode.changed.connect(lambda i: ctx.clash.set_mode(MODES[i][0]))
         self.node = PillButton("节点", G.GLOBE, height=28)
         self.node.clicked.connect(self._node_menu)
         self.node.setMaximumWidth(190)
+        self.node.min_w = 58          # 节点名很长时省略，不要把左列撑到把右侧磁贴挤出去
         self.speed = Label("", 11.5, level=2, num=True)
         self.clash_state = Label("Clash Verge", 13, W.DemiBold)
         openv = IconButton(G.OPEN, 28, 12, "打开 Clash Verge")
         openv.clicked.connect(lambda: ctx.clash.open_app())
         self.card.setLayout(vbox(hbox(self.clash_state, None, self.speed, openv, spacing=6),
                                  hbox(self.mode, None, self.node, spacing=8), spacing=6, margins=(14, 10, 10, 10)))
-        left = vbox(self.vol, hbox(self.out_btn, self.in_btn, spacing=6), self.bri, self.card, None, spacing=8)
+        left = vbox(hbox(self.vol, self.mixer_btn, spacing=6),
+                    hbox(self.out_btn, self.in_btn, spacing=6), self.bri, self.card, None, spacing=8)
         for w in (self.card, self.proxy, self.tun):
             w.hide()
         gw = QtWidgets.QWidget()
@@ -322,15 +328,19 @@ class ControlsPage(Page):
         gw.setFixedWidth(286)
         main = QtWidgets.QWidget()
         main.setLayout(hbox((left, 1), vbox(None, gw, None), spacing=10))
-        # 主视图 / 蓝牙子页面 / WLAN 子页面 在同一页内切换，岛高度跟着变
+        self._main = main
+        # 主视图 / 蓝牙 / WLAN / 音量合成器子页面 在同一页内切换，岛高度跟着变
         self.views = QtWidgets.QStackedWidget()
         self.bt_sub = BtSubView(ctx)
         self.wifi_sub = WifiSubView(ctx)
+        self.mixer_sub = MixerSubView(ctx)
         self.views.addWidget(main)
         self.views.addWidget(self.bt_sub)
         self.views.addWidget(self.wifi_sub)
+        self.views.addWidget(self.mixer_sub)
         self.bt_sub.back.connect(self._close_sub)
         self.wifi_sub.back.connect(self._close_sub)
+        self.mixer_sub.back.connect(self._close_sub)
         self.setLayout(vbox((self.views, 1), spacing=0))
 
     def _refresh_display_toggles(self):
@@ -397,11 +407,23 @@ class ControlsPage(Page):
             return
         self._refresh_display_toggles()
 
+    def _sync_base_height(self):
+        """Clash 卡片出现后左列会变高：把主视图高度同步给岛，否则卡片底部会被裁掉。"""
+        lay = self._main.layout()
+        if lay is not None:
+            lay.activate()
+        need = max(180, self._main.minimumSizeHint().height())
+        if need != self._base_h:
+            self._base_h = need
+            if self.views.currentIndex() == 0:
+                self.set_height(self._base_h)
+
     def _open_sub(self, kind: str):
-        """点磁贴右半的 ">"：在页内打开蓝牙 / WLAN 子页面，并把岛撑高。"""
-        view = self.bt_sub if kind == "bt" else self.wifi_sub
+        """点磁贴右半的 ">" 或音量条右侧按钮：在页内打开蓝牙 / WLAN / 音量合成器子页面，并把岛撑高。"""
+        view = {"bt": self.bt_sub, "wifi": self.wifi_sub, "mixer": self.mixer_sub}[kind]
         self.views.setCurrentWidget(view)
-        view.set_radio(self._radio)
+        if hasattr(view, "set_radio"):
+            view.set_radio(self._radio)
         view.on_open()
         self.set_height(SUB_H)
 
@@ -462,6 +484,7 @@ class ControlsPage(Page):
         self.wifi_sub.set_radio(d)
 
     def set_clash(self, d: dict):
+        prev_ok = getattr(self, "_clash_ok", None)
         self._clash = d
         ok = d.get("ok")
         # 只有检测到 Clash Verge 在运行时才显示代理相关的卡片和磁贴（没装的用户看不到无用的面板）
@@ -482,6 +505,11 @@ class ControlsPage(Page):
             self.clash_state.setText("Clash 未运行")
             self.speed.setText(d.get("error") or "")
             self.node.set_text("—")
+        if ok != prev_ok:
+            self._clash_ok = ok
+            self._sync_base_height()
+            # 卡片刚 setVisible 时布局还没重新计算，下一拍再同步一次
+            QtCore.QTimer.singleShot(0, self._sync_base_height)
 
     def _node_menu(self):
         d = self._clash
@@ -507,6 +535,7 @@ class ControlsPage(Page):
         self._refresh_display_toggles()
         self.ctx.brightness.refresh()
         self.ctx.radio.refresh()
+        self._sync_base_height()
 
     def on_hide(self):
         super().on_hide()

@@ -1111,15 +1111,147 @@ class _Pdh:
             return None, None
 
 
+class _NvmlMem(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+
+class _Nvml:
+    """NVIDIA 显卡温度 / 风扇 / 功耗 / 显存（nvml.dll，ctypes 直调，单次读取约 0.03ms）。
+
+    没有 NVIDIA 显卡或 nvml.dll 不可用时 sample() 返回空字典。
+    """
+
+    def __init__(self):
+        self.ok = False
+        self.dev = None
+        self._lib = None
+        try:
+            lib = ctypes.WinDLL("nvml.dll")
+            if lib.nvmlInit_v2() != 0:
+                return
+            n = ctypes.c_uint()
+            if lib.nvmlDeviceGetCount_v2(ctypes.byref(n)) != 0 or n.value == 0:
+                return
+            dev = ctypes.c_void_p()
+            if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(dev)) != 0:
+                return
+            self._lib, self.dev, self.ok = lib, dev, True
+        except Exception:  # noqa: BLE001
+            self.ok = False
+
+    def close(self):
+        if self.ok and self._lib is not None:
+            try:
+                self._lib.nvmlShutdown()
+            except Exception:  # noqa: BLE001
+                pass
+        self.ok = False
+
+    def sample(self) -> dict:
+        if not self.ok:
+            return {}
+        lib, dev = self._lib, self.dev
+        out: dict = {}
+        try:
+            t = ctypes.c_uint()
+            if lib.nvmlDeviceGetTemperature(dev, 0, ctypes.byref(t)) == 0:
+                out["temp"] = float(t.value)
+            f = ctypes.c_uint()
+            if lib.nvmlDeviceGetFanSpeed(dev, ctypes.byref(f)) == 0:
+                out["fan"] = float(f.value)
+            p = ctypes.c_uint()
+            if lib.nvmlDeviceGetPowerUsage(dev, ctypes.byref(p)) == 0:
+                out["power"] = p.value / 1000.0
+            lim = ctypes.c_uint()
+            if lib.nvmlDeviceGetPowerManagementLimit(dev, ctypes.byref(lim)) == 0:
+                out["power_limit"] = lim.value / 1000.0
+            mem = _NvmlMem()
+            if lib.nvmlDeviceGetMemoryInfo(dev, ctypes.byref(mem)) == 0:
+                out["mem_used"] = int(mem.used)
+                out["mem_total"] = int(mem.total)
+        except Exception:  # noqa: BLE001
+            return {}
+        return out
+
+
+class _CpuTemp:
+    """CPU 温度。Windows 没有免驱动的标准接口，这里读硬件监控软件暴露的 WMI：
+
+    LibreHardwareMonitor / OpenHardwareMonitor 的 root\\… 命名空间里的 Temperature 传感器。
+    两者都没装（也没以管理员运行）时返回 None——不拿 ACPI 热区充数，那是个恒定桩值。
+    """
+
+    NAMESPACES = (r"root\LibreHardwareMonitor", r"root\OpenHardwareMonitor")
+    RETRY_S = 60.0
+
+    def __init__(self):
+        self._svc = None
+        self._next_try = 0.0
+        self._tried = False
+
+    def _conn(self):
+        if self._svc is not None:
+            return self._svc
+        if self._tried and time.monotonic() < self._next_try:
+            return None
+        self._tried = True
+        try:
+            import comtypes.client
+            comtypes.CoInitialize()
+        except Exception:  # noqa: BLE001
+            self._next_try = time.monotonic() + self.RETRY_S
+            return None
+        for ns in self.NAMESPACES:
+            try:
+                svc = comtypes.client.CoGetObject(
+                    "winmgmts:{impersonationLevel=impersonate}!\\\\.\\" + ns)
+                svc.ExecQuery("SELECT * FROM Sensor WHERE SensorType='Temperature'")
+                self._svc = svc
+                return svc
+            except Exception:  # noqa: BLE001
+                continue
+        self._next_try = time.monotonic() + self.RETRY_S
+        return None
+
+    def sample(self) -> float | None:
+        svc = self._conn()
+        if svc is None:
+            return None
+        try:
+            best = None
+            for o in svc.ExecQuery("SELECT * FROM Sensor WHERE SensorType='Temperature'"):
+                name = str(o.Properties_.Item("Name").Value or "")
+                val = o.Properties_.Item("Value").Value
+                if val is None:
+                    continue
+                v = float(val)
+                if not (0.0 < v < 130.0):
+                    continue
+                low = name.lower()
+                if "cpu" not in low:
+                    continue
+                score = 2 if any(k in low for k in ("package", "total", "tctl", "tdie")) else 1
+                if best is None or score > best[0]:
+                    best = (score, v)
+            return best[1] if best else None
+        except Exception:  # noqa: BLE001
+            self._svc = None
+            self._next_try = time.monotonic() + self.RETRY_S
+            return None
+
+
 class PerfService(QtCore.QObject):
     """updated(dict): {cpu, cpu_per_core:[...], mem_pct, mem_used, mem_total, gpu(None 可),
     gpu_mem(bytes|None), net_up, net_down, disk_r, disk_w (bytes/s),
+    cpu_temp, gpu_temp, gpu_fan, gpu_power, gpu_power_limit, gpu_mem_used, gpu_mem_total,
+    cpu_freq（读不到的为 None）,
     history: {cpu, mem, gpu, net_up, net_down}（各最近 60 个）}"""
 
     updated = QtCore.Signal(dict)
     INTERVAL = 1.0
     IDLE_INTERVAL = 5.0     # 没有页面在看性能数据时降到 5 秒一次
     HISTORY = 60
+    TEMP_EVERY = 2          # CPU 温度（WMI）每 2 拍采一次，避免每秒查 WMI
 
     def __init__(self, parent=None, per_core: bool = True):
         super().__init__(parent)
@@ -1150,6 +1282,10 @@ class PerfService(QtCore.QObject):
     def _run(self):
         import psutil
         pdh = _Pdh()
+        nvml = _Nvml()
+        cpu_temp = _CpuTemp()
+        tick = 0
+        last_cpu_temp = None
         psutil.cpu_percent(None)
         if self.per_core:
             psutil.cpu_percent(None, percpu=True)
@@ -1190,6 +1326,17 @@ class PerfService(QtCore.QObject):
                     gpu = self._last_gpu   # 重新添加计数器的那一拍沿用上次
                 else:
                     self._last_gpu = gpu
+                # 显卡温度 / 风扇 / 功耗 / 显存：NVML 单次约 0.03ms，可以每拍都读
+                nv = nvml.sample() if self.watching > 0 else {}
+                # CPU 温度要走 WMI，每 2 拍一次；没人看性能页时完全不查
+                if self.watching > 0 and tick % self.TEMP_EVERY == 0:
+                    last_cpu_temp = cpu_temp.sample()
+                tick += 1
+                try:
+                    freq = psutil.cpu_freq()
+                    cpu_freq = float(freq.current) if freq and freq.current else None
+                except Exception:  # noqa: BLE001
+                    cpu_freq = None
                 h = self.history
                 h["cpu"].append(cpu)
                 h["mem"].append(vm.percent)
@@ -1200,6 +1347,10 @@ class PerfService(QtCore.QObject):
                       "mem_used": vm.total - vm.available, "mem_total": vm.total,
                       "gpu": gpu, "gpu_mem": gpu_mem, "net_up": up, "net_down": down,
                       "disk_r": dr, "disk_w": dw,
+                      "cpu_temp": last_cpu_temp, "cpu_freq": cpu_freq,
+                      "gpu_temp": nv.get("temp"), "gpu_fan": nv.get("fan"),
+                      "gpu_power": nv.get("power"), "gpu_power_limit": nv.get("power_limit"),
+                      "gpu_mem_used": nv.get("mem_used"), "gpu_mem_total": nv.get("mem_total"),
                       "history": {k: list(v) for k, v in h.items()}}
                 self.state = st
                 if self.watching > 0:
@@ -1208,6 +1359,7 @@ class PerfService(QtCore.QObject):
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
         pdh.close()
+        nvml.close()
 
     def top_processes(self, n: int = 5, by: str = "cpu") -> list[dict]:
         """[{name, pid, cpu(占总 CPU 的 %), mem(bytes)}]；后台线程调用。

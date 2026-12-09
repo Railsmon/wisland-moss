@@ -270,6 +270,9 @@ class Island(QtWidgets.QWidget):
         self._mask_rect = None
         self._floor_t: dict = {}
         self.poke = Spring(0, 380, 0.55, 0.004)
+        # 形状过渡量：0 = 胶囊，1 = 刘海。切换时平滑插值圆角与贴边间距，
+        # 避免老实现里"8px 硬跳 + 圆角突变"那一帧的闪烁观感。
+        self.shape_mix = Spring(1.0 if self.shape == "notch" else 0.0, 430, 0.92, 0.004)
         self.hover_anim = Spring(0, 150, 0.82, 0.001)   # 鼠标滑入的缓冲过渡动画（柔光高亮 + 预膨胀）
         self._hover_on = False
         self._poke_pt = QtCore.QPointF()
@@ -278,6 +281,7 @@ class Island(QtWidgets.QWidget):
         self._bd_shown = None
         self._bd_prev = None
         self._bd_fade_t0 = 0.0
+        self._bd_dirty = True                  # 需要重新取一次背景（切页 / 换形状等）
         self._shell_msg = 0
         self._dirty = QtCore.QRect()
         # ---- 绘制缓存 / 脏标记 ----
@@ -296,6 +300,7 @@ class Island(QtWidgets.QWidget):
         self._chrome_cur: tuple | None = None
         self._chrome_prev: tuple | None = None
         self._chrome_key = None
+        self._chrome_geom_key = None
         self._plain_path: QtGui.QPainterPath | None = None
         self._path_plain = False
         # 尺寸提示缓存：收起态不必每帧重算（内含字体度量，开销不小）
@@ -451,14 +456,22 @@ class Island(QtWidgets.QWidget):
     def shape(self) -> str:
         return cfg.get("island.shape", "capsule") or "capsule"
 
+    @property
+    def shape_t(self) -> float:
+        """0 = 胶囊，1 = 刘海；形状切换过程中取两者之间的插值。"""
+        mix = getattr(self, "shape_mix", None)
+        return clamp(mix.x, 0.0, 1.0) if mix is not None else (1.0 if self.shape == "notch" else 0.0)
+
     def _anchored_gap(self, strip: bool = False) -> float:
         """悬浮胶囊与屏幕边缘留 8px 间距；刘海与贴边细线贴紧屏幕边。"""
         if strip:
             return 0.0
-        return 8.0 if self.shape == "capsule" else 0.0
+        return 8.0 * (1.0 - self.shape_t)
 
     def set_shape(self, shape: str):
         cfg.set("island.shape", shape)
+        self.shape_mix.to(1.0 if shape == "notch" else 0.0)
+        self._geom_t = 0.0
         self._kick()
 
     def set_scale(self, scale: float):
@@ -596,7 +609,14 @@ class Island(QtWidgets.QWidget):
 
     def _defer_show(self, pg):
         """页面的数据刷新稍后执行，让形变动画先跑起来。"""
-        QtCore.QTimer.singleShot(40, lambda: pg.on_show() if self.expanded and self.pages[self.stack.currentIndex()] is pg else None)
+        def go():
+            if not (self.expanded and self.pages[self.stack.currentIndex()] is pg):
+                return
+            pg.on_show()
+            # 懒加载页面在 on_show 里才真正构建，真实高度可能和声明的不一样：同步一次，
+            # 否则首帧按旧高度展开，页面底部会被岛裁掉（月历最后一行就是这样被切掉的）。
+            self.page_size_changed()
+        QtCore.QTimer.singleShot(40, go)
 
     def page_size_changed(self):
         """页面内容高度变化时由页面调用。"""
@@ -771,7 +791,8 @@ class Island(QtWidgets.QWidget):
     def _needs_frames(self) -> bool:
         if self.mode != "anchored" or self.drips or self._bd_prev is not None:
             return True
-        for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s, self.hover_anim):
+        for s in (self.sw, self.sh, self.content_a, self.compact_a, self.neck_s, self.hover_anim,
+                  self.shape_mix):
             if not s.rest:
                 return True
         if not self.expanded and not self._fs_hidden and not self.edge_strip:
@@ -813,7 +834,7 @@ class Island(QtWidgets.QWidget):
                 self.veil.raise_()
 
         for s in (self.sw, self.sh, self.fx, self.fy, self.along, self.gap, self.neck_s,
-                  self.content_a, self.compact_a, self.poke, self.hover_anim):
+                  self.content_a, self.compact_a, self.poke, self.hover_anim, self.shape_mix):
             s.step(dt)
         if abs(self.poke.x) > 0.01 or self.poke.target:
             if self._poke_sm.isNull():
@@ -882,7 +903,8 @@ class Island(QtWidgets.QWidget):
         repaint = bool(self._paint_dirty or (not idle_settled) or pet_frame)
         # 几何只在形状 / 位置真的可能变化时重算：背景交叉淡入期间只需要重绘，不必重算轮廓
         shape_moving = (self.mode != "anchored" or self.expanded or not (self.sw.rest and self.sh.rest)
-                        or not self.poke.rest or not self.hover_anim.rest or bool(self.drips))
+                        or not self.poke.rest or not self.hover_anim.rest or bool(self.drips)
+                        or not self.shape_mix.rest)
         wave_on = (self.mode == "anchored" and not self.expanded
                    and self.compact.mode() == "media" and self.compact.playing())
         geom_due = shape_moving or wave_on or (now - self._geom_t >= 0.25)
@@ -948,7 +970,7 @@ class Island(QtWidgets.QWidget):
                 c.setY(c.y() - 1)
             elif strip and self.edge == "right":
                 c.setX(c.x() - 1)
-            self.neck_edge = None if (self.shape == "capsule" and not strip) else self.edge
+            self.neck_edge = self.edge if (self.shape_t > 0.6 and not strip) else None
         elif self.mode == "snap":
             g = self.gap.x
             if g < 0:                       # 冲过边缘 -> 挤压
@@ -1024,13 +1046,11 @@ class Island(QtWidgets.QWidget):
         lbody = body.translated(off)
 
         # ---- 半径 ----
-        if self.shape == "capsule":
-            cap = 26.0 if (self.expanded or h > 60) else 30.0
-            fillet = FILLET
-        else:
-            # 刘海：贴近屏幕边、外角更方、内嵌顶角更收束
-            cap = 13.0 if (self.expanded or h > 60) else 7.5
-            fillet = 6.5 if not self.expanded else 9.0
+        # 两种形状各自的端点值，按 shape_t 插值：切换时圆角与间距同步渐变，不再单帧突跳。
+        st = self.shape_t
+        big = self.expanded or h > 60
+        cap = lerp(26.0 if big else 30.0, 13.0 if big else 7.5, st)
+        fillet = lerp(FILLET, 6.5 if not self.expanded else 9.0, st)
         base_r = min(h / 2, w / 2, cap)
         if self.expanded or h > 60:
             base_r = min(cap, h / 2, w / 2)
@@ -1217,8 +1237,17 @@ class Island(QtWidgets.QWidget):
         x0, y0 = (g.left() // q) * q, (g.top() // q) * q
         x1, y1 = -((-(g.right() + 1)) // q) * q, -((-(g.bottom() + 1)) // q) * q
         g = QtCore.QRect(x0, y0, x1 - x0, y1 - y0)
+        need = self.path.boundingRect().toAlignedRect().translated(self._win_origin).intersected(self.scr.geometry())
+        if not moving and not self._bd_dirty and self.backdrop.covers(need):
+            # 静止时不再周期性重拍背景：每次重拍都要临时把自己排除出截屏约 17ms，
+            # 部分显卡/驱动在这一小段里会让窗体漏帧，看起来就是「边框莫名在抽动」。
+            # 背景只在展开 / 收起 / 悬停 / 切页 / 换形状等变化时更新一次。
+            self.backdrop.pause()
+            return
+        self._bd_dirty = False
         if moving:
-            interval = 1 / 40
+            # 参与截屏时降频：模糊底图本来就是柔的，12fps 足够顺，能把排除次数砍掉 3/4
+            interval = 1 / (12 if self.capture_visible() else 40)
         else:
             fps = max(2.0, float(cfg.get("island.blur_fps", 10)))
             interval = 1 / (fps if self.expanded else min(fps, 2.0))   # 收起静止时身后画面变化不敏感
@@ -1226,7 +1255,6 @@ class Island(QtWidgets.QWidget):
                 # 参与截图时，每次取背景都要临时把自己排除约 17ms：静止时降低频率，
                 # 让截图 / 录屏几乎总能拍到灵动岛（动画、拖动时仍高频刷新）
                 interval = 1 / (1.5 if self.expanded else 1.0)
-        need = self.path.boundingRect().toAlignedRect().translated(self._win_origin).intersected(self.scr.geometry())
         self.backdrop.request(self.scr, g, interval, urgent=not self.backdrop.covers(need))
 
     def _on_backdrop(self, changed: bool):
@@ -1244,6 +1272,7 @@ class Island(QtWidgets.QWidget):
         self._tint_key = None
         self._rim_key = None
         self._chrome_key = None
+        self._chrome_geom_key = None
         self._chrome_prev = None
         self._paint_dirty = True
         self.update()
@@ -1251,11 +1280,14 @@ class Island(QtWidgets.QWidget):
     # ---------------------------------------------------------------- 静态底缓存
     CHROME_PAD = 14          # 位图四周留白：够放阴影与轮廓描边
 
-    def _chrome_signature(self) -> tuple:
+    def _chrome_geom(self) -> tuple:
         bb = self.body
         return (round(bb.left(), 1), round(bb.top(), 1), round(bb.width(), 1), round(bb.height(), 1),
-                self.shape, bool(self.expanded), bool(self.edge_strip), theme.dark,
-                id(self.backdrop.state[0]), self._win_origin.x(), self._win_origin.y())
+                self.shape, round(self.shape_t, 2), bool(self.expanded), bool(self.edge_strip), theme.dark,
+                self._win_origin.x(), self._win_origin.y())
+
+    def _chrome_signature(self) -> tuple:
+        return self._chrome_geom() + (id(self.backdrop.state[0]),)
 
     def _bake_chrome(self, plain: QtGui.QPainterPath):
         """把「阴影 + 毛玻璃 + 色调 + 光泽 + 轮廓」按朴素轮廓烘焙成两张位图。
@@ -1323,11 +1355,19 @@ class Island(QtWidgets.QWidget):
             return False                     # 形状还在动：重建位图反而更贵
         key = self._chrome_signature()
         if self._chrome_cur is None or key != self._chrome_key:
-            # 背景换新：上一张留作淡出层，交叉淡入期间两层叠画
-            if self._chrome_cur is not None and self._bd_prev is not None:
+            geom = self._chrome_geom()
+            same_geom = self._chrome_cur is not None and geom == getattr(self, "_chrome_geom_key", None)
+            if same_geom and self._bd_prev is not None:
+                # 只是背景换新：上一张留作淡出层，交叉淡入期间两层叠画
                 self._chrome_prev = self._chrome_cur
+            else:
+                # 尺寸 / 形状变了（比如从高页面切到矮页面）：直接换新图，
+                # 否则会把上一张"更大一圈"的位图叠到新轮廓里，看起来抽搐一下
+                self._chrome_prev = None
+                self._bd_prev = None
             self._chrome_cur = self._bake_chrome(plain)
             self._chrome_key = key
+            self._chrome_geom_key = geom
         self._bd_shown = self.backdrop.state
         fade = (time.perf_counter() - self._bd_fade_t0) / 0.18 if self._bd_prev is not None else 1.0
         if fade < 1.0 and self._chrome_prev is not None:
@@ -1356,7 +1396,7 @@ class Island(QtWidgets.QWidget):
         src = self._plain_path if self._plain_path is not None else path
         bb = src.boundingRect()
         key = (int(round(bb.width())), int(round(bb.height())), self.edge,
-               self.shape, bool(self.expanded), bool(self.edge_strip))
+               self.shape, round(self.shape_t, 2), bool(self.expanded), bool(self.edge_strip))
         if self._shadow_pm is None or key != self._shadow_key:
             rect = bb.adjusted(-12, -12, 12, 12)
             pm = QtGui.QPixmap(max(1, math.ceil(rect.width())), max(1, math.ceil(rect.height())))

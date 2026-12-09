@@ -336,6 +336,229 @@ class BtSubView(_SubBase):
         self._rebuild()
 
 
+class MixerRow(Hoverable):
+    """音量合成器行：应用图标（点击静音）+ 名称 + 胶囊滑块（右侧数值）。"""
+
+    moved = QtCore.Signal(float)
+    released = QtCore.Signal(float)
+    icon_clicked = QtCore.Signal()
+
+    def __init__(self, name: str, icon: QtGui.QPixmap | None = None, parent=None, height: int = 40):
+        super().__init__(parent)
+        self.name = name
+        self.icon = icon
+        self.value = 0.0
+        self.muted = False
+        self.dragging = False
+        self._icon_press = False
+        self.setFixedHeight(height)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+
+    def _icon_rect(self) -> QtCore.QRectF:
+        r = QtCore.QRectF(self.rect())
+        return QtCore.QRectF(r.x() + 10, r.center().y() - 13, 26, 26)
+
+    def _pill_rect(self) -> QtCore.QRectF:
+        r = QtCore.QRectF(self.rect())
+        w = min(196.0, max(120.0, r.width() * 0.46))
+        return QtCore.QRectF(r.right() - w - 8, r.center().y() - 13, w, 26)
+
+    def _val_at(self, x: float) -> float:
+        pr = self._pill_rect()
+        return clamp((x - pr.x()) / max(1.0, pr.width()), 0.0, 1.0)
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(e)
+            return
+        if self._icon_rect().adjusted(-5, -5, 5, 5).contains(e.position()):
+            self._icon_press = True
+            return
+        if self._pill_rect().contains(e.position()):
+            self.dragging = True
+            self.value = self._val_at(e.position().x())
+            self.moved.emit(self.value)
+            self.update()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self.dragging:
+            self.value = self._val_at(e.position().x())
+            self.moved.emit(self.value)
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self._icon_press:
+            self._icon_press = False
+            self.icon_clicked.emit()
+            return
+        if self.dragging:
+            self.dragging = False
+            self.released.emit(self.value)
+            return
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, e):
+        p = painter(self)
+        r = QtCore.QRectF(self.rect()).adjusted(2, 1, -2, -1)
+        hov = clamp(self._hover.x, 0.0, 1.0)
+        if hov > 0.01:
+            bg = theme.hover()
+            bg.setAlphaF(bg.alphaF() * hov)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(r, 11, 11)
+        ir = self._icon_rect()
+        if self.icon is not None and not self.icon.isNull():
+            p.setOpacity(0.38 if self.muted else 1.0)
+            p.drawPixmap(ir.toRect(), self.icon)
+            p.setOpacity(1.0)
+        else:
+            p.setFont(icon_font(15))
+            p.setPen(theme.text(0.38 if self.muted else 0.82))
+            p.drawText(ir, Qt.AlignmentFlag.AlignCenter, G.VOLUME)
+        if self.muted:
+            # 静音角标：右下角一个小喇叭带斜线
+            br = QtCore.QRectF(ir.right() - 11, ir.bottom() - 11, 13, 13)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.card(1.6))
+            p.drawEllipse(br)
+            p.setFont(icon_font(8))
+            p.setPen(theme.sem("danger"))
+            p.drawText(br, Qt.AlignmentFlag.AlignCenter, G.MUTE)
+        pr = self._pill_rect()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(theme.track())
+        p.drawRoundedRect(pr, pr.height() / 2, pr.height() / 2)
+        v = clamp(self.value, 0.0, 1.0)
+        if v > 0.01:
+            fw = max(pr.height(), pr.width() * v)
+            p.setBrush(theme.fill())
+            p.drawRoundedRect(QtCore.QRectF(pr.x(), pr.y(), fw, pr.height()), pr.height() / 2, pr.height() / 2)
+        tx = ir.right() + 10
+        tw = pr.left() - tx - 10
+        if tw > 8:
+            p.setFont(ui_font(12.5, W.Medium))
+            fm = QtGui.QFontMetrics(p.font())
+            p.setPen(theme.text(0.45 if self.muted else 1.0))
+            p.drawText(QtCore.QRectF(tx, r.y(), tw, r.height()),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                       fm.elidedText(self.name, Qt.TextElideMode.ElideRight, int(tw)))
+        p.setFont(ui_font(11.5, W.Medium, num=True))
+        p.setPen(QtGui.QColor(30, 30, 34, 170) if v > 0.9 else theme.text2())
+        p.drawText(pr.adjusted(0, 0, -12, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                   f"{round(v * 100)}")
+
+
+class MixerSubView(QtWidgets.QWidget):
+    """音量合成器：每个正在播放的应用一行（点图标静音 + 滑块调音量）。"""
+
+    back = QtCore.Signal()
+
+    def __init__(self, ctx, parent=None):
+        super().__init__(parent)
+        self.ctx = ctx
+        self.btn_back = IconButton(G.BACK, 30, 14, "返回")
+        self.title = Label("音量合成器", 14.5, W.DemiBold)
+        self.tip = Label("点击应用图标静音", 11.5, level=3)
+        head = hbox(self.btn_back, self.title, None, self.tip, spacing=8)
+        self.sc = ScrollArea()
+        self.sc.setFixedHeight(_LIST_H)
+        self.body = vbox(spacing=0)
+        self.sc.inner.setLayout(self.body)
+        self.hint = Label("", 11.5, level=3)
+        self.hint_wrap = QtWidgets.QWidget()
+        self.hint_wrap.setLayout(hbox(self.hint, None, margins=(10, 0, 10, 0)))
+        self.setLayout(vbox(head, (self.sc, 1), self.hint_wrap, spacing=6))
+        self.btn_back.clicked.connect(self.back.emit)
+        self._rows: dict[int, MixerRow] = {}
+        self._icons: dict[str, QtGui.QPixmap | None] = {}
+        self._sig: tuple | None = None
+        self._timer = QtCore.QTimer(self, interval=1000, timeout=self.refresh)
+        self._rebuild([])
+
+    # --- 图标 ---
+    def _icon_for(self, exe: str):
+        if not exe:
+            return None
+        if exe in self._icons:
+            return self._icons[exe]
+        pm = None
+        try:
+            ic = QtWidgets.QFileIconProvider().icon(QtCore.QFileInfo(exe))
+            pm = ic.pixmap(26, 26)
+            if pm.isNull():
+                pm = None
+        except Exception:  # noqa: BLE001
+            pm = None
+        self._icons[exe] = pm
+        return pm
+
+    # --- 数据 ---
+    def on_open(self):
+        self._sig = None
+        self._timer.start()
+        self.refresh()
+
+    def on_close(self):
+        self._timer.stop()
+
+    def refresh(self):
+        svc = getattr(self.ctx, "mixer", None)
+        rows = svc.sessions() if svc is not None else []
+        sig = tuple(r["pid"] for r in rows)
+        if sig != self._sig:
+            self._sig = sig
+            self._rebuild(rows)
+        else:
+            for r in rows:
+                row = self._rows.get(r["pid"])
+                if row is not None and not row.dragging:
+                    row.value = r["volume"]
+                    row.muted = r["muted"]
+                    row.update()
+        n = len(rows)
+        self.hint.setText(f"共 {n} 个正在播放的应用" if n else "没有正在播放声音的应用")
+
+    def _rebuild(self, rows: list):
+        _clear(self.body)
+        self._rows = {}
+        if not rows:
+            self.body.addWidget(SubRow(G.VOLUME, "没有正在播放的应用",
+                                       "播放音乐或视频后会自动出现在这里", height=44))
+            self.body.addStretch(1)
+            return
+        for r in rows:
+            row = MixerRow(r["name"], self._icon_for(r.get("exe") or ""))
+            row.value = r["volume"]
+            row.muted = r["muted"]
+            pid = r["pid"]
+            row.moved.connect(lambda v, p=pid: self._set_vol(p, v))
+            row.released.connect(lambda v, p=pid: self._set_vol(p, v))
+            row.icon_clicked.connect(lambda p=pid: self._toggle_mute(p))
+            self._rows[pid] = row
+            self.body.addWidget(row)
+        self.body.addStretch(1)
+
+    # --- 动作 ---
+    def _set_vol(self, pid: int, v: float):
+        svc = getattr(self.ctx, "mixer", None)
+        if svc is not None:
+            svc.set_volume(pid, v)
+
+    def _toggle_mute(self, pid: int):
+        row = self._rows.get(pid)
+        if row is None:
+            return
+        new = not row.muted
+        row.muted = new
+        row.update()
+        svc = getattr(self.ctx, "mixer", None)
+        if svc is not None:
+            svc.set_mute(pid, new)
+
+
 class WifiSubView(_SubBase):
     """WLAN 子页面：可用网络列表，点击连接 / 断开。"""
 

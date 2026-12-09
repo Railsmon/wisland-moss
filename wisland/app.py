@@ -170,7 +170,7 @@ def main():
             return 0
     fix_autostart()
 
-    from .services.audio import AudioService, BrightnessService
+    from .services.audio import AudioService, BrightnessService, SessionMixer
     from .services.bluetooth import BluetoothService
     from .services.clash import ClashService
     from .services.clipboard import ClipboardService
@@ -196,6 +196,7 @@ def main():
     ctx = SimpleNamespace()
     ctx.media = MediaService()
     ctx.audio = AudioService()
+    ctx.mixer = SessionMixer()
     ctx.brightness = BrightnessService()
     ctx.radio = RadioService()
     ctx.windows = WindowService()
@@ -290,6 +291,8 @@ def main():
         from .ui.pages.perf import PerfPage
         return PerfPage(ctx)
 
+    from .ui.pages.perf import height_for_config as _perf_height
+
     def _make_todo():
         from .ui.pages.todo import TodoPage
         return TodoPage(ctx)
@@ -328,9 +331,9 @@ def main():
         LazyPage("clip", G.CLIP, "剪贴板", 400 if ctx.clipboard.items() else 150, _make_clip),
         LazyPage("trans", G.TRANSLATE, "翻译", 330, _make_trans),
         LazyPage("usage", G.PULSE, "用量", 330, _make_usage),
-        LazyPage("perf", G.CPU, "性能", 300, _make_perf),
+        LazyPage("perf", G.CPU, "性能", _perf_height(), _make_perf),
         LazyPage("todo", G.TASKS, "待办", 300, _make_todo),
-        LazyPage("schedule", G.CALENDAR, "日程", 340, _make_schedule),
+        LazyPage("schedule", G.CALENDAR, "日程", 453, _make_schedule),
     ]
     ctx.pages = {p.key: p for p in pages}
     P = ctx.pages

@@ -269,6 +269,95 @@ class AudioService(QtCore.QObject):
 
 
 # ======================================================================
+# 应用音量（音量合成器）
+# ======================================================================
+class SessionMixer(QtCore.QObject):
+    """应用音量：枚举默认播放设备的音频会话（pycaw / IAudioSessionManager2）。
+
+    所有 COM 调用只在主线程；按进程号聚合，一个应用一个滑块（同一应用的多个会话一起调）。
+    """
+
+    changed = QtCore.Signal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._rows: dict[int, dict] = {}      # pid -> {"simple": [ISimpleAudioVolume...], ...}
+
+    @staticmethod
+    def _proc(pid: int, display: str, system: bool) -> tuple[str, str]:
+        if system:
+            return "系统声音", ""
+        name, exe = "", ""
+        try:
+            import psutil
+            p = psutil.Process(pid)
+            exe = p.exe() or ""
+            name = (p.name() or "").removesuffix(".exe")
+        except Exception:  # noqa: BLE001
+            pass
+        if display and not display.startswith("{"):
+            name = display
+        return (name or f"进程 {pid}"), exe
+
+    # ---------------- 读取 ----------------
+    def sessions(self) -> list[dict]:
+        """[{pid, name, exe, system, volume(0..1), muted}]，只含正在播放（Active）的会话。"""
+        try:
+            from pycaw.pycaw import AudioUtilities
+            _ole32.CoInitializeEx(None, 2)
+            raw = AudioUtilities.GetAllSessions()
+        except Exception:  # noqa: BLE001
+            raw = []
+        rows: dict[int, dict] = {}
+        for s in raw:
+            try:
+                pid = int(s.ProcessId)
+                sv = s.SimpleAudioVolume
+                vol = float(sv.GetMasterVolume())
+                muted = bool(sv.GetMute())
+                active = int(s.State) == 1
+                display = s.DisplayName or ""
+            except Exception:  # noqa: BLE001
+                continue
+            row = rows.setdefault(pid, {"pid": pid, "system": pid == 0, "simple": [],
+                                        "volume": 0.0, "muted": False, "active": False,
+                                        "display": display})
+            row["simple"].append(sv)
+            row["volume"] = max(row["volume"], vol)
+            row["muted"] = row["muted"] or muted
+            row["active"] = row["active"] or active
+        self._rows = rows
+        out = []
+        for pid, row in rows.items():
+            if not row["active"]:
+                continue
+            name, exe = self._proc(pid, row.get("display") or "", row["system"])
+            out.append({"pid": pid, "name": name, "exe": exe, "system": row["system"],
+                        "volume": row["volume"], "muted": row["muted"]})
+        out.sort(key=lambda r: (not r["system"], r["name"].lower()))
+        return out
+
+    # ---------------- 设置 ----------------
+    def set_volume(self, pid: int, v: float):
+        v = max(0.0, min(1.0, float(v)))
+        for sv in (self._rows.get(pid) or {}).get("simple", []):
+            try:
+                sv.SetMasterVolume(v, None)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def set_mute(self, pid: int, muted: bool):
+        for sv in (self._rows.get(pid) or {}).get("simple", []):
+            try:
+                sv.SetMute(1 if muted else 0, None)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def stop(self):
+        self._rows = {}
+
+
+# ======================================================================
 # 亮度
 # ======================================================================
 _user32 = ctypes.WinDLL("user32")

@@ -134,6 +134,11 @@ class Backdrop(QtCore.QObject):
         self._stop = True
         self._wake.set()
 
+    def pause(self):
+        """暂停后台取背景。静止时调用：不再周期性临时排除自己，避免窗体漏帧的观感抖动。"""
+        with self._lock:
+            self._want = None
+
     def request(self, screen: QtGui.QScreen, grect: QtCore.QRect, interval: float, urgent: bool = False):
         """grect：需要覆盖的全局逻辑区域；interval：期望的刷新间隔（秒）。"""
         sg = screen.geometry()

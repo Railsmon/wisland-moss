@@ -8,7 +8,8 @@ from datetime import datetime, timedelta
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..theme import G, W, theme, ui_font
-from ..widgets import Card, IconButton, Label, LineEdit, PillButton, ScrollArea, hbox, painter, vbox
+from ..widgets import (Card, IconButton, Label, LineEdit, PillButton, ScrollArea, Themed,
+                       hbox, painter, vbox)
 from .base import Page
 
 Qt = QtCore.Qt
@@ -16,8 +17,143 @@ Qt = QtCore.Qt
 _WEEK = ["一", "二", "三", "四", "五", "六", "日"]
 
 
+class MonthGrid(QtWidgets.QWidget, Themed):
+    """自绘月历：7 列等分填满宽度，最多 6 行固定行高（换月高度不跳、也不会把卡片撑破）。"""
+    clicked = QtCore.Signal(int)   # day（0 = 空白格）
+    ROW_H = 27
+    HEAD_H = 20
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.year = datetime.now().year
+        self.month = datetime.now().month
+        self.sel = datetime.now()
+        self.today = datetime.now()
+        self.ev_days: set[int] = set()
+        self._weeks: list[list[int]] = []
+        self._hover: tuple[int, int] | None = None
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.setMinimumHeight(self.HEAD_H + 6 * self.ROW_H)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+        self._hook_theme()
+
+    def set_month(self, year: int, month: int, sel: datetime, ev_days: set[int], today: datetime):
+        self.year, self.month, self.sel = year, month, sel
+        self.ev_days = set(ev_days)
+        self.today = today
+        self._weeks = calendar.Calendar(firstweekday=0).monthdayscalendar(year, month)
+        while len(self._weeks) < 6:
+            self._weeks.append([0] * 7)
+        self._weeks = self._weeks[:6]
+        # 空出来的格子填相邻月份的日期（淡显），让整块网格"填满"不显空
+        self._ghost: dict[tuple[int, int], int] = {}
+        first = datetime(year, month, 1)
+        lead = first.weekday()
+        total = len(self._weeks) * 7
+        for i in range(total):
+            r, c = divmod(i, 7)
+            if self._weeks[r][c]:
+                continue
+            d = first + timedelta(days=i - lead)
+            if d.month != month:
+                self._ghost[(r, c)] = d.day
+        self.update()
+
+    def sizeHint(self):
+        return QtCore.QSize(300, self.HEAD_H + 6 * self.ROW_H)
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(210, self.HEAD_H + 6 * self.ROW_H)
+
+    # ---------------- 命中 ----------------
+    def _cell_at(self, pos: QtCore.QPoint) -> tuple[int, int] | None:
+        if self.width() <= 0 or pos.y() < self.HEAD_H:
+            return None
+        cw = self.width() / 7.0
+        r = int((pos.y() - self.HEAD_H) // self.ROW_H)
+        c = int(pos.x() // cw)
+        if 0 <= r < len(self._weeks) and 0 <= c < 7:
+            return r, c
+        return None
+
+    def mouseMoveEvent(self, e):
+        cell = self._cell_at(e.position().toPoint())
+        if cell is not None and not self._weeks[cell[0]][cell[1]]:
+            cell = None
+        if cell != self._hover:
+            self._hover = cell
+            self.update()
+
+    def leaveEvent(self, e):
+        if self._hover is not None:
+            self._hover = None
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            cell = self._cell_at(e.position().toPoint())
+            if cell is not None and self._weeks[cell[0]][cell[1]]:
+                self.clicked.emit(self._weeks[cell[0]][cell[1]])
+
+    # ---------------- 绘制 ----------------
+    def paintEvent(self, e):
+        p = painter(self)
+        w = self.width()
+        cw = w / 7.0
+        p.setFont(ui_font(10.5, W.Medium))
+        for i, name in enumerate(_WEEK):
+            r = QtCore.QRectF(i * cw, 0, cw, self.HEAD_H)
+            p.setPen(theme.text3(1.0) if i >= 5 else theme.text3(0.85))
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, name)
+
+        today = self.today
+        sel = self.sel
+        p.setFont(ui_font(12.5, W.Medium, num=True))
+        for row, week in enumerate(self._weeks):
+            for col in range(7):
+                rect = QtCore.QRectF(col * cw + 2, self.HEAD_H + row * self.ROW_H + 1.5, cw - 4, self.ROW_H - 3)
+                day = week[col]
+                if not day:
+                    ghost = self._ghost.get((row, col))
+                    if ghost:
+                        p.setPen(theme.text3(0.55))
+                        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(ghost))
+                    continue
+                is_sel = (sel.year == self.year and sel.month == self.month and sel.day == day)
+                is_today = (today.year == self.year and today.month == self.month and today.day == day)
+                p.setPen(Qt.PenStyle.NoPen)
+                if is_sel:
+                    p.setBrush(theme.accent)
+                    p.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
+                elif self._hover is not None and self._hover == (row, col):
+                    p.setBrush(theme.hover())
+                    p.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
+                elif is_today:
+                    c = theme.accent
+                    c.setAlphaF(0.18)
+                    p.setBrush(c)
+                    p.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
+
+                if is_sel:
+                    p.setPen(theme.on_fg())
+                elif is_today:
+                    p.setPen(theme.accent)
+                elif col >= 5:
+                    p.setPen(theme.text2())
+                else:
+                    p.setPen(theme.text(0.9))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(day))
+
+                if day in self.ev_days:
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(theme.on_fg(0.85) if is_sel else theme.accent)
+                    p.drawEllipse(QtCore.QPointF(rect.center().x(), rect.bottom() - 3.2), 2.0, 2.0)
+        p.end()
+
+
 class DayCell(QtWidgets.QWidget):
-    """月历里的一个日期格子。"""
+    """月历里的一个日期格子（保留给旧调用点，页面已改用 MonthGrid）。"""
     clicked = QtCore.Signal(int)   # day
 
     def __init__(self, day: int, has_events: bool, is_today: bool, parent=None):
@@ -77,6 +213,7 @@ class SchedulePage(Page):
         self.btn_next = IconButton(G.NEXT, 28, 12, "下月")
         self.btn_today = PillButton("今天", height=26)
         self.btn_ics = PillButton("导入 .ics", height=26)
+        self.btn_ics.setMinimumWidth(94)
         self.btn_prev.clicked.connect(lambda: self._shift_month(-1))
         self.btn_next.clicked.connect(lambda: self._shift_month(1))
         self.btn_today.clicked.connect(self._go_today)
@@ -86,30 +223,16 @@ class SchedulePage(Page):
         head_card.setLayout(hbox(self.btn_prev, self.lbl_month, self.btn_next, None,
                                  self.btn_today, self.btn_ics, spacing=6, margins=(10, 6, 10, 6)))
 
-        # ---- 星期头 ----
-        self._week_lay = QtWidgets.QHBoxLayout()
-        self._week_lay.setContentsMargins(2, 0, 2, 0)
-        self._week_lay.setSpacing(2)
-        for w in _WEEK:
-            lbl = Label(w, 11, W.Medium, level=3, align=Qt.AlignmentFlag.AlignCenter)
-            lbl.setFixedSize(40, 18)
-            self._week_lay.addWidget(lbl)
-        week_row = QtWidgets.QWidget()
-        week_row.setLayout(self._week_lay)
-
-        # ---- 月历网格 ----
-        self._grid = QtWidgets.QGridLayout()
-        self._grid.setContentsMargins(2, 2, 2, 2)
-        self._grid.setHorizontalSpacing(2)
-        self._grid.setVerticalSpacing(2)
-        grid_wrap = QtWidgets.QWidget()
-        grid_wrap.setLayout(self._grid)
+        # ---- 月历（自绘网格：7 列等分，宽度自适应）----
+        self.grid = MonthGrid()
+        self.grid.clicked.connect(self._pick_day)
         cal_card = Card(radius=16)
-        cal_card.setLayout(vbox(week_row, grid_wrap, spacing=2, margins=(8, 8, 8, 10)))
+        cal_card.setLayout(vbox(self.grid, spacing=0, margins=(10, 6, 10, 8)))
 
         # ---- 事件列表 ----
         self.lbl_events = Label("", 12.5, W.DemiBold)
         self.scroll = ScrollArea()
+        self.scroll.setMinimumHeight(96)
         self.list_lay = QtWidgets.QVBoxLayout(self.scroll.inner)
         self.list_lay.setContentsMargins(0, 0, 0, 0)
         self.list_lay.setSpacing(6)
@@ -170,27 +293,27 @@ class SchedulePage(Page):
 
     def _rebuild(self):
         self.lbl_month.setText(f"{self._year} 年 {self._month} 月")
-        while self._grid.count():
-            it = self._grid.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
-
-        cal = calendar.Calendar(firstweekday=0)
-        weeks = cal.monthdayscalendar(self._year, self._month)
         ev_days = set()
         for ev in self.ctx.schedule.events():
             s = ev.get("start", "") or ""
             if s.startswith(f"{self._year:04d}-{self._month:02d}-"):
-                ev_days.add(int(s[8:10]))
-
-        today = datetime.now()
-        for r, week in enumerate(weeks):
-            for c, day in enumerate(week):
-                cell = DayCell(day, day in ev_days, (self._year == today.year and self._month == today.month and day == today.day))
-                cell.set_selected(self._sel.year == self._year and self._sel.month == self._month and self._sel.day == day)
-                cell.clicked.connect(self._pick_day)
-                self._grid.addWidget(cell, r, c)
+                try:
+                    ev_days.add(int(s[8:10]))
+                except ValueError:
+                    pass
+        self.grid.set_month(self._year, self._month, self._sel, ev_days, datetime.now())
         self._refresh_events()
+        self._sync_height()
+
+    def _sync_height(self):
+        """页面高度按内容算，避免月历最后一行被裁掉（以前固定 340 撑不住）。"""
+        lay = self.layout()
+        if lay is None:
+            return
+        lay.activate()
+        h = lay.minimumSize().height()
+        if h and abs(h - self.height) >= 2:
+            self.set_height(h)
 
     def _pick_day(self, day: int):
         if not day:
@@ -199,13 +322,17 @@ class SchedulePage(Page):
         self._rebuild()
 
     # ---------------- 事件列表 ----------------
+    def _week_name(self, d: datetime) -> str:
+        return "周" + _WEEK[d.weekday()]
+
     def _refresh_events(self):
         while self.list_lay.count():
             it = self.list_lay.takeAt(0)
             if it.widget():
                 it.widget().deleteLater()
         evs = self._events_on(self._sel)
-        self.lbl_events.setText(f"{self._sel.strftime('%m 月 %d 日')} · {len(evs)} 个日程")
+        self.lbl_events.setText(
+            f"{self._sel.strftime('%m 月 %d 日')} · {self._week_name(self._sel)} · {len(evs)} 个日程")
         if not evs:
             empty = Label("这一天没有日程", 12.5, level=3)
             empty.setContentsMargins(4, 12, 4, 12)
@@ -259,3 +386,4 @@ class SchedulePage(Page):
     def on_show(self):
         super().on_show()
         self._rebuild()
+        QtCore.QTimer.singleShot(0, self._sync_height)

@@ -123,7 +123,8 @@ DEFAULTS: dict = {
     "translate": {
         "api_key": "",
         "base_url": "https://api.deepseek.com",
-        "model": "deepseek-flash",
+        "model": "",                  # 留空 = 设置页点「抓取」从接口里选；服务端兜底 deepseek-flash
+        "models": [],                 # 「抓取」拿到的模型名，存下来供下拉选择
         "import_from": "",           # 可选：从另一个 JSON 配置的 translate.api_key 读取 Key
     },
     "apps": {
@@ -152,7 +153,7 @@ DEFAULTS: dict = {
                       "context_lines": 3},
     },
     "learn": {
-        "deck": "日语::生词",          # Anki 牌组
+        "deck": "",                    # Anki 牌组；留空 = 用 Default
         "ankiconnect_url": "",        # 留空 = 本机 127.0.0.1:8765；AnkiConnect Android 填 手机IP:8765
         "auto_sync": False,           # 加词后 / 每 20 秒自动推送到 Anki（Anki 开着时）
         "screenshot": False,          # 加词时截取播放器画面作为卡片配图

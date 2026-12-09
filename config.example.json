@@ -112,7 +112,8 @@
   "translate": {
     "api_key": "",
     "base_url": "https://api.deepseek.com",
-    "model": "deepseek-flash",
+    "model": "",
+    "models": [],
     "import_from": ""
   },
   "apps": {
@@ -157,7 +158,7 @@
     }
   },
   "learn": {
-    "deck": "日语::生词",
+    "deck": "",
     "ankiconnect_url": "",
     "auto_sync": false,
     "screenshot": false,

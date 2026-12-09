@@ -7,6 +7,7 @@ from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..core.bg import run_bg, ui
 from ..core.config import CONFIG_PATH, DATA_DIR, cfg
 from ..core.mem import trim_working_set
 from .compact import draw_battery_ring, draw_tomato
@@ -86,6 +87,25 @@ class ToggleSwitch(QtWidgets.QWidget):
         x = r.right() - d - 2 if self._checked else r.x() + 2
         p.setBrush(QtGui.QColor("#ffffff"))
         p.drawEllipse(QtCore.QRectF(x, r.y() + 2, d, d))
+
+
+class ChevronCombo(QtWidgets.QComboBox):
+    """带可见下拉箭头的下拉框（系统箭头在玻璃底色上几乎看不见，自己画一个）。"""
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        pen = QtGui.QPen(QtGui.QColor(P.text3), 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        cx, cy = self.width() - 12.0, self.height() / 2.0 - 1.0
+        p.drawPolyline(QtGui.QPolygonF([
+            QtCore.QPointF(cx - 3.6, cy - 1.8),
+            QtCore.QPointF(cx, cy + 1.9),
+            QtCore.QPointF(cx + 3.6, cy - 1.8),
+        ]))
+        p.end()
 
 
 class SegGroup(QtWidgets.QWidget):
@@ -537,6 +557,7 @@ class SettingsWindow(QtWidgets.QWidget):
         add_tab("focus", G.TIMER, "专注与健康", self._build_focus)
         add_tab("wireless", G.BT, "无线设备", self._build_wireless)
         add_tab("media_msg", G.MUSIC, "音乐与消息", self._build_media_msg)
+        add_tab("perf", G.CPU, "性能", self._build_perf)
         add_tab("trans_net", G.TRANSLATE, "翻译与代理", self._build_trans_net)
         add_tab("info", G.CLOUD, "天气与股票", self._build_info)
         add_tab("todo_schedule", G.CALENDAR, "待办与日程", self._build_todo_schedule)
@@ -1455,6 +1476,56 @@ class SettingsWindow(QtWidgets.QWidget):
         ]))
         return box
 
+    # ---------------- 性能 ----------------
+    def _build_perf(self) -> QtWidgets.QWidget:
+        from .pages import perf as perf_page
+
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        lay.addWidget(_section_label("性能页显示项目"))
+        groups = [("cpu", "CPU 一块"), ("gpu", "显卡 一块"), ("net", "网络与磁盘 一块"), ("all", "曲线")]
+        for gkey, title in groups:
+            items = [it for it in perf_page.ITEMS if it[1] == gkey]
+            if not items:
+                continue
+            cap = QtWidgets.QLabel(title)
+            cap.setFont(ui_font(11, W.Medium))
+            cap.setStyleSheet(f"color:{P.text3};background:transparent;padding:6px 4px 0 4px")
+            lay.addWidget(cap)
+            rows: list[QtWidgets.QWidget] = []
+            for key, card, name, default in items:
+                sw = ToggleSwitch(bool(cfg.get(key, default)))
+                sw.toggled.connect(lambda on, k=key: self._perf_item_changed(k, on))
+                rows.append(_setting_row(name, sw))
+            lay.addWidget(_build_card(rows))
+
+        tip = QtWidgets.QLabel("关掉的项不再显示，性能页高度会跟着缩；CPU / 内存 / 显卡各自合并成一块。")
+        tip.setWordWrap(True)
+        tip.setFont(ui_font(11.5))
+        tip.setStyleSheet(f"color:{P.text3};background:transparent;padding:2px 4px")
+        lay.addWidget(tip)
+        lay.addStretch(1)
+        return box
+
+    def _perf_item_changed(self, key: str, on: bool):
+        from .pages import perf as perf_page
+
+        cfg.set(key, on)
+        isl = getattr(self.ctx, "island", None)
+        if isl is None:
+            return
+        pg = getattr(isl, "page_by_key", {}).get("perf")
+        if pg is None:
+            return
+        inner = getattr(pg, "inner", None)
+        if inner is not None:
+            inner.refresh_items()
+        pg.set_height(perf_page.height_for_config())
+        isl.page_size_changed()
+
     # ---------------- 音乐与消息 ----------------
     def _build_media_msg(self) -> QtWidgets.QWidget:
         box = QtWidgets.QWidget()
@@ -1547,10 +1618,91 @@ class SettingsWindow(QtWidgets.QWidget):
         ed_key.editingFinished.connect(lambda: cfg.set("translate.api_key", ed_key.text().strip()))
         ed_url = self._line_input(cfg.get("translate.base_url", "https://api.deepseek.com"), "https://api.deepseek.com", width=240)
         ed_url.editingFinished.connect(lambda: cfg.set("translate.base_url", ed_url.text().strip()))
-        ed_model = self._line_input(cfg.get("translate.model", "deepseek-flash"), "deepseek-flash", width=180)
-        ed_model.editingFinished.connect(lambda: cfg.set("translate.model", ed_model.text().strip()))
+        # 模型名：下拉选择（可编辑，没抓取过也能手填），抓取到的列表存进配置下次直接用
+        cmb_model = ChevronCombo()
+        cmb_model.setStyleSheet(
+            f"QComboBox{{background:{P.input};border:1px solid {P.border};border-radius:8px;"
+            f"padding:0 24px 0 0;color:{P.text1}}}"
+            f"QComboBox::drop-down{{border:none;width:22px}}"
+            f"QComboBox::down-arrow{{image:none}}"
+            f"QComboBox QLineEdit{{background:transparent;border:none;padding:0 0 0 10px;"
+            f"margin:0;color:{P.text1}}}"
+            f"QComboBox QAbstractItemView{{background:{P.card};border:1px solid {P.border};"
+            f"border-radius:8px;padding:4px;outline:none;color:{P.text1}}}"
+            f"QComboBox QAbstractItemView::item{{height:28px;padding-left:6px;border-radius:6px}}"
+            f"QComboBox QAbstractItemView::item:hover{{background:{P.hover};color:{P.text1}}}"
+            f"QComboBox QAbstractItemView::item:selected{{background:{P.hover};color:{P.text1}}}")
+        cmb_model.setEditable(True)
+        cmb_model.setFixedWidth(150)
+        cmb_model.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        cmb_model.lineEdit().setPlaceholderText("例：deepseek-chat")
+        cmb_model.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        model_now = str(cfg.get("translate.model") or "").strip()
+        names = [str(x) for x in (cfg.get("translate.models", []) or [])]
+        if model_now and model_now not in names:
+            names.insert(0, model_now)
+        cmb_model.addItems(names)
+        cmb_model.setCurrentText(model_now)
 
-        ed_deck = self._line_input(cfg.get("learn.deck", "日语::生词"), "日语::生词", width=180)
+        def _commit_model():
+            txt = cmb_model.currentText().strip()
+            if txt != str(cfg.get("translate.model") or "").strip():
+                cfg.set("translate.model", txt)
+
+        cmb_model.currentIndexChanged.connect(lambda _i: _commit_model())
+        cmb_model.lineEdit().editingFinished.connect(_commit_model)
+        btn_model = self._btn("抓取")
+        btn_model.setToolTip("按上面的接口地址与 API Key 读取可用模型名")
+
+        def _show_models(fetched: list[str]):
+            btn_model.setEnabled(True)
+            btn_model.setText("抓取")
+            if not fetched:
+                QtWidgets.QMessageBox.information(self, "没有模型", "接口没有返回模型列表，模型名可以直接手填。")
+                return
+            cfg.set("translate.models", fetched)       # 存下来，下次打开就是下拉列表
+            cur = cmb_model.currentText().strip()
+            cmb_model.blockSignals(True)
+            cmb_model.clear()
+            cmb_model.addItems(fetched)
+            pick = cur if cur in fetched else (cur or fetched[0])
+            cmb_model.setCurrentText(pick)
+            cmb_model.blockSignals(False)
+            if pick != cur:
+                cfg.set("translate.model", pick)
+            cmb_model.showPopup()
+
+        def _fetch_models():
+            key = str(cfg.get("translate.api_key") or "").strip()
+            base = str(cfg.get("translate.base_url") or "").strip() or "https://api.deepseek.com"
+            if not key:
+                QtWidgets.QMessageBox.information(self, "还没有 API Key", "先填好上面的 API Key，再抓取模型名。")
+                return
+            btn_model.setEnabled(False)
+            btn_model.setText("抓取中")
+
+            def work():
+                from ..services.translate import list_models
+                try:
+                    names = list_models(key, base)
+                except Exception as e:   # noqa: BLE001
+                    msg = str(e)[:140]
+                    ui(lambda: (btn_model.setEnabled(True), btn_model.setText("抓取"),
+                                QtWidgets.QMessageBox.warning(self, "抓取失败", msg)))
+                    return
+                ui(lambda: _show_models(names))
+
+            run_bg(work)
+
+        btn_model.clicked.connect(_fetch_models)
+        wrap_model = QtWidgets.QWidget()
+        hl = QtWidgets.QHBoxLayout(wrap_model)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(6)
+        hl.addWidget(cmb_model)
+        hl.addWidget(btn_model)
+
+        ed_deck = self._line_input(cfg.get("learn.deck", ""), "留空 = Anki 的 Default 牌组", width=180)
         ed_deck.editingFinished.connect(lambda: cfg.set("learn.deck", ed_deck.text().strip()))
         sw_anki = ToggleSwitch(bool(cfg.get("learn.auto_sync", False)))
         sw_anki.toggled.connect(lambda on: cfg.set("learn.auto_sync", on))
@@ -1559,7 +1711,7 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(_build_card([
             _setting_row("API Key", ed_key),
             _setting_row("接口地址", ed_url),
-            _setting_row("模型名称", ed_model),
+            _setting_row("模型名称", wrap_model, "点「抓取」读取接口支持的模型，之后可直接下拉选择"),
             _setting_row("Anki 牌组", ed_deck),
             _setting_row("自动同步到 Anki", sw_anki, "需本机运行 Anki 与 AnkiConnect"),
         ]))
