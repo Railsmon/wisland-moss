@@ -43,6 +43,7 @@ DEFAULTS: dict = {
         "always_show_pet": False,   # 收起态总是显示小形象（表情）
         "always_show_info": False,  # 收起态总是显示时间/天气等信息
         "passthrough": False,       # 可穿透：鼠标穿过灵动岛，只响应右键（不影响展开 / 收起）
+        "hints": True,              # 功能提示：双击切换 / 拖动 / 滚轮切页等操作时浮出说明气泡
         "show_time": True,
         "show_date": True,           # 收起态时间旁显示日期（如 12/04）
         "show_weather": True,

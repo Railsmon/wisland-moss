@@ -22,6 +22,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.config import cfg
 from .anim import Spring, clamp, lerp, smooth
+from .captureguard import CaptureGuard, _log
+from .hint import Hint
 from .compact import CompactView
 from .glass import Backdrop, exclude_from_capture
 from .nav import NavBar
@@ -42,6 +44,10 @@ EDGE_MARGIN = 6
 STRIP_LENGTH, STRIP_DEPTH = 96.0, 4.0
 
 GWL_EXSTYLE = -20
+GCL_STYLE = -26
+CS_SAVEBITS = 0x00000800
+SW_HIDE = 0
+SW_SHOWNOACTIVATE = 4
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TRANSPARENT = 0x00000020
 WM_HOTKEY = 0x0312
@@ -53,6 +59,12 @@ user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.GetClassLongPtrW.restype = ctypes.c_ssize_t
+user32.GetClassLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.SetClassLongPtrW.restype = ctypes.c_ssize_t
+user32.SetClassLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.GetForegroundWindow.restype = wintypes.HWND
@@ -180,7 +192,7 @@ class _BlankDoubleClick(QtCore.QObject):
         if obj is isl or obj.window() is not isl or ev.button() != Qt.MouseButton.LeftButton:
             return False
         if self._blank(obj, ev):
-            isl.toggle_long_off()
+            isl.toggle_long_off(ev.globalPosition().toPoint())
             return True
         return False
 
@@ -226,6 +238,8 @@ class Island(QtWidgets.QWidget):
         self.setAcceptDrops(True)
         self.resize(WIN_W, WIN_H)
         self.peak_fn = peak_fn or (lambda: 0.0)
+        self._wipe: QtGui.QRegion | None = None     # 窗口缩小前要清成透明的区域（本地坐标）
+        self._drop_savebits()
 
         self.backdrop = Backdrop()
         self.compact = CompactView()
@@ -264,9 +278,16 @@ class Island(QtWidgets.QWidget):
         self._out_since = None
         self._press: QtCore.QPointF | None = None
         self._fs_hidden = False
+        self._capture_hidden = False          # 截图工具抓屏期间被临时藏起来（见 captureguard）
         self._prev_fg = None
         self._registered_hotkeys: dict[int, str] = {}
         self._rhook = _RightClickHook(self)
+        self._guard = CaptureGuard(self)
+        self._hint = Hint()
+        self._tips_done = False
+        self._navtip_label = ""
+        # 悬停提示延迟 420ms 才冒头：手快的人一划而过、或者直接点图标，就不会被气泡打扰
+        self._navtip_t = QtCore.QTimer(self, singleShot=True, interval=420, timeout=self._show_nav_tip)
         self._mask_rect = None
         self._floor_t: dict = {}
         self.poke = Spring(0, 380, 0.55, 0.004)
@@ -325,6 +346,7 @@ class Island(QtWidgets.QWidget):
         self.nav.drag_requested.connect(self.begin_drag)
         self.nav.order_changed.connect(self.set_page_order)
         self.nav.reset_requested.connect(self.reset_page_order)
+        self.nav.hint_requested.connect(self._on_nav_hint)
         self.content.hide()
         self.veil = _Veil(self)
         self._opacity: QtWidgets.QGraphicsOpacityEffect | None = None
@@ -524,6 +546,9 @@ class Island(QtWidgets.QWidget):
     def collapse(self):
         if not self.expanded or self.pinned():     # 图钉：保持展开
             return
+        self._hint.hide_text()                    # 面板收起，挂在图标上的名称提示也要消失
+        self._navtip_t.stop()
+        self._navtip_label = ""
         self.expanded = False
         self.content_a.snap(0)
         self.content.hide()                   # 立即隐藏内容，玻璃形状再缓冲收回胶囊
@@ -638,6 +663,7 @@ class Island(QtWidgets.QWidget):
     def begin_drag(self, gpos: QtCore.QPoint | None = None):
         if self.mode == "drag" or self.passthrough():
             return
+        self.clear_hint()               # 拖动时把所有气泡收掉，别跟着鼠标飘
         gpos = QtCore.QPointF(gpos or QtGui.QCursor.pos())
         c = self.body.center() + QtCore.QPointF(self._win_origin)
         if self.expanded:
@@ -1020,6 +1046,14 @@ class Island(QtWidgets.QWidget):
         else:
             win_w, win_h = WIN_W, WIN_H
         if self.width() != win_w or self.height() != win_h:
+            if (win_w < self.width() or win_h < self.height()) and self.isVisible():
+                # 窗口要缩小：先把即将被裁掉的那一圈（当前窗口内、新窗口外）整块刷成透明，
+                # 否则那一圈桌面会保留上一帧的玻璃 / 阴影像素 —— 拖动、吸附结束时看到的"残影"。
+                cur = self.rect()
+                keep = QtCore.QRect(0, 0, win_w, win_h)
+                self._wipe = QtGui.QRegion(cur).subtracted(QtGui.QRegion(keep))
+                self.repaint()
+                self._wipe = None
             self.resize(win_w, win_h)
             force = True
         if self.mode == "anchored":
@@ -1183,7 +1217,12 @@ class Island(QtWidgets.QWidget):
         # ---- 毛玻璃采样（后台线程）：覆盖当前形状 + 目标形状，一次截图够整段展开动画用 ----
         self._request_backdrop()
         if repaint:
-            self.update(dirty)
+            if self.mode != "anchored":
+                # 拖动 / 吸附：轮廓每帧大幅位移，只刷脏矩形容易漏掉液桥、阴影这类画在轮廓之外的
+                # 像素，留在画布里就成了拖动时的"残影"。这两个状态只持续一两秒，整窗刷新即可。
+                self.update()
+            else:
+                self.update(dirty)
 
     def _content_rect(self, tw, th, lbody: QtCore.QRectF | None = None) -> QtCore.QRect:
         """内容区：贴着吸附边、沿边居中（窗口坐标）。"""
@@ -1446,6 +1485,13 @@ class Island(QtWidgets.QWidget):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        if self._wipe is not None and not self._wipe.isEmpty():
+            # 缩小窗口前把要被裁掉的那一圈擦成全透明，之后缩掉它就只剩桌面本来该有的样子
+            p.save()
+            p.setClipRegion(self._wipe)
+            p.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Clear)
+            p.fillRect(self.rect(), Qt.GlobalColor.transparent)
+            p.restore()
         path = self.path
         if path.isEmpty():
             return
@@ -1555,7 +1601,7 @@ class Island(QtWidgets.QWidget):
         if "focus" in self.locks and user32.GetForegroundWindow() != int(self.winId()):
             self._prev_fg = None
             self.release_focus()
-        if self._fs_hidden or self.mode != "anchored":
+        if self._fs_hidden or self._capture_hidden or self.mode != "anchored":
             self._hover_since = self._out_since = None
             if self._hover_on:
                 self._hover_on = False
@@ -1655,6 +1701,9 @@ class Island(QtWidgets.QWidget):
         if self._press is not None and self.mode == "anchored" and not self.expanded \
                 and self.expand_mode() != "never":
             self._click_timer.start(QtWidgets.QApplication.doubleClickInterval())
+        elif self._press is not None and self.mode == "anchored" and not self.expanded:
+            # 长关模式下点不动：顺手说明一下怎么解开，避免又以为坏了
+            self.show_hint("当前是长关模式 · 双击灵动岛恢复悬停展开", 2600, e.globalPosition().toPoint())
         self._press = None
 
     def _single_click(self):
@@ -1670,12 +1719,17 @@ class Island(QtWidgets.QWidget):
         if e.button() == Qt.MouseButton.LeftButton and self._inside(e.globalPosition().toPoint()):
             self._click_timer.stop()
             self._press = None
-            self.toggle_long_off()
+            self.toggle_long_off(e.globalPosition().toPoint())
 
-    def toggle_long_off(self):
+    def toggle_long_off(self, at: QtCore.QPoint | None = None):
         """双击：悬停展开 ↔ 长关（常驻展开时双击也切到长关）。"""
         new = "hover" if self.expand_mode() == "never" else "never"
         self.set_expand_mode(new)
+        if new == "never":
+            # 长关是个"隐形"状态（悬停和单击都不再展开），必须给出说明，否则看着像程序坏了
+            self.show_hint("已切换为长关 · 双击灵动岛可恢复悬停展开", 2800, at)
+        else:
+            self.show_hint("已恢复悬停展开 · 悬停或单击即可打开", 2200, at)
         if new == "never" and self.expanded:
             # 双击长关：立即收起，不等鼠标移出；也不显示任何提示文字
             self.locks.discard("pin")
@@ -1709,6 +1763,21 @@ class Island(QtWidgets.QWidget):
         else:
             self._rhook.remove()
 
+    def _drop_savebits(self):
+        """摘掉窗口类里的 CS_SAVEBITS。
+
+        Qt 给 Tool 窗口注册的窗口类自带 CS_SAVEBITS（类名 QWindowToolSaveBits）：Windows 会
+        把窗口盖住的屏幕位图缓存起来，窗口移动 / 缩小后再贴回屏幕。对半透明异形窗口来说，
+        缓存里往往已经是「岛压在上面」的那一版像素，贴回去就成了桌面上的一块残影。
+        """
+        try:
+            hwnd = int(self.winId())
+            style = int(user32.GetClassLongPtrW(hwnd, GCL_STYLE) or 0)
+            if style & CS_SAVEBITS:
+                user32.SetClassLongPtrW(hwnd, GCL_STYLE, style & ~CS_SAVEBITS)
+        except Exception:  # noqa: BLE001
+            pass
+
     def capture_visible(self) -> bool:
         return not bool(cfg.get("island.exclude_from_capture", False))
 
@@ -1718,12 +1787,106 @@ class Island(QtWidgets.QWidget):
 
     def apply_capture_mode(self):
         """参与屏幕捕获：截图 / 录屏里能看到灵动岛；毛玻璃取背景时只在那一瞬间临时排除自己。
-        不参与：一直排除（截图里看不到灵动岛）。"""
+        不参与：一直排除（截图里看不到灵动岛）。
+        另外，微信 / QQ 那种"按键即冻结整屏"的抓屏不吃 WDA，隐藏时再挂上键盘钩子提前藏窗口。"""
         hwnd = int(self.winId())
         visible = self.capture_visible()
         exclude_from_capture(hwnd, not visible)
         self.backdrop.hwnd = hwnd
         self.backdrop.self_exclude = visible
+        if visible:
+            self._guard.remove()
+        else:
+            self._guard.install()
+
+    # ---------------------------------------------------------------- 功能提示
+    def set_hints(self, on: bool):
+        """设置页里的“功能提示”开关。"""
+        cfg.set("island.hints", bool(on))
+        if not on:
+            self.clear_hint()
+
+    def _hint_anchor(self) -> QtCore.QPoint:
+        """默认落点：收起时在胶囊正下方；展开时面板铺满整块画布，锚在画布顶部中央，
+        否则气泡会被拉到面板最底下（离岛十万八千里）。"""
+        b = self.body
+        y = 0 if self.expanded else int(b.bottom())
+        return self.mapToGlobal(QtCore.QPoint(int(b.center().x()), y))
+
+    def show_hint(self, text: str, ms: int = 2000, at: QtCore.QPoint | None = None):
+        """在岛附近（或指定位置）弹一条会自动消失的说明文字。"""
+        if not cfg.get("island.hints", True):
+            self._hint.hide_text()
+            return
+        if not text:
+            self._hint.hide_text()
+            return
+        if at is None:
+            at = self._hint_anchor()
+        self._hint.show_text(text, at, ms)
+
+    def _on_nav_hint(self, label: str):
+        """鼠标停在导航图标上时，把这一页的名字提示出来（图标只有一个符号，认不全很正常）。
+        拖动过程中、面板收起后都不提示 —— 否则气泡会飘在已经藏起来的岛上。"""
+        if not label:
+            self._navtip_t.stop()
+            self._navtip_label = ""
+            self._hint.hide_text()
+            return
+        if self.mode != "anchored" or not self.expanded or not self.content.isVisible():
+            return
+        self._navtip_label = label
+        self._navtip_t.start()
+
+    def _show_nav_tip(self):
+        if not self._navtip_label:
+            return
+        if self.mode != "anchored" or not self.expanded or not self.content.isVisible():
+            return
+        self.show_hint(self._navtip_label, 1600, QtGui.QCursor.pos())
+
+    def clear_hint(self):
+        """立刻收掉所有气泡（打开设置、开始拖动、面板收起时调用）。"""
+        self._navtip_t.stop()
+        self._navtip_label = ""
+        self._hint.hide_text()
+
+    def _first_tips(self):
+        """第一次运行（或没看过提示时）依次交代三个看不见的手势。"""
+        if self._tips_done:
+            return
+        self._tips_done = True
+        if not cfg.get("island.hints", True):
+            return
+        if cfg.get("island.hints_seen", False):
+            return
+        cfg.set("island.hints_seen", True)
+        seq = ["悬停或单击灵动岛 → 打开面板",
+               "双击灵动岛 → 在「悬停展开」和「长关」之间切换",
+               "按住岛体可拖动位置，在导航栏滚动滚轮可切页"]
+
+        def step(i: int):
+            if i >= len(seq) or not self.isVisible():
+                return
+            self.show_hint(seq[i], 2400)
+            QtCore.QTimer.singleShot(2700, lambda: step(i + 1))
+
+        step(0)
+
+    def set_capture_hidden(self, on: bool):
+        """截图工具抓屏期间临时把窗口从屏幕上摘掉（不改 Qt 的可见状态，恢复后照常绘制）。"""
+        on = bool(on)
+        if on == self._capture_hidden:
+            return
+        self._capture_hidden = on
+        hwnd = int(self.winId())
+        if on:
+            user32.ShowWindow(hwnd, SW_HIDE)
+        else:
+            user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            self._paint_dirty = True
+            self.update()
+        _log("set_capture_hidden(%s) hwnd=%d visible=%s" % (on, hwnd, bool(user32.IsWindowVisible(hwnd))))
 
     def expand_mode(self) -> str:
         m = cfg.get("island.expand_mode")
@@ -1848,9 +2011,11 @@ class Island(QtWidgets.QWidget):
     def showEvent(self, e):
         super().showEvent(e)
         hwnd = int(self.winId())
+        self._drop_savebits()
         ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
         user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE)
         self.apply_capture_mode()
+        QtCore.QTimer.singleShot(1500, self._first_tips)
         if not self._shell_msg:
             self._shell_msg = user32.RegisterWindowMessageW("SHELLHOOK")
             ok = user32.RegisterShellHookWindow(hwnd)

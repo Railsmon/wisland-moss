@@ -786,6 +786,8 @@ class SettingsWindow(QtWidgets.QWidget):
         st_fps_active.changed.connect(lambda v: _set_fps("island.fps_active", v))
         sw_hover = ToggleSwitch(bool(cfg.get("island.hover_anim", True)))
         sw_hover.toggled.connect(lambda on: (cfg.set("island.hover_anim", on), self.ctx.island._kick()))
+        sw_hint = ToggleSwitch(bool(cfg.get("island.hints", True)))
+        sw_hint.toggled.connect(lambda on: self.ctx.island.set_hints(on))
 
         st_cycle = Stepper(int(cfg.get("island.auto_cycle_s") or 0), 0, 600, 10, "秒")
         st_cycle.changed.connect(lambda v: cfg.set("island.auto_cycle_s", v))
@@ -840,6 +842,7 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("展开方式", seg_mode, "长关状态下双击灵动岛或由本界面切换恢复"),
             _setting_row("收起时显示极简细边", sw_strip, "仅在贴边保留 4 像素细条，悬停即展开"),
             _setting_row("可穿透模式", sw_pt, "鼠标可穿透收起态灵动岛，仅保留右键菜单"),
+            _setting_row("功能提示", sw_hint, "双击切换长关 / 悬停、拖动、滚轮切页等操作时浮出说明；关掉后完全安静"),
         ]))
         lay.addWidget(_section_label("岛体外观"))
         lay.addWidget(_build_card([
@@ -1942,11 +1945,13 @@ class SettingsWindow(QtWidgets.QWidget):
 
         def _launch_uninstall():
             from wisland.core.config import ROOT
-            un = ROOT / "Uninstall.exe"
-            if un.is_file():
-                os.startfile(str(un))  # noqa: S606
-            else:
-                QtWidgets.QMessageBox.information(self, "提示", "当前目录未找到 Uninstall.exe，可通过安装包重新安装后使用卸载功能。")
+            # 安装包由 Inno Setup 生成，卸载器是 unins000.exe（Uninstall.exe 只是它的别名）
+            for name in ("Uninstall.exe", "unins000.exe"):
+                un = ROOT / name
+                if un.is_file():
+                    os.startfile(str(un))  # noqa: S606
+                    return
+            QtWidgets.QMessageBox.information(self, "提示", "当前目录未找到卸载程序，可在「Windows 设置 → 应用 → 已安装的应用」里卸载。")
 
         btn_uninst.clicked.connect(_launch_uninstall)
 

@@ -640,13 +640,27 @@ def main():
     settings_win = {"w": None}
 
     def open_settings(tab: str = "general"):
+        try:
+            _open_settings(tab)
+        except Exception:                       # 设置窗口建不起来时至少留个现场，别静默失效
+            import traceback
+            traceback.print_exc()
+
+    def _open_settings(tab: str = "general"):
         w = settings_win["w"]
         if w is not None:
-            w.select_tab(tab)
-            w.showNormal()
-            w.raise_()
-            w.activateWindow()
-            return
+            try:
+                # 旧窗口若已被 Qt 销毁（WA_DeleteOnClose），这里会抛 RuntimeError，
+                # 老代码就是这样"默默打不开设置"的，兜住它重建一个。
+                w.select_tab(tab)
+                w.showNormal()
+                w.raise_()
+                w.activateWindow()
+                _force_front(w)
+                return
+            except RuntimeError:
+                settings_win["w"] = None
+                w = None
         from .ui.settings import SettingsWindow
         w = SettingsWindow(ctx, {
             "autostart_enabled": autostart_enabled,
@@ -660,6 +674,21 @@ def main():
         w.show()
         w.raise_()
         w.activateWindow()
+        _force_front(w)
+
+    def _force_front(win):
+        """把窗口临时顶到最前：先 TOPMOST 再撤回 NOTOPMOST，
+        否则在最大化的浏览器/游戏上面弹设置，窗口会被压在下面，看着像"没打开"。"""
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            hwnd = int(win.winId())
+            flags = 0x0001 | 0x0002            # SWP_NOSIZE | SWP_NOMOVE
+            u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, flags)   # HWND_TOPMOST
+            u.SetWindowPos(hwnd, -2, 0, 0, 0, 0, flags)   # HWND_NOTOPMOST
+            u.SetForegroundWindow(hwnd)
+        except Exception:                       # noqa: BLE001
+            pass
 
     def build_menu(menu: QtWidgets.QMenu):
         menu.addAction("打开设置…").triggered.connect(lambda: open_settings("general"))
@@ -729,6 +758,7 @@ def main():
     if island.passthrough():
         compact.set_view("pet")
     island.nav.add_right_button(G.GEAR, "设置", lambda: open_settings("general"))
+    island.nav.right_buttons[-1].clicked.connect(island.clear_hint)   # 打开设置就收掉图标气泡
 
     # ---------------- 独立 Dock 栏（Nexus 风格快速启动） ----------------
     ctx.dock = DockBar(ctx)

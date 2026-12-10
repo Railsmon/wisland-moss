@@ -28,6 +28,7 @@ class NavBar(QtWidgets.QWidget):
     drag_requested = QtCore.Signal(QtCore.QPoint)
     order_changed = QtCore.Signal(list)     # 拖放调整顺序后发出新的 key 列表
     reset_requested = QtCore.Signal()       # 右键菜单里的“恢复默认顺序”
+    hint_requested = QtCore.Signal(str)     # 悬停某个图标时给出功能名提示（"" = 收起提示）
 
     def __init__(self, items: list[tuple[str, str, str]], parent=None, height: int = 36):
         super().__init__(parent)
@@ -43,6 +44,7 @@ class NavBar(QtWidgets.QWidget):
         self._press_pos: QtCore.QPoint | None = None
         self._lp = QtCore.QTimer(self, singleShot=True, interval=LONG_PRESS_MS, timeout=self._long_press)
         self._t = QtCore.QTimer(self, interval=16, timeout=self._tick)
+        self._poll_t = QtCore.QTimer(self, interval=45, timeout=self._poll_cursor)
         self._last = time.perf_counter()
         theme.changed.connect(self.update)
 
@@ -188,6 +190,35 @@ class NavBar(QtWidgets.QWidget):
         return -1
 
     # --- 交互 ---
+    def _set_hover(self, i: int):
+        """统一处理悬停变化：高亮弹簧 + 光标 + 名称提示。"""
+        if i == self._hover_i:
+            return
+        if self._hover_i >= 0:
+            self.hover[self._hover_i].to(0)
+        if i >= 0:
+            self.hover[i].to(1)
+        self._hover_i = i
+        if not self.edit_mode:
+            self.setCursor(Qt.CursorShape.PointingHandCursor if i >= 0 else Qt.CursorShape.ArrowCursor)
+            self.hint_requested.emit(self.items[i][2] if i >= 0 else "")
+        self._kick()
+
+    def _poll_cursor(self):
+        """程序化移动光标（SetCursorPos / 自动化脚本 / 触摸板驱动）不一定发 mouseMove，
+        所以再按位置自己查一遍，避免高亮和名称提示"没反应"。"""
+        local = self.mapFromGlobal(QtGui.QCursor.pos())
+        i = self._hit(QtCore.QPointF(local)) if self.rect().contains(local) else -1
+        self._set_hover(i)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._poll_t.start()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self._poll_t.stop()
+
     def mouseMoveEvent(self, e):
         if self.edit_mode:
             i = self._hit(e.position())
@@ -203,25 +234,14 @@ class NavBar(QtWidgets.QWidget):
                 self._hover_i = i
                 self._kick()
             return
-        i = self._hit(e.position())
-        if i != self._hover_i:
-            if self._hover_i >= 0:
-                self.hover[self._hover_i].to(0)
-            if i >= 0:
-                self.hover[i].to(1)
-            self._hover_i = i
-            self.setCursor(Qt.CursorShape.PointingHandCursor if i >= 0 else Qt.CursorShape.ArrowCursor)
-            self._kick()
+        self._set_hover(self._hit(e.position()))
         if self._press_pos is not None and (e.position().toPoint() - self._press_pos).manhattanLength() > 4:
             # 在空白处按住并移动 -> 立即拖动灵动岛
             self._press_pos = None
             self.drag_requested.emit(QtGui.QCursor.pos())
 
     def leaveEvent(self, e):
-        if self._hover_i >= 0:
-            self.hover[self._hover_i].to(0)
-            self._hover_i = -1
-            self._kick()
+        self._set_hover(-1)
 
     def mousePressEvent(self, e):
         if e.button() != Qt.MouseButton.LeftButton:

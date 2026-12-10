@@ -10,16 +10,16 @@
 
 ### 1. 独立安装包（推荐）
 
-前往 [GitHub Releases](https://github.com/Railsmon/wisland-moss/releases/latest) 下载 `wsl-moss-0.4.0-windows-x64-setup.exe`（自带 Python 运行时与全部依赖，开箱即用）：
+前往 [GitHub Releases](https://github.com/Railsmon/wisland-moss/releases/latest) 下载 `wsl-moss-0.4.3-windows-x64-setup.exe`（自带 Python 运行时与全部依赖，开箱即用）：
 
 - **首次安装**：选择安装目录（默认 `%LOCALAPPDATA%\Programs\Wisland`），支持创建桌面与开始菜单快捷方式。
 - **版本检测与覆盖升级**：安装向导会自动检测已安装版本号，支持覆盖升级并保留原有 `config.json` 与 `data` 数据。
-- **卸载**：可在 **设置 → 关于与更新 → 卸载软件**、安装目录下的 `Uninstall.exe`，或 **Windows 设置 → 应用 → 已安装的应用** 中直接卸载，支持选择保留个人配置与数据。
+- **卸载**：可在 **设置 → 关于与更新 → 卸载软件**（会自动调用安装目录下的 `unins000.exe`）、安装目录下的 `unins000.exe`，或 **Windows 设置 → 应用 → 已安装的应用** 中直接卸载，支持选择保留个人配置与数据。
 
 ### 2. 轻量源码 / 自配环境运行
 
 1. 安装 **Python 3.10 或更新版本**：<https://www.python.org/downloads/windows/>（勾选 `Add python.exe to PATH`）。
-2. 下载 [GitHub Releases](https://github.com/Railsmon/wisland-moss/releases/latest) 中的 `wsl-moss-0.4.0-no-runtime.zip` 并解压，或克隆仓库：
+2. 下载 [GitHub Releases](https://github.com/Railsmon/wisland-moss/releases/latest) 中的 `wsl-moss-0.4.3-no-runtime.zip` 并解压，或克隆仓库：
    ```bash
    git clone https://github.com/Railsmon/wisland-moss.git
    ```
@@ -60,4 +60,5 @@
 ## 许可
 
 MIT License，详见 [LICENSE](LICENSE)。
+
 
