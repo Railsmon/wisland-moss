@@ -54,6 +54,16 @@ DEFAULTS: dict = {
         "show_pomodoro": True,
         "show_perf": False,          # 收起态显示 CPU / 内存占用
     },
+    "skin": {
+        # 自定义皮肤（island.theme = "custom" 时生效）
+        # accent2 为空时由 accent 自动派生第二色；gradient = 是否用主色渐变
+        "custom": {"base": "dark", "accent": "#3b82f6", "accent2": "", "gradient": True, "tint_alpha": 120},
+    },
+    "icon": {
+        "size": 1.0,                # 导航图标缩放 0.8 ~ 1.3
+        "style": "none",            # none = 无底 / circle = 圆形底块 / pill = 药丸底块
+        "glyphs": {},               # 自定义图标：页面 key -> 码位，或 "img:文件名"（data\\icons 下的图片）
+    },
     "hotkeys": {
         "toggle": "Ctrl+Alt+I",
         "translate": "Ctrl+Alt+J",

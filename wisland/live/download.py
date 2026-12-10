@@ -36,10 +36,18 @@ def missing() -> list[tuple[str, str, str, int]]:
 
 
 def _endpoints() -> list[str]:
+    """镜像顺序按网络情况排：有代理才先试官方，纯直连时先走国内镜像。"""
     out = []
-    for e in (os.environ.get("HF_ENDPOINT"), "https://huggingface.co", "https://hf-mirror.com"):
+    for e in (os.environ.get("HF_ENDPOINT"),):
         e = (e or "").strip().rstrip("/")
         if e and e not in out:
+            out.append(e)
+    if system_proxy():
+        order = ("https://huggingface.co", "https://hf-mirror.com")
+    else:
+        order = ("https://hf-mirror.com", "https://huggingface.co")
+    for e in order:
+        if e not in out:
             out.append(e)
     return out
 

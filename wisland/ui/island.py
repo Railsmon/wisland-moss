@@ -20,7 +20,7 @@ from ctypes import wintypes
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..core.config import cfg
+from ..core.config import DATA_DIR, cfg
 from .anim import Spring, clamp, lerp, smooth
 from .captureguard import CaptureGuard, _log
 from .hint import Hint
@@ -29,6 +29,18 @@ from .glass import Backdrop, exclude_from_capture
 from .nav import NavBar
 from .shape import anchored_path, body_path, body_points, deform, drip_path, edge_corners, neck_path, poly_path
 from .theme import G, theme
+
+
+def _hlog(msg: str):
+    """调试：记录悬停展开/收起状态机的状态，排查「不展开 / 展开关不上」。"""
+    try:
+        path = DATA_DIR / "hover_debug.log"
+        if path.exists() and path.stat().st_size > 200_000:
+            path.write_text("", encoding="utf-8")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+    except Exception:  # noqa: BLE001
+        pass
 
 Qt = QtCore.Qt
 user32 = ctypes.WinDLL("user32")
@@ -419,8 +431,18 @@ class Island(QtWidgets.QWidget):
             self._update_geometry(force=True)
             self._kick()
 
+    def _screen(self) -> QtGui.QScreen:
+        """取仍然有效的屏幕对象：显示器重排 / 休眠唤醒 / 改缩放后，缓存的 QScreen 会被销毁。"""
+        try:
+            self.scr.availableGeometry()
+            return self.scr
+        except RuntimeError:
+            self.scr = self._pick_screen()
+            _hlog("屏幕对象已失效，重新绑定：%s" % (self.scr.name() if self.scr else "None"))
+            return self.scr
+
     def _avail(self) -> QtCore.QRectF:
-        return QtCore.QRectF(self.scr.availableGeometry())
+        return QtCore.QRectF(self._screen().availableGeometry())
 
     def _line(self, edge: str, R: QtCore.QRectF | None = None) -> float:
         R = R or self._avail()
@@ -511,6 +533,7 @@ class Island(QtWidgets.QWidget):
 
     def expand(self, page: str | None = None):
         if self.mode != "anchored" or self._fs_hidden:
+            _hlog("expand 被拒 mode=%s fs_hidden=%s" % (self.mode, self._fs_hidden))
             return
         if not self.expanded:
             # 打开时停留在上次收起前的页面（热键 / 托盘等指定了页面的除外）
@@ -545,6 +568,8 @@ class Island(QtWidgets.QWidget):
 
     def collapse(self):
         if not self.expanded or self.pinned():     # 图钉：保持展开
+            if self.expanded and self.pinned():
+                _hlog("collapse 被拒：常驻展开(pinned)")
             return
         self._hint.hide_text()                    # 面板收起，挂在图标上的名称提示也要消失
         self._navtip_t.stop()
@@ -1036,7 +1061,7 @@ class Island(QtWidgets.QWidget):
                     self.neck_s.to(1, 520, 1.0)
 
         # ---- 窗口尺寸与位置：收起静止时缩小分层窗口以大幅减少显存/内存；展开与拖动时用完整画布 ----
-        sg = self.scr.geometry()
+        sg = self._screen().geometry()
         compact_settled = (self.mode == "anchored" and not self.expanded and self.sw.rest and self.sh.rest
                            and not self._hover_on and self.hover_anim.rest and self.hover_anim.x < 0.01
                            and self.content_a.x < 0.01 and not self.content.isVisible() and not self.drips)
@@ -1276,7 +1301,7 @@ class Island(QtWidgets.QWidget):
         x0, y0 = (g.left() // q) * q, (g.top() // q) * q
         x1, y1 = -((-(g.right() + 1)) // q) * q, -((-(g.bottom() + 1)) // q) * q
         g = QtCore.QRect(x0, y0, x1 - x0, y1 - y0)
-        need = self.path.boundingRect().toAlignedRect().translated(self._win_origin).intersected(self.scr.geometry())
+        need = self.path.boundingRect().toAlignedRect().translated(self._win_origin).intersected(self._screen().geometry())
         if not moving and not self._bd_dirty and self.backdrop.covers(need):
             # 静止时不再周期性重拍背景：每次重拍都要临时把自己排除出截屏约 17ms，
             # 部分显卡/驱动在这一小段里会让窗体漏帧，看起来就是「边框莫名在抽动」。
@@ -1294,7 +1319,7 @@ class Island(QtWidgets.QWidget):
                 # 参与截图时，每次取背景都要临时把自己排除约 17ms：静止时降低频率，
                 # 让截图 / 录屏几乎总能拍到灵动岛（动画、拖动时仍高频刷新）
                 interval = 1 / (1.5 if self.expanded else 1.0)
-        self.backdrop.request(self.scr, g, interval, urgent=not self.backdrop.covers(need))
+        self.backdrop.request(self._screen(), g, interval, urgent=not self.backdrop.covers(need))
 
     def _on_backdrop(self, changed: bool):
         theme.feed_luminance(self.backdrop.luminance)
@@ -1597,6 +1622,10 @@ class Island(QtWidgets.QWidget):
         return self.body.adjusted(-4, -4, 4, 4).contains(lp)
 
     def _poll_hover(self):
+        # 截图隐藏标志若残留但窗口其实是可见的（截图工具异常退出等），自动复位，避免永久不响应悬停
+        if self._capture_hidden and user32.IsWindowVisible(int(self.winId())):
+            _hlog("capture_hidden 标志残留但窗口可见，自动复位")
+            self._capture_hidden = False
         # 输入框的键盘焦点：切到别的窗口后立即释放，否则会一直保持展开
         if "focus" in self.locks and user32.GetForegroundWindow() != int(self.winId()):
             self._prev_fg = None
@@ -1610,6 +1639,19 @@ class Island(QtWidgets.QWidget):
             return
         inside = self._inside(QtGui.QCursor.pos())
         now = time.monotonic()
+        # 状态有变化时才记一条（平时不写盘），出问题时能还原卡住的环节
+        sig = (self.expanded, inside, self.expand_mode(), tuple(sorted(self.locks)),
+               self.passthrough(), self._fs_hidden, self._capture_hidden)
+        if sig != getattr(self, "_hlog_sig", None):
+            self._hlog_sig = sig
+            gp = QtGui.QCursor.pos()
+            _hlog("state exp=%s inside=%s mode=%s locks=%s pt=%s fs=%s cap=%s hs=%s os=%s cur=%d,%d org=%d,%d body=%.0f,%.0f,%.0f,%.0f geo=%d,%d"
+                  % (self.expanded, inside, self.expand_mode(), sorted(self.locks), self.passthrough(),
+                     self._fs_hidden, self._capture_hidden, self._hover_since is not None,
+                     self._out_since is not None, gp.x(), gp.y(),
+                     self._win_origin.x(), self._win_origin.y(),
+                     self.body.x(), self.body.y(), self.body.width(), self.body.height(),
+                     self.x(), self.y()))
         if not self.expanded and not self.edge_strip:
             # 收起时（任何展开方式）：鼠标靠近就把水滴"挤"一下，离开后带回弹地恢复
             # 只有鼠标进入灵动岛范围才挤压；越靠近中心挤压越强（边缘处几乎不变形）。
@@ -1656,14 +1698,27 @@ class Island(QtWidgets.QWidget):
                 delay_ms = max(0, int(raw_delay if raw_delay is not None else 200))
                 if self._hover_since is None:
                     self._hover_since = now
-                if (now - self._hover_since) * 1000 >= delay_ms and not (user32.GetAsyncKeyState(0x01) & 0x8000):
+                held = (now - self._hover_since) * 1000
+                # 鼠标一直停在岛上却迟迟不展开（左键状态读错、动画卡住等），3 秒后强制展开兜底
+                if held >= delay_ms and held > 3000:
+                    _hlog("兜底展开：悬停 %.0fms 仍未展开 locks=%s" % (held, sorted(self.locks)))
+                    self._hover_since = None
+                    self.expand()
+                elif held >= delay_ms and not (user32.GetAsyncKeyState(0x01) & 0x8000):
                     self._hover_since = None
                     self.expand()
         else:
             self._hover_since = None
             if self.expanded:
                 if self.locks or self.pinned():
-                    self._out_since = None
+                    # 锁没释放就永不收起。记下离开时刻，锁一直不解就超时兜底
+                    if self._out_since is None:
+                        self._out_since = now
+                    elif not self.pinned() and (now - self._out_since) * 1000 > 4000:
+                        _hlog("兜底收起：锁超时未释放 locks=%s" % (sorted(self.locks),))
+                        self.locks.clear()
+                        self._out_since = None
+                        self.collapse()
                     return
                 if self._out_since is None:
                     self._out_since = now
@@ -1725,13 +1780,9 @@ class Island(QtWidgets.QWidget):
         """双击：悬停展开 ↔ 长关（常驻展开时双击也切到长关）。"""
         new = "hover" if self.expand_mode() == "never" else "never"
         self.set_expand_mode(new)
-        if new == "never":
-            # 长关是个"隐形"状态（悬停和单击都不再展开），必须给出说明，否则看着像程序坏了
-            self.show_hint("已切换为长关 · 双击灵动岛可恢复悬停展开", 2800, at)
-        else:
-            self.show_hint("已恢复悬停展开 · 悬停或单击即可打开", 2200, at)
+        # 双击不再弹任何文字气泡，切换本身靠岛体的收 / 展开动作表达
         if new == "never" and self.expanded:
-            # 双击长关：立即收起，不等鼠标移出；也不显示任何提示文字
+            # 双击长关：立即收起，不等鼠标移出
             self.locks.discard("pin")
             self.release_focus()
             self.collapse()
@@ -1942,6 +1993,8 @@ class Island(QtWidgets.QWidget):
             return
         e.acceptProposedAction()
         self.locks.add("drop")
+        # 拖放被中途取消时 DragLeave 可能不来，锁会永久残留导致面板关不上
+        QtCore.QTimer.singleShot(5000, lambda: self.locks.discard("drop"))
         if not self.expanded and self.expand_mode() != "never" and "launch" in self.nav.keys():
             self.expand("launch")
         elif self.expanded and self._page_key != "launch" and "launch" in self.nav.keys():

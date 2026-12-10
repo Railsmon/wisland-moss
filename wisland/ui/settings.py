@@ -11,7 +11,8 @@ from ..core.bg import run_bg, ui
 from ..core.config import CONFIG_PATH, DATA_DIR, cfg
 from ..core.mem import trim_working_set
 from .compact import draw_battery_ring, draw_tomato
-from .theme import THEME_NAMES, UI_FONT, G, W, icon_font, settings_palette, theme, ui_font
+from .theme import (THEME_NAMES, UI_FONT, G, W, apply_mode, auto_second, icon_font,
+                    settings_palette, theme, ui_font)
 
 Qt = QtCore.Qt
 
@@ -456,7 +457,7 @@ class SettingsWindow(QtWidgets.QWidget):
         theme.changed.connect(self._on_theme_changed)
 
     def _on_theme_changed(self):
-        if not self.isVisible():
+        if not self.isVisible() or getattr(self, "_suppress_rebuild", False):
             return
         self._build_ui(self._current_tab())
 
@@ -630,8 +631,10 @@ class SettingsWindow(QtWidgets.QWidget):
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.setFont(ui_font(12, W.Medium))
         if primary:
+            dim = P.text2 if hasattr(P, "text2") else P.text1
             b.setStyleSheet(f"QPushButton{{background:{P.accent};color:{P.on_accent};border:none;border-radius:8px;padding:0 14px}}"
-                            f"QPushButton:hover{{background:{P.accent_hover}}}")
+                            f"QPushButton:hover{{background:{P.accent_hover}}}"
+                            f"QPushButton:disabled{{background:{P.seg_bg};color:{dim};border:1px solid {P.border}}}")
         else:
             b.setStyleSheet(f"QPushButton{{background:{P.seg_bg};color:{P.text1};border:1px solid {P.border};border-radius:8px;padding:0 14px}}"
                             f"QPushButton:hover{{background:{P.hover}}}")
@@ -738,6 +741,160 @@ class SettingsWindow(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "导入失败", f"无法导入配置：\n{e}")
 
     # ---------------- 外观 ----------------
+    @staticmethod
+    def _icon_choices() -> list[tuple[str, str]]:
+        """可选符号（Segoe Fluent Icons 码位 + 中文名）。"""
+        return [
+            (G.HOME, "主页"), (G.APPS, "九宫格"), (G.SPEED, "火箭 / 速度"), (G.MESSAGE, "消息"),
+            (G.CLOUD, "云 / 天气"), (G.CPU, "芯片 / 性能"), (G.CLIP, "剪贴板"), (G.TRANSLATE, "翻译"),
+            (G.TASKS, "清单 / 待办"), (G.CALENDAR, "日历"), (G.TIMER, "计时 / 专注"), (G.GEAR, "齿轮 / 设置"),
+            (G.SUN, "太阳"), (G.STOCK, "股票"), (G.MUSIC, "音乐"), (G.IMAGE, "图片"),
+            (G.BELL, "铃铛"), (G.POWER, "电源"), (G.FOLDER, "文件夹"), (G.MONITOR, "显示器"),
+        ]
+
+    def _icon_dialog(self):
+        import shutil
+        nav = self.ctx.island.nav
+        glyphs = dict(cfg.get("icon.glyphs") or {})
+        sel: dict[str, str] = {k: str(v or "") for k, v in glyphs.items()}
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("自定义图标")
+        dlg.setStyleSheet(self._window_qss())
+        outer = QtWidgets.QVBoxLayout(dlg)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
+        tip = QtWidgets.QLabel("每个页面两种换法：下拉里挑一个内置符号，或「选图片」用你自己的 PNG / JPG / ICO。"
+                               "「默认」和「清除」都表示用原图标。改完点确定立即生效。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet(f"color:{P.text2};background:transparent")
+        outer.addWidget(tip)
+
+        body = QtWidgets.QWidget()
+        form = QtWidgets.QGridLayout(body)
+        form.setContentsMargins(0, 0, 6, 0)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(4)
+        combos: dict[str, QtWidgets.QComboBox] = {}
+        labels = {k: lb for k, _g, lb in nav.items}
+
+        def _img_path(val: str):
+            return (DATA_DIR / "icons" / val[4:]) if val.startswith("img:") else None
+
+        def _refresh(prev: QtWidgets.QLabel, key: str, glyph: str, cb: QtWidgets.QComboBox):
+            val = sel.get(key) or ""
+            pm_path = _img_path(val)
+            if pm_path is not None and pm_path.exists():
+                pm = QtGui.QPixmap(str(pm_path))
+                if not pm.isNull():
+                    prev.setPixmap(pm.scaled(20, 20, Qt.AspectRatioMode.KeepAspectRatio,
+                                             Qt.TransformationMode.SmoothTransformation))
+                    prev.setText("")
+                    return
+            prev.setPixmap(QtGui.QPixmap())
+            prev.setText(cb.currentData() or glyph)
+
+        for i, (key, glyph, label) in enumerate(nav.items):
+            prev = QtWidgets.QLabel()
+            prev.setFixedSize(24, 24)
+            prev.setFont(icon_font(14))
+            prev.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            prev.setStyleSheet(f"color:{P.accent};background:transparent")
+            name = QtWidgets.QLabel(label)
+            name.setFont(ui_font(12.5, W.Medium))
+            name.setFixedWidth(62)
+            name.setStyleSheet(f"color:{P.text1};background:transparent")
+            cb = QtWidgets.QComboBox()
+            opts = [("", "默认")] + self._icon_choices()
+            for gval, text in opts:
+                cb.addItem(text, gval)
+            cur = sel.get(key) or ""
+            for j, (gval, _t) in enumerate(opts):
+                if gval == cur:
+                    cb.setCurrentIndex(j)
+                    break
+            cb.setFont(ui_font(12))
+            cb.setFixedHeight(30)
+            btn_img = self._btn("选图片…")
+            btn_img.setFixedHeight(26)
+            btn_clr = self._btn("清除")
+            btn_clr.setFixedHeight(26)
+
+            def _on_combo(_i=0, k=key, p=prev, c=cb, g=glyph):
+                sel[k] = str(c.currentData() or "")
+                _refresh(p, k, g, c)
+
+            def _pick(k=key, p=prev, c=cb, g=glyph):
+                pth, _flt = QtWidgets.QFileDialog.getOpenFileName(
+                    dlg, f"为「{labels.get(k, k)}」选择图标", "",
+                    "图标图片 (*.png *.jpg *.jpeg *.ico *.bmp *.svg)")
+                if not pth:
+                    return
+                dest_dir = DATA_DIR / "icons"
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                ext = os.path.splitext(pth)[1].lower() or ".png"
+                dest = dest_dir / f"{k}{ext}"
+                try:
+                    shutil.copyfile(pth, dest)
+                except Exception as e:  # noqa: BLE001
+                    QtWidgets.QMessageBox.warning(dlg, "复制失败", f"无法写入图标目录：\n{e}")
+                    return
+                sel[k] = f"img:{dest.name}"
+                c.blockSignals(True)
+                c.setCurrentIndex(0)
+                c.blockSignals(False)
+                _refresh(p, k, g, c)
+
+            def _clear(k=key, p=prev, c=cb, g=glyph):
+                sel[k] = ""
+                c.blockSignals(True)
+                c.setCurrentIndex(0)
+                c.blockSignals(False)
+                _refresh(p, k, g, c)
+
+            cb.currentIndexChanged.connect(_on_combo)
+            btn_img.clicked.connect(_pick)
+            btn_clr.clicked.connect(_clear)
+            combos[key] = cb
+            form.addWidget(prev, i, 0)
+            form.addWidget(name, i, 1)
+            form.addWidget(cb, i, 2)
+            row_btn_box = QtWidgets.QWidget()
+            rl = QtWidgets.QHBoxLayout(row_btn_box)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(6)
+            rl.addWidget(btn_img)
+            rl.addWidget(btn_clr)
+            form.addWidget(row_btn_box, i, 3)
+            _refresh(prev, key, glyph, cb)
+
+        form.setColumnStretch(2, 1)
+        form.setRowStretch(len(nav.items), 1)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+
+        row_btn = QtWidgets.QWidget()
+        bl = QtWidgets.QHBoxLayout(row_btn)
+        bl.setContentsMargins(0, 2, 0, 0)
+        bl.setSpacing(8)
+        bl.addStretch(1)
+        btn_cancel = self._btn("取消")
+        btn_ok = self._btn("确定", primary=True)
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_ok.clicked.connect(dlg.accept)
+        bl.addWidget(btn_cancel)
+        bl.addWidget(btn_ok)
+        outer.addWidget(row_btn)
+        dlg.resize(600, 600)
+
+        if dlg.exec():
+            new = {k: v for k, v in sel.items() if v}
+            cfg.set("icon.glyphs", new)
+            nav.update()
+
     def _build_appearance(self) -> QtWidgets.QWidget:
         from .theme import theme
         box = QtWidgets.QWidget()
@@ -746,7 +903,7 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.setSpacing(12)
 
         seg_theme = SegGroup(THEME_NAMES, cfg.get("island.theme", "auto"))
-        seg_theme.changed.connect(lambda m: (cfg.set("island.theme", m), theme.set_mode(m)))
+        seg_theme.changed.connect(lambda m: (cfg.set("island.theme", m), apply_mode(m)))
 
         # 设置界面自己的浅色 / 深色模式：默认跟随灵动岛皮肤
         seg_ui = SegGroup([("follow", "跟随皮肤"), ("light", "浅色"), ("dark", "深色")],
@@ -842,12 +999,151 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("展开方式", seg_mode, "长关状态下双击灵动岛或由本界面切换恢复"),
             _setting_row("收起时显示极简细边", sw_strip, "仅在贴边保留 4 像素细条，悬停即展开"),
             _setting_row("可穿透模式", sw_pt, "鼠标可穿透收起态灵动岛，仅保留右键菜单"),
-            _setting_row("功能提示", sw_hint, "双击切换长关 / 悬停、拖动、滚轮切页等操作时浮出说明；关掉后完全安静"),
+            _setting_row("功能提示", sw_hint, "悬停图标、拖动、滚轮切页等操作时浮出说明；关掉后完全安静"),
+        ]))
+
+        # ---- 自定义皮肤：基调 / 主色（可渐变）/ 玻璃浓度（选中「皮肤 → 自定义」时生效）----
+        custom = cfg.get("skin.custom") or {}
+        seg_base = SegGroup([("dark", "深色基调"), ("light", "浅色基调")], custom.get("base", "dark"))
+        color_state = {"start": custom.get("accent") or "#3b82f6"}
+
+        def _auto_end() -> str:
+            """没指定第二色时，用和 theme 同一套规则派生，保证预览与实际一致。"""
+            return auto_second(color_state["start"])
+
+        color_state["end"] = custom.get("accent2") or ""
+
+        sw_grad = ToggleSwitch(bool(custom.get("gradient", True)))
+
+        chip = QtWidgets.QLabel()
+        chip.setFixedSize(52, 22)
+        btn_start = self._btn("起始色")
+        btn_end = self._btn("结束色")
+        color_wrap = QtWidgets.QWidget()
+        cwl = QtWidgets.QHBoxLayout(color_wrap)
+        cwl.setContentsMargins(0, 0, 0, 0)
+        cwl.setSpacing(8)
+
+        def _paint_chip():
+            c1 = color_state["start"]
+            c2 = color_state["end"] or _auto_end()
+            if sw_grad.isChecked():
+                body = (f"background:qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {c1}, stop:1 {c2});")
+            else:
+                body = f"background:{c1};"
+            chip.setStyleSheet(f"{body}border-radius:11px;border:1px solid {P.border}")
+
+        _paint_chip()
+        cwl.addWidget(chip)
+        cwl.addWidget(btn_start)
+        cwl.addWidget(btn_end)
+
+        alpha_slider = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        alpha_slider.setRange(0, 235)
+        alpha_slider.setValue(int(custom.get("tint_alpha") or 120))
+        alpha_slider.setFixedWidth(180)
+        alpha_lbl = QtWidgets.QLabel(f"{round(alpha_slider.value() / 255 * 100)}%")
+        alpha_lbl.setFixedWidth(38)
+        alpha_lbl.setFont(ui_font(12.5, W.Medium, num=True))
+        alpha_lbl.setStyleSheet(f"color:{P.text1}")
+        alpha_wrap = QtWidgets.QWidget()
+        awl = QtWidgets.QHBoxLayout(alpha_wrap)
+        awl.setContentsMargins(0, 0, 0, 0)
+        awl.setSpacing(8)
+        awl.addWidget(alpha_slider)
+        awl.addWidget(alpha_lbl)
+
+        def _apply_custom():
+            cfg.set("skin.custom.base", seg_base.current, save=False)
+            cfg.set("skin.custom.accent", color_state["start"], save=False)
+            cfg.set("skin.custom.accent2", color_state["end"], save=False)
+            cfg.set("skin.custom.gradient", bool(sw_grad.isChecked()), save=False)
+            cfg.set("skin.custom.tint_alpha", int(alpha_slider.value()))
+            self._suppress_rebuild = True
+            try:
+                if cfg.get("island.theme", "auto") != "custom":
+                    seg_theme.set_current("custom", emit=True)    # 动手改参数就顺手切到自定义皮肤
+                else:
+                    apply_mode("custom")
+            finally:
+                self._suppress_rebuild = False
+
+        seg_base.changed.connect(lambda _k: _apply_custom())
+
+        def _on_grad(on: bool):
+            _paint_chip()
+            _apply_custom()
+
+        sw_grad.toggled.connect(_on_grad)
+
+        def _alpha_changed(v: int):
+            alpha_lbl.setText(f"{round(v / 255 * 100)}%")
+            _apply_custom()
+
+        alpha_slider.valueChanged.connect(_alpha_changed)
+
+        def _pick_color(which: str):
+            cur = color_state[which] or (_auto_end() if which == "end" else "#3b82f6")
+            from .colorpicker import ColorPicker
+            dlg = ColorPicker(self, P, "起始色" if which == "start" else "结束色", cur)
+            if dlg.exec():
+                color_state[which] = dlg.color().name()
+                _paint_chip()
+                _apply_custom()
+                self._build_ui(self._current_tab())      # 让设置窗口自己的强调色也跟上
+
+        btn_start.clicked.connect(lambda: _pick_color("start"))
+        btn_end.clicked.connect(lambda: _pick_color("end"))
+
+        lay.addWidget(_section_label("自定义皮肤"))
+        lay.addWidget(_build_card([
+            _setting_row("基调", seg_base, "深色底更像悬浮玻璃，浅色底更透亮；改任意一项会自动切到「皮肤 → 自定义」"),
+            _setting_row("主色", color_wrap, "当前项底块、强调图标、开关与滑块都跟随这个颜色"),
+            _setting_row("主色渐变", sw_grad, "开启后主色到结束色线性过渡（结束色留空时按主色自动派生）"),
+            _setting_row("玻璃浓度", alpha_wrap, "越高越不透明，越低越能透出身后的画面"),
         ]))
         lay.addWidget(_section_label("岛体外观"))
         lay.addWidget(_build_card([
             _setting_row("形状", seg_shape, "胶囊圆润悬浮；刘海更方、贴近屏幕顶边"),
             _setting_row("岛体大小", size_wrap, "只影响收起时岛体大小，放大后文字与图标依旧清晰"),
+        ]))
+
+        # ---- 图标与样式：大小 / 底块 / 逐页换符号 ----
+        seg_icon_style = SegGroup([("none", "无底"), ("circle", "圆形"), ("pill", "药丸")],
+                                  cfg.get("icon.style", "none"))
+        seg_icon_style.changed.connect(
+            lambda k: (cfg.set("icon.style", k), self.ctx.island.nav.update()))
+
+        icon_wrap = QtWidgets.QWidget()
+        il = QtWidgets.QHBoxLayout(icon_wrap)
+        il.setContentsMargins(0, 0, 0, 0)
+        il.setSpacing(8)
+        icon_slider = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        icon_slider.setRange(80, 130)
+        icon_slider.setValue(round(float(cfg.get("icon.size") or 1.0) * 100))
+        icon_slider.setFixedWidth(180)
+        icon_lbl = QtWidgets.QLabel(f"{icon_slider.value()}%")
+        icon_lbl.setFixedWidth(40)
+        icon_lbl.setFont(ui_font(12.5, W.Medium, num=True))
+        icon_lbl.setStyleSheet(f"color:{P.text1}")
+        btn_icon_reset = self._btn("恢复默认")
+        icon_slider.valueChanged.connect(
+            lambda v: (icon_lbl.setText(f"{v}%"),
+                       cfg.set("icon.size", v / 100.0),
+                       self.ctx.island.nav.update()))
+        btn_icon_reset.clicked.connect(lambda: icon_slider.setValue(100))
+        il.addWidget(icon_slider)
+        il.addWidget(icon_lbl)
+        il.addWidget(btn_icon_reset)
+
+        btn_glyph = self._btn("逐个设置…")
+        btn_glyph.clicked.connect(self._icon_dialog)
+
+        lay.addWidget(_section_label("图标与样式"))
+        lay.addWidget(_build_card([
+            _setting_row("图标大小", icon_wrap, "导航栏图标整体缩放，80%–130%"),
+            _setting_row("图标底块", seg_icon_style, "给非当前项的图标垫一层浅底，圆形或药丸形"),
+            _setting_row("自定义图标", btn_glyph, "每个页面都能单独换：内置 20 个符号，或用自己的图片当图标"),
         ]))
         lay.addWidget(_section_label("动画与采样"))
         lay.addWidget(_build_card([
@@ -1267,7 +1563,8 @@ class SettingsWindow(QtWidgets.QWidget):
         ]))
 
         sw_water = ToggleSwitch(bool(cfg.get("health.water_enabled", True)))
-        sw_water.toggled.connect(lambda on: cfg.set("health.water_enabled", on))
+        sw_water.toggled.connect(lambda on: (cfg.set("health.water_enabled", on),
+                                             self.ctx.focus.refresh_health()))
         st_w_iv = Stepper(int(cfg.get("health.water_interval_min") or 45), 10, 180, 5, "分钟")
         st_w_iv.changed.connect(lambda v: cfg.set("health.water_interval_min", v))
         st_w_cup = Stepper(int(cfg.get("health.water_cup_ml") or 250), 50, 1000, 50, "ml")
@@ -1276,7 +1573,8 @@ class SettingsWindow(QtWidgets.QWidget):
         st_w_goal.changed.connect(lambda v: (cfg.set("health.water_goal_ml", v), self.ctx.focus._emit()))
 
         sw_sit = ToggleSwitch(bool(cfg.get("health.sit_enabled", True)))
-        sw_sit.toggled.connect(lambda on: cfg.set("health.sit_enabled", on))
+        sw_sit.toggled.connect(lambda on: (cfg.set("health.sit_enabled", on),
+                                            self.ctx.focus.refresh_health()))
         st_sit = Stepper(int(cfg.get("health.sit_interval_min") or 60), 15, 180, 5, "分钟")
         st_sit.changed.connect(lambda v: (cfg.set("health.sit_interval_min", v), self.ctx.focus._emit()))
 
@@ -1707,16 +2005,196 @@ class SettingsWindow(QtWidgets.QWidget):
 
         ed_deck = self._line_input(cfg.get("learn.deck", ""), "留空 = Anki 的 Default 牌组", width=180)
         ed_deck.editingFinished.connect(lambda: cfg.set("learn.deck", ed_deck.text().strip()))
+        ed_anki_url = self._line_input(cfg.get("learn.ankiconnect_url", ""), "留空 = 本机 127.0.0.1:8765", width=200)
+        ed_anki_url.editingFinished.connect(lambda: cfg.set("learn.ankiconnect_url", ed_anki_url.text().strip()))
         sw_anki = ToggleSwitch(bool(cfg.get("learn.auto_sync", False)))
         sw_anki.toggled.connect(lambda on: cfg.set("learn.auto_sync", on))
+
+        # ---- 实时字幕模型：本地检测 + 缺失时直接下载（约 626 MB，可断点续传）----
+        from ..live.download import FILES as MODEL_FILES, ModelDownloader
+        from ..live.paths import MODELS as MODEL_DIR
+
+        lbl_model = QtWidgets.QLabel("")
+        lbl_model.setFont(ui_font(12, W.Medium))
+        lbl_model.setStyleSheet(f"color:{P.text1}")
+        btn_check = self._btn("检测")
+        btn_dl = self._btn("下载模型", primary=True)
+        model_wrap = QtWidgets.QWidget()
+        mdl = QtWidgets.QHBoxLayout(model_wrap)
+        mdl.setContentsMargins(0, 0, 0, 0)
+        mdl.setSpacing(8)
+        mdl.addWidget(lbl_model)
+        mdl.addWidget(btn_check)
+        mdl.addWidget(btn_dl)
+        mdl.addStretch(1)
+
+        total_mb = sum(f[3] for f in MODEL_FILES) / 1e6
+        downloader = ModelDownloader(self)
+
+        def _scan_missing() -> list[str]:
+            """不只是看文件在不在，也挡半截文件（下载中断留下的）。"""
+            bad = []
+            for rel, _repo, _name, size in MODEL_FILES:
+                path = MODEL_DIR / rel
+                try:
+                    ok = path.exists() and path.stat().st_size >= size * 0.9
+                except OSError:
+                    ok = False
+                if not ok:
+                    bad.append(rel)
+            return bad
+
+        def _set_model_text(text: str, color: str | None = None):
+            lbl_model.setText(text)
+            lbl_model.setStyleSheet(f"color:{color or P.text1}")
+
+        def _refresh_model():
+            miss = _scan_missing()
+            if miss:
+                need = sum(f[3] for f in MODEL_FILES if f[0] in miss) / 1e6
+                _set_model_text(f"未安装（缺 {len(miss)} 个文件，约 {need:.0f} MB）", theme.sem("warn").name())
+                btn_dl.setEnabled(not downloader.running)
+                btn_dl.setText("下载模型")
+            else:
+                _set_model_text(f"已就绪 · 约 {total_mb:.0f} MB", theme.sem("ok").name())
+                btn_dl.setEnabled(False)
+                btn_dl.setText("已安装")
+
+        def _on_progress(f: float, text: str):
+            _set_model_text(text, P.text2 if hasattr(P, "text2") else P.text1)
+
+        def _on_finished(ok: bool, msg: str):
+            btn_check.setEnabled(True)
+            btn_dl.setText("下载模型")
+            if ok:
+                _refresh_model()
+            else:
+                _set_model_text("下载未完成：" + (msg or "网络错误"), theme.sem("danger").name())
+                btn_dl.setEnabled(True)
+
+        def _toggle_download():
+            if downloader.running:
+                downloader.cancel()
+                btn_dl.setText("正在停止…")
+                return
+            btn_check.setEnabled(False)
+            btn_dl.setEnabled(False)
+            btn_dl.setText("取消下载")
+            _set_model_text("准备下载…", P.text2 if hasattr(P, "text2") else P.text1)
+            downloader.start()
+
+        downloader.progress.connect(_on_progress)
+        downloader.finished.connect(_on_finished)
+        btn_check.clicked.connect(_refresh_model)
+        btn_dl.clicked.connect(_toggle_download)
+        _refresh_model()
+
+        lay.addWidget(_section_label("实时字幕模型（本地）"))
+        lay.addWidget(_build_card([
+            _setting_row("日语识别模型", model_wrap,
+                         "实时字幕靠这个离线模型识别日语，缺失时该功能无法启动"),
+        ]))
 
         lay.addWidget(_section_label("AI 翻译（DeepSeek / OpenAI 兼容）"))
         lay.addWidget(_build_card([
             _setting_row("API Key", ed_key),
             _setting_row("接口地址", ed_url),
             _setting_row("模型名称", wrap_model, "点「抓取」读取接口支持的模型，之后可直接下拉选择"),
-            _setting_row("Anki 牌组", ed_deck),
-            _setting_row("自动同步到 Anki", sw_anki, "需本机运行 Anki 与 AnkiConnect"),
+        ]))
+
+        # ---- Anki：连接状态 / 牌组 / 手工推送，单独成段，不再和翻译设置混在一起 ----
+        lbl_anki = QtWidgets.QLabel("")
+        lbl_anki.setFont(ui_font(12, W.Medium))
+        lbl_anki.setStyleSheet(f"color:{P.text1}")
+        btn_test = self._btn("测试连接")
+        btn_push = self._btn("推送未同步", primary=True)
+        anki_wrap = QtWidgets.QWidget()
+        awl = QtWidgets.QHBoxLayout(anki_wrap)
+        awl.setContentsMargins(0, 0, 0, 0)
+        awl.setSpacing(8)
+        awl.addWidget(lbl_anki)
+        awl.addWidget(btn_test)
+        awl.addWidget(btn_push)
+        awl.addStretch(1)
+
+        def _set_state(text: str, color: str | None = None):
+            lbl_anki.setText(text)
+            lbl_anki.setStyleSheet(f"color:{color or P.text1}")
+
+        def _counts() -> tuple[int, int]:
+            try:
+                return len(self.ctx.learn.cards()), len(self.ctx.learn.unsynced_ids())
+            except Exception:   # noqa: BLE001
+                return 0, 0
+
+        def _refresh_counts():
+            total, todo = _counts()
+            if total == 0:
+                _set_state("单词本还是空的", P.text2 if hasattr(P, "text2") else P.text1)
+            elif todo:
+                _set_state(f"{total} 条生词 · {todo} 条待推送")
+            else:
+                _set_state(f"{total} 条生词 · 已全部推送")
+
+        def _test_anki():
+            url = ed_anki_url.text().strip()
+            want = ed_deck.text().strip() or "Default"
+            btn_test.setEnabled(False)
+            _set_state("连接中…", P.text2 if hasattr(P, "text2") else P.text1)
+
+            def work():
+                from ..learn.anki import AnkiConnect
+                try:
+                    cli = AnkiConnect(url, timeout=4.0)
+                    ver = cli.version()
+                    decks = cli.deck_names()
+                except Exception as e:      # noqa: BLE001
+                    msg = str(e)[:52]
+                    ui(lambda: (btn_test.setEnabled(True),
+                                _set_state("未连接：" + msg, theme.sem("danger").name())))
+                    return
+                has = want in decks
+                tip = f"Anki 已连接 · v{ver} · {len(decks)} 个牌组"
+                if not has:
+                    tip += f"（「{want}」尚未创建，推送时自动建）"
+                ui(lambda: (btn_test.setEnabled(True),
+                            _set_state(tip, theme.sem("ok").name())))
+
+            run_bg(work)
+
+        def _push():
+            try:
+                ids = self.ctx.learn.unsynced_ids()
+            except Exception:   # noqa: BLE001
+                ids = []
+            if not ids:
+                _refresh_counts()
+                return
+            btn_push.setEnabled(False)
+            _set_state(f"推送 {len(ids)} 条…", P.text2 if hasattr(P, "text2") else P.text1)
+
+            def work():
+                try:
+                    self.ctx.learn.push_cards(ids)
+                except Exception as e:      # noqa: BLE001
+                    msg = str(e)[:52]
+                    ui(lambda: (btn_push.setEnabled(True),
+                                _set_state("推送失败：" + msg, theme.sem("danger").name())))
+                    return
+                ui(lambda: (btn_push.setEnabled(True), _refresh_counts()))
+
+            run_bg(work)
+
+        btn_test.clicked.connect(_test_anki)
+        btn_push.clicked.connect(_push)
+        _refresh_counts()
+
+        lay.addWidget(_section_label("Anki 生词同步"))
+        lay.addWidget(_build_card([
+            _setting_row("牌组", ed_deck, "生词进这个牌组；留空用 Default，不存在时自动创建"),
+            _setting_row("AnkiConnect 地址", ed_anki_url, "桌面 Anki 留空即可；手机 AnkiConnect Android 填电脑IP:8765"),
+            _setting_row("自动同步", sw_anki, "加词后自动推送，需要 Anki 正在运行"),
+            _setting_row("连接与推送", anki_wrap, "先把生词加进单词本，这里会显示待推送数量"),
         ]))
 
         ed_clash = self._line_input(cfg.get("clash.config_dir", ""), "%APPDATA%/...", width=240)

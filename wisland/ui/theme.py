@@ -177,7 +177,19 @@ PALETTES = {
 }
 
 THEME_NAMES = [("auto", "跟随背景自动"), ("light", "浅色毛玻璃"), ("dark", "深色毛玻璃"),
-               ("rouge", "胭脂撞色"), ("sky", "晴空渐变")]
+               ("rouge", "胭脂撞色"), ("sky", "晴空渐变"), ("custom", "自定义")]
+
+
+def auto_second(accent: str) -> str:
+    """没填渐变第二色时，由主色派生出协调的第二色：色相偏转 + 提亮；接近黑白时给一个靛蓝。"""
+    ac = QtGui.QColor(accent or "")
+    if not ac.isValid():
+        ac = QtGui.QColor("#3b82f6")
+    h, s, v = ac.hueF(), ac.saturationF(), ac.valueF()
+    if s < 0.12:
+        h, s = 0.58, 0.52
+    v = min(1.0, max(0.45, v * 1.1))
+    return QtGui.QColor.fromHsvF((h + 0.09) % 1.0, min(1.0, s), v).name()
 
 
 class Theme(QtCore.QObject):
@@ -188,6 +200,13 @@ class Theme(QtCore.QObject):
         self.mode = mode
         self._lum = 0.5
         self.pal_name = None
+        self._sem_name = "dark"
+        # 自定义皮肤参数（默认与深色毛玻璃一致，用户改完立即重新生成色板）
+        self._custom_dark = True
+        self._custom_accent = "#3b82f6"
+        self._custom_accent2 = ""
+        self._custom_grad = False
+        self._custom_alpha = 120
         self._apply(mode if mode in PALETTES else "dark")
 
     # --- 自动切换（带滞回，避免在中间亮度来回跳） ---
@@ -218,14 +237,77 @@ class Theme(QtCore.QObject):
 
     def set_mode(self, mode: str):
         self.mode = mode
+        if mode == "custom":
+            self._apply("custom")
+            return
         pal = mode if mode in PALETTES else ("dark" if self.dark else "light")
         self._apply(pal)
 
-    def _apply(self, pal: str):
-        changed = pal != getattr(self, "pal_name", None)
+    def set_custom(self, base: str, accent: str, tint_alpha: int,
+                   accent2: str = "", gradient: bool = False):
+        """自定义皮肤：基调（浅 / 深）+ 主色（可选渐变第二色）+ 玻璃浓度，改完立即重生成色板。"""
+        self._custom_dark = str(base).lower() != "light"
+        self._custom_accent = accent or "#3b82f6"
+        self._custom_accent2 = accent2 or ""
+        self._custom_grad = bool(gradient)
+        try:
+            self._custom_alpha = max(0, min(255, int(tint_alpha)))
+        except Exception:  # noqa: BLE001
+            self._custom_alpha = 120
+        if self.mode == "custom":
+            self._apply("custom", force=True)
+
+    def _custom_rgb2(self) -> tuple[int, int, int]:
+        """渐变第二色：没填时由主色派生，保证两色协调。"""
+        c2 = QtGui.QColor(self._custom_accent2 or "")
+        if not c2.isValid():
+            c2 = QtGui.QColor(auto_second(self._custom_accent))
+        return (c2.red(), c2.green(), c2.blue())
+
+    def _make_custom(self, base: str) -> dict:
+        p = dict(PALETTES[base])
+        p.pop("tint2", None)
+        t = list(p["tint"])
+        t[3] = self._custom_alpha
+        p["tint"] = tuple(t)
+        ac = QtGui.QColor(self._custom_accent)
+        if not ac.isValid():
+            ac = QtGui.QColor("#3b82f6")
+        rgb = (ac.red(), ac.green(), ac.blue())
+        rgb2 = self._custom_rgb2()
+        p["on"] = ac.name()
+        p["pill"] = (*rgb, 238 if self._custom_dark else 250)
+        p["fill"] = ac.name()
+        p["rim1"] = (*rgb, 165 if self._custom_dark else 210)
+        p["rim2"] = (*rgb, 36)
+        lum = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
+        fg = "#000000" if lum > 0.62 else "#ffffff"
+        p["pill_fg"] = fg
+        p["on_fg"] = fg
+        if self._custom_grad:
+            p["pill2"] = (*rgb2, 238 if self._custom_dark else 250)
+            l2 = (0.299 * rgb2[0] + 0.587 * rgb2[1] + 0.114 * rgb2[2]) / 255.0
+            p["on2"] = QtGui.QColor(*rgb2).name()
+            p["pill_fg2"] = "#000000" if l2 > 0.62 else "#ffffff"
+            # 玻璃本身也带一点渐变：底色调 → 主色淡染，越靠边越有色
+            t2 = list(p["tint"])
+            t2[0], t2[1], t2[2] = rgb2
+            t2[3] = int(max(0, min(255, self._custom_alpha * 0.42)))
+            p["tint2"] = tuple(t2)
+        return p
+
+    def _apply(self, pal: str, force: bool = False):
+        if pal == "custom":
+            base = "dark" if self._custom_dark else "light"
+            self.pal = self._make_custom(base)
+            self.dark = self._custom_dark
+            self._sem_name = base
+        else:
+            self.pal = PALETTES[pal]
+            self.dark = self.pal["dark"]
+            self._sem_name = pal
+        changed = force or pal != self.pal_name
         self.pal_name = pal
-        self.pal = PALETTES[pal]
-        self.dark = self.pal["dark"]
         if changed:
             self.changed.emit()
 
@@ -266,6 +348,40 @@ class Theme(QtCore.QObject):
     def active_pill(self) -> QtGui.QColor:
         """导航当前项的圆角底。"""
         return self._c("pill")
+
+    def accent_grad(self) -> tuple[QtGui.QColor, QtGui.QColor] | None:
+        """自定义皮肤的渐变主色（起止两色）；未开渐变时返回 None。"""
+        return self._grad_pair("on", "on2")
+
+    def _grad_pair(self, k1: str, k2: str) -> tuple[QtGui.QColor, QtGui.QColor] | None:
+        v1, v2 = self.pal.get(k1), self.pal.get(k2)
+        if not v2:
+            return None
+        c1 = QtGui.QColor(*v1) if isinstance(v1, tuple) else QtGui.QColor(v1 or "")
+        c2 = QtGui.QColor(*v2) if isinstance(v2, tuple) else QtGui.QColor(v2 or "")
+        if not (c1.isValid() and c2.isValid()):
+            return None
+        return c1, c2
+
+    def pill_brush(self, rect: QtCore.QRectF) -> QtGui.QBrush:
+        """当前项底块画刷：开了渐变就从左到右过渡，否则纯色。"""
+        pair = self._grad_pair("pill", "pill2")
+        if pair is None:
+            return QtGui.QBrush(self.active_pill())
+        g = QtGui.QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
+        g.setColorAt(0.0, pair[0])
+        g.setColorAt(1.0, pair[1])
+        return QtGui.QBrush(g)
+
+    def accent_brush(self, rect: QtCore.QRectF) -> QtGui.QBrush:
+        """强调色画刷（图标底块、进度条等）：开了渐变就从左到右过渡。"""
+        pair = self._grad_pair("on", "on2")
+        if pair is None:
+            return QtGui.QBrush(self.accent)
+        g = QtGui.QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
+        g.setColorAt(0.0, pair[0])
+        g.setColorAt(1.0, pair[1])
+        return QtGui.QBrush(g)
 
     def pill_text(self, a: float = 1.0) -> QtGui.QColor:
         """当前项（亮色底块）上的文字颜色。"""
@@ -394,15 +510,40 @@ def settings_palette(override: str | None = None) -> dict:
     其余情况（"follow" / None）跟随灵动岛当前皮肤。
     """
     if override in SETTINGS_PALETTES:
-        return SETTINGS_PALETTES[override]
-    return SETTINGS_PALETTES.get(theme.pal_name or "dark", SETTINGS_PALETTES["dark"])
+        d = dict(SETTINGS_PALETTES[override])
+    elif (theme.pal_name or "") == "custom":
+        d = dict(SETTINGS_PALETTES["dark" if theme.dark else "light"])
+    else:
+        d = dict(SETTINGS_PALETTES.get(theme.pal_name or "dark", SETTINGS_PALETTES["dark"]))
+    if (theme.pal_name or "") == "custom":
+        ac = theme.accent.name()
+        d.update({"accent": ac, "accent_hover": ac, "toggle": ac})
+    return d
 
 
 def sem(name: str, a: float = 1.0) -> QtGui.QColor:
     """语义色（ok / warn / danger / info / purple），按当前主题取色。"""
-    c = QtGui.QColor(SEMANTIC.get(theme.pal_name or "dark", SEMANTIC["dark"]).get(name, "#8e8e93"))
+    base = getattr(theme, "_sem_name", None) or "dark"
+    c = QtGui.QColor(SEMANTIC.get(base, SEMANTIC["dark"]).get(name, "#8e8e93"))
     c.setAlphaF(max(0.0, min(1.0, a)))
     return c
+
+
+def apply_mode(mode: str):
+    """按配置应用皮肤；自定义皮肤要先用用户选的基调 / 主色 / 渐变 / 玻璃浓度生成色板。"""
+    if mode == "custom":
+        try:
+            from ..core.config import cfg
+            theme.set_custom(cfg.get("skin.custom.base", "dark"),
+                             cfg.get("skin.custom.accent", "#3b82f6"),
+                             cfg.get("skin.custom.tint_alpha", 120),
+                             cfg.get("skin.custom.accent2", "") or "",
+                             bool(cfg.get("skin.custom.gradient", False)))
+        except Exception:  # noqa: BLE001
+            pass
+        theme.set_mode("custom")
+    else:
+        theme.set_mode(mode)
 
 
 theme = Theme()

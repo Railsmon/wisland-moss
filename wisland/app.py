@@ -15,6 +15,8 @@ from .core import bg
 from .core.config import CONFIG_PATH, DATA_DIR, ROOT, cfg, expand
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+SINGLE_KEY = "wisland-moss-single-ipc"
+_SINGLE_SERVER = None       # QLocalServer 必须保活，否则被 GC 后 IPC 就断了
 
 
 class Actions(QtCore.QObject):
@@ -146,6 +148,24 @@ def _lock_owner_alive() -> bool:
         return False
 
 
+def _send_to_running(cmd: str = "settings") -> bool:
+    """把请求转交给已在运行的实例（再点一次桌面图标 = 让它打开设置，而不是静默退出）。"""
+    try:
+        from PySide6.QtNetwork import QLocalSocket
+        s = QLocalSocket()
+        s.connectToServer(SINGLE_KEY)
+        if not s.waitForConnected(500):
+            return False
+        s.write(cmd.encode("utf-8"))
+        s.flush()
+        s.waitForBytesWritten(500)
+        s.waitForDisconnected(300)
+        s.abort()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def main():
     QtCore.QCoreApplication.setAttribute(QtCore.Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
     app = QtWidgets.QApplication(sys.argv)
@@ -159,14 +179,21 @@ def main():
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):
         if _lock_owner_alive():
-            print("灵动moss 已在运行")
+            # 已经有一个实例在跑：把「打开设置」转给它，用户再点一次图标就有反应
+            if _send_to_running("settings"):
+                print("灵动moss 已在运行，已通知它打开设置")
+            else:
+                print("灵动moss 已在运行")
             return 0
         try:
             lock.removeStaleLockFile()
         except Exception:  # noqa: BLE001
             pass
         if not lock.tryLock(300):
-            print("灵动moss 已在运行")
+            if _send_to_running("settings"):
+                print("灵动moss 已在运行，已通知它打开设置")
+            else:
+                print("灵动moss 已在运行")
             return 0
     fix_autostart()
 
@@ -190,9 +217,9 @@ def main():
     from .ui.island import Island
     from .ui.dock import DockBar
     from .ui.pages.base import LazyPage
-    from .ui.theme import KIND_COLORS, THEME_NAMES, G, theme
+    from .ui.theme import KIND_COLORS, THEME_NAMES, G, apply_mode, theme
 
-    theme.set_mode(cfg.get("island.theme", "auto"))
+    apply_mode(cfg.get("island.theme", "auto"))
     ctx = SimpleNamespace()
     ctx.media = MediaService()
     ctx.audio = AudioService()
@@ -627,7 +654,7 @@ def main():
     def reload_cfg():
         cfg.load()
         apply_pages()
-        theme.set_mode(cfg.get("island.theme", "auto"))
+        apply_mode(cfg.get("island.theme", "auto"))
         island.register_hotkeys()
         if P["launch"].inner is not None:
             P["launch"].inner.build_launcher()
@@ -639,15 +666,33 @@ def main():
 
     settings_win = {"w": None}
 
+    def _slog(msg: str):
+        """设置窗口相关诊断：直接写 data\\settings_debug.log，窗口隐藏启动时 print 会丢。"""
+        try:
+            import datetime
+            p = DATA_DIR / "settings_debug.log"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.exists() and p.stat().st_size > 200_000:   # 只留最近一段，别无限长
+                p.write_text("", encoding="utf-8")
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(f"{datetime.datetime.now():%m-%d %H:%M:%S} {msg}\n")
+        except Exception:                       # noqa: BLE001
+            pass
+
     def open_settings(tab: str = "general"):
+        _slog(f"open_settings({tab}) 请求")
         try:
             _open_settings(tab)
+            _slog("open_settings 返回成功")
         except Exception:                       # 设置窗口建不起来时至少留个现场，别静默失效
             import traceback
+            tb = traceback.format_exc()
             traceback.print_exc()
+            _slog("open_settings 抛异常：\n" + tb)
 
     def _open_settings(tab: str = "general"):
         w = settings_win["w"]
+        _slog(f"  当前缓存窗口 = {w!r}")
         if w is not None:
             try:
                 # 旧窗口若已被 Qt 销毁（WA_DeleteOnClose），这里会抛 RuntimeError，
@@ -657,10 +702,12 @@ def main():
                 w.raise_()
                 w.activateWindow()
                 _force_front(w)
+                _slog(f"  复用旧窗口 可见={w.isVisible()} 尺寸={w.width()}x{w.height()}")
                 return
             except RuntimeError:
                 settings_win["w"] = None
                 w = None
+                _slog("  旧窗口已销毁，重建")
         from .ui.settings import SettingsWindow
         w = SettingsWindow(ctx, {
             "autostart_enabled": autostart_enabled,
@@ -668,27 +715,135 @@ def main():
             "reload_cfg": reload_cfg,
             "set_page_enabled": set_page_enabled,
         })
+        _slog("  窗口对象已创建")
         w.select_tab(tab)
-        w.closed.connect(lambda: settings_win.update(w=None))
+        # 位置：优先用上次关闭时的位置；没有记录或落在屏幕外就居中到光标所在屏
+        pos = cfg.get("ui.settings_pos")
+        placed = False
+        if isinstance(pos, (list, tuple)) and len(pos) == 2:
+            try:
+                w.move(int(pos[0]), int(pos[1]))
+                placed = True
+            except Exception:               # noqa: BLE001
+                placed = False
+        if not placed:
+            _center_on_cursor_screen(w)
+        _clamp_on_screen(w)
+
+        def _on_closed(win=w):
+            settings_win["w"] = None
+            try:
+                cfg.set("ui.settings_pos", [win.x(), win.y()], save=False)
+            except Exception:               # noqa: BLE001
+                pass
+
+        w.closed.connect(_on_closed)
         settings_win["w"] = w
         w.show()
         w.raise_()
         w.activateWindow()
         _force_front(w)
+        _slog(f"  show 后 可见={w.isVisible()} 尺寸={w.width()}x{w.height()} "
+              f"位置={w.x()},{w.y()} hwnd={int(w.winId())}")
+
+    def _center_on_cursor_screen(win):
+        """居中到鼠标所在的显示器（不是主屏），避免在双屏/大屏上弹到看不见的角落。"""
+        try:
+            scr = QtGui.QGuiApplication.screenAt(QtGui.QCursor.pos()) or \
+                QtGui.QGuiApplication.primaryScreen()
+            if scr is None:
+                return
+            a = scr.availableGeometry()
+            win.move(a.left() + (a.width() - win.width()) // 2,
+                     a.top() + max(0, (a.height() - win.height()) // 3))
+        except Exception:                   # noqa: BLE001
+            pass
+
+    def _clamp_on_screen(win):
+        """记录的位置如果已经跑到屏幕外（拔掉副屏、改分辨率），拉回可用区域。"""
+        try:
+            scr = win.screen() or QtGui.QGuiApplication.primaryScreen()
+            if scr is None:
+                return
+            a = scr.availableGeometry()
+            g = win.frameGeometry()
+            inter = a.intersected(g)
+            if g.width() <= 0 or g.height() <= 0:
+                return
+            if inter.width() * inter.height() < g.width() * g.height() * 0.35:
+                win.move(a.left() + (a.width() - win.width()) // 2,
+                         a.top() + max(0, (a.height() - win.height()) // 3))
+        except Exception:                   # noqa: BLE001
+            pass
 
     def _force_front(win):
-        """把窗口临时顶到最前：先 TOPMOST 再撤回 NOTOPMOST，
-        否则在最大化的浏览器/游戏上面弹设置，窗口会被压在下面，看着像"没打开"。"""
+        """把设置窗口真正顶到最前。
+
+        之前只做 TOPMOST → NOTOPMOST + SetForegroundWindow，遇到前台锁（游戏、全屏视频、
+        另一个应用正在抢焦点）时 SetForegroundWindow 会被 Windows 静默拒绝，窗口就"看不见"。
+        现在：AttachThreadInput 解锁前台 → 置前 → 保持置顶 1.5s 再撤，确保用户一定能看到。
+        """
         try:
             import ctypes
             u = ctypes.windll.user32
+            k = ctypes.windll.kernel32
             hwnd = int(win.winId())
-            flags = 0x0001 | 0x0002            # SWP_NOSIZE | SWP_NOMOVE
+            flags = 0x0001 | 0x0002 | 0x0040      # NOSIZE | NOMOVE | SHOWWINDOW
+            u.ShowWindow(hwnd, 9)                 # SW_RESTORE（最小化过也能拉回来）
+            fg = u.GetForegroundWindow()
+            tid_fg = u.GetWindowThreadProcessId(fg, None) if fg else 0
+            tid_me = k.GetCurrentThreadId()
+            if tid_fg and tid_fg != tid_me:
+                if u.AttachThreadInput(tid_fg, tid_me, True):
+                    u.SetForegroundWindow(hwnd)
+                    u.AttachThreadInput(tid_fg, tid_me, False)
+            else:
+                u.SetForegroundWindow(hwnd)
+            u.BringWindowToTop(hwnd)
+            # 短暂置顶：压在游戏 / 最大化窗口之上；1.5 秒后自动撤销，不长期遮挡
             u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, flags)   # HWND_TOPMOST
-            u.SetWindowPos(hwnd, -2, 0, 0, 0, 0, flags)   # HWND_NOTOPMOST
-            u.SetForegroundWindow(hwnd)
+
+            def _un_top(h=hwnd):
+                try:
+                    if u.IsWindow(h):
+                        u.SetWindowPos(h, -2, 0, 0, 0, 0, flags)   # HWND_NOTOPMOST
+                except Exception:             # noqa: BLE001
+                    pass
+
+            QtCore.QTimer.singleShot(1500, _un_top)
         except Exception:                       # noqa: BLE001
             pass
+
+    # ---- 单实例 IPC：用户再次双击桌面图标时，不新起进程，而是让这个实例打开设置 ----
+    try:
+        from PySide6.QtNetwork import QLocalServer
+        global _SINGLE_SERVER
+        QLocalServer.removeServer(SINGLE_KEY)
+        _SINGLE_SERVER = QLocalServer()
+        if _SINGLE_SERVER.listen(SINGLE_KEY):
+            def _on_ipc():
+                while _SINGLE_SERVER.hasPendingConnections():
+                    c = _SINGLE_SERVER.nextPendingConnection()
+                    try:
+                        c.waitForReadyRead(400)
+                        msg = bytes(c.readAll()).decode("utf-8", "ignore").strip()
+                    except Exception:               # noqa: BLE001
+                        msg = ""
+                    try:
+                        c.disconnectFromServer()
+                    except Exception:               # noqa: BLE001
+                        pass
+                    _slog(f"IPC 收到: {msg!r}")
+                    if "settings" in msg:
+                        open_settings("general")
+                    elif "toggle" in msg:
+                        island.toggle()
+            _SINGLE_SERVER.newConnection.connect(_on_ipc)
+            _slog("单实例 IPC 已就绪")
+        else:
+            _slog("单实例 IPC 监听失败：" + _SINGLE_SERVER.errorString())
+    except Exception as _e:                         # noqa: BLE001
+        _slog(f"单实例 IPC 初始化失败：{_e!r}")
 
     def build_menu(menu: QtWidgets.QMenu):
         menu.addAction("打开设置…").triggered.connect(lambda: open_settings("general"))
@@ -702,7 +857,7 @@ def main():
         tm = menu.addMenu("主题")
         for mode, label in THEME_NAMES:
             a = tm.addAction(("✓  " if cfg.get("island.theme") == mode else "    ") + label)
-            a.triggered.connect(lambda _=False, m=mode: (cfg.set("island.theme", m), theme.set_mode(m)))
+            a.triggered.connect(lambda _=False, m=mode: (cfg.set("island.theme", m), apply_mode(m)))
         em = menu.addMenu("展开方式")
         for mode, label in (("hover", "悬停展开"), ("always", "常驻展开"), ("never", "长关")):
             a = em.addAction(("✓  " if island.expand_mode() == mode else "    ") + label)
@@ -803,7 +958,24 @@ def main():
 
     tmenu.aboutToShow.connect(build_tray_menu)
     tray.setContextMenu(tmenu)
-    tray.activated.connect(lambda r: island.toggle() if r == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger else None)
+
+    try:
+        _slog(f"启动 岛rect={island.geometry().getRect()} dpr={island.devicePixelRatioF():.3f} "
+              f"屏幕={island.screen().geometry().getRect()} 可用={island.screen().availableGeometry().getRect()}")
+    except Exception:                   # noqa: BLE001
+        pass
+    if cfg.get("ui.debug_open_settings"):
+        QtCore.QTimer.singleShot(2500, lambda: open_settings("appearance"))
+
+    def _tray_activated(reason):
+        # 单击：展开 / 收起；双击：直接打开设置（齿轮被遮挡或岛没展开时的可靠入口）
+        if reason == QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick:
+            open_settings("general")
+        elif reason == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger:
+            island.toggle()
+
+    tray.activated.connect(_tray_activated)
+    tray.setToolTip("灵动moss（双击托盘图标打开设置）")
     tray.show()
 
     # ---------------- 收起态：时间天气与小形象按间隔轮换 / 也可固定只显示其一 ----------------

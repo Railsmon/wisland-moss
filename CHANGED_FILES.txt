@@ -1,12 +1,54 @@
-# 相对 https://github.com/Railsmon/wisland-moss main 的改动（0.4.3）
+灵动moss 0.5.0 改动文件清单
+========================================
+覆盖方式：把本目录下的文件按相同相对路径覆盖到安装目录即可（默认
+%LOCALAPPDATA%\Programs\Wisland），覆盖前请先退出灵动moss。
 
-M  README.md
-M  version.txt
-M  wisland/app.py
-M  wisland/core/config.py
-M  wisland/services/updater.py
-M  wisland/ui/island.py
-M  wisland/ui/nav.py
-M  wisland/ui/settings.py
-A  wisland/ui/captureguard.py
-A  wisland/ui/hint.py
+1. wisland\services\updater.py
+   APP_VERSION 0.4.3 -> 0.5.0（关于与更新页、UA 头同步）
+
+2. wisland\app.py
+   单实例锁改为本地 IPC 唤起：重复启动不再静默退出，而是通知已运行
+   实例把设置窗口弹到最前（支持 settings / toggle 两种命令）；
+   清理遗留的 ui.debug_open_settings。
+
+3. wisland\ui\island.py
+   新增 _screen()：QScreen 失效（休眠唤醒、改分辨率、改缩放）时自动
+   重新绑定，修掉 availableGeometry 抛 RuntimeError 导致几何不更新、
+   悬停不展开/关不上；
+   _poll_hover 状态机加固：_capture_hidden 自愈、拖拽锁 5 秒自动释放、
+   悬停 3 秒兜底强制展开、锁超时清理；
+   新增 data\hover_debug.log 诊断日志（仅状态签名变化时写一条，超
+   200KB 自动清理）。
+
+4. wisland\ui\nav.py
+   悬停底块与当前项底块改为无描边（修掉切换动画中的白色空心圆环），
+   圆角按短边一半钳制；
+   新增逐页图片图标支持（data\icons\*.png|ico|jpg，按当前文字色着色）。
+
+5. wisland\ui\dock.py
+   图标换位加弹簧过渡动画，拖动排序不再瞬移；
+   竖向 Dock 不再生成下方倒影（修掉侧面图标旁的诡异光带），倒影只
+   保留底部横排。
+
+6. wisland\ui\colorpicker.py（新增文件）
+   自绘取色面板：明度/饱和度面板、色相条、12 个常用色、Hex 手填、
+   无边框圆角卡片，可显示/隐藏。
+
+7. wisland\ui\settings.py
+   取色统一走新面板；新增「实时字幕模型（本地）」卡片（检测、下载、
+   进度、取消、完成后自动复查）；Anki 拆为独立「Anki 生词同步」卡片
+   （牌组、AnkiConnect 地址、自动同步、测试连接、推送未同步）；
+   primary 按钮补禁用态样式。
+
+8. wisland\live\download.py
+   下载源按代理状态排序：有代理优先 huggingface.co，无代理优先
+   hf-mirror.com。
+
+9. wisland\ui\theme.py
+   自定义皮肤：基调 + 主色 + 玻璃浓度，顶部底块/强调色/开关/滑块联动。
+
+10. wisland\core\config.py
+    新增皮肤、逐页图标、Anki、实时字幕模型等配置项与默认值。
+
+11. README.md / version.txt
+    版本号与安装包文件名更新为 0.5.0，补充新功能说明。

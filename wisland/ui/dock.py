@@ -90,7 +90,8 @@ def _draw_win_logo(p: QtGui.QPainter, r: QtCore.QRectF):
 
 class _DockIcon:
     __slots__ = ("name", "action", "src_pm", "glyph", "color", "kind",
-                 "path", "exe", "launcher_idx", "sys_key", "normal", "reflect", "bounce_t")
+                 "path", "exe", "launcher_idx", "sys_key", "normal", "reflect", "bounce_t",
+                 "slide")
 
     def __init__(self, name, action, src_pm=None, glyph="", color=None, kind="app",
                  path="", exe="", launcher_idx=-1, sys_key=""):
@@ -107,6 +108,8 @@ class _DockIcon:
         self.normal: QtGui.QPixmap | None = None
         self.reflect: QtGui.QPixmap | None = None
         self.bounce_t = 0.0
+        # 换位过渡：记住"上一帧中心 - 新中心"的差值，回落到 0，图标就平滑滑到新位置
+        self.slide = Spring(0.0, 320, 0.82, 0.05)
 
 
 class _DragGhost(QtWidgets.QWidget):
@@ -280,6 +283,9 @@ class DockBar(QtWidgets.QWidget):
         return max(0, min(48, int(6 if raw is None else raw)))
 
     def _show_reflection(self) -> bool:
+        # 侧边 dock 不做倒影：竖排时那点镜像只会变成图标旁边一道重影，反而更脏
+        if self._is_vertical():
+            return False
         return bool(cfg.get("dock.show_reflection", True))
 
     def _show_label(self) -> bool:
@@ -424,7 +430,42 @@ class DockBar(QtWidgets.QWidget):
                 windows.open_or_focus(path, exe, a)
         return act
 
+    @staticmethod
+    def _icon_key(di) -> str:
+        return (di.sys_key or "") + "|" + (di.path or di.exe or di.name or "")
+
+    def _axis_center(self, r: QtCore.QRectF) -> float:
+        return r.center().y() if self._is_vertical() else r.center().x()
+
+    def _sync_slide(self, old_axis: dict[str, float]):
+        """交换顺序后，让每个图标从旧位置滑到新位置，而不是瞬间跳过去。"""
+        if not old_axis or not self._cur_rects:
+            return
+        moving = False
+        for i, di in enumerate(self.icons):
+            if i >= len(self._cur_rects):
+                break
+            if self._dragging and i == self._press_idx:
+                continue                    # 正在拖的那个跟手走，不吃过渡
+            key = self._icon_key(di)
+            if key not in old_axis:
+                continue
+            d = old_axis[key] - self._axis_center(self._cur_rects[i])
+            if abs(d) > 0.5:
+                di.slide.snap(d)
+                di.slide.to(0.0, 320, 0.82)
+                moving = True
+        if moving and not self._t.isActive():
+            self._last_t = time.perf_counter()
+            self._t.start()
+
     def rebuild(self):
+        old_axis: dict[str, float] = {}
+        try:
+            for di, r in zip(self.icons, self._cur_rects or []):
+                old_axis[self._icon_key(di)] = self._axis_center(r)
+        except Exception:      # noqa: BLE001
+            old_axis = {}
         self.icons = self._system_icons()
         if cfg.get("dock.show_apps", True):
             for i, it in enumerate(cfg.get("launcher") or []):
@@ -446,6 +487,7 @@ class DockBar(QtWidgets.QWidget):
                 ))
         self._render_icons()
         self._reflow()
+        self._sync_slide(old_axis)
         self._position()
         on = self._enabled()
         self.setVisible(on and not self._hidden_by_auto)
@@ -499,8 +541,28 @@ class DockBar(QtWidgets.QWidget):
             di.reflect = self._make_reflection(pm) if self._show_reflection() else None
 
     def _make_reflection(self, pm: QtGui.QPixmap) -> QtGui.QPixmap:
+        """倒影：横向 dock 做上下镜像，竖向 dock 必须做左右镜像。
+
+        原来不论方向都生成「下方倒影」，竖向 dock 里再把它塞进一个瘦高矩形，
+        会被横向压成一条细竖条，看起来像每个图标边上多了道诡异的光带。
+        """
         w, h = pm.width(), pm.height()
-        rh = max(2, round(h * self.REFLECT))
+        rh = max(2, round((w if self._is_vertical() else h) * self.REFLECT))
+        if self._is_vertical():
+            flip = pm.transformed(QtGui.QTransform().scale(-1, 1))     # 左右镜像
+            out = QtGui.QPixmap(rh, h)
+            out.fill(Qt.GlobalColor.transparent)
+            p = QtGui.QPainter(out)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            # 取镜像图靠图标的那一侧（右侧 rh 宽），贴着图标往外淡出
+            p.drawPixmap(QtCore.QRectF(0, 0, rh, h), flip, QtCore.QRectF(w - rh, 0, rh, h))
+            p.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_DestinationIn)
+            grad = QtGui.QLinearGradient(0, 0, rh, 0)
+            grad.setColorAt(0.0, QtGui.QColor(255, 255, 255, 92))
+            grad.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
+            p.fillRect(QtCore.QRectF(0, 0, rh, h), grad)
+            p.end()
+            return out
         flip = pm.transformed(QtGui.QTransform().scale(1, -1))
         out = QtGui.QPixmap(w, rh)
         out.fill(Qt.GlobalColor.transparent)
@@ -681,6 +743,18 @@ class DockBar(QtWidgets.QWidget):
             last_b = rects[-1].bottom() + shelf_pad
             sh_w = icon * (0.95 if style == "pill" else 0.40) + refl + self.PAD - 2
             self._shelf_rect = QtCore.QRectF(self.width() - sh_w - 2, first_t, sh_w, last_b - first_t)
+
+        # 换位过渡：把滑动偏移叠加到实际绘制矩形上（逻辑中心不动，所以波浪放大不受影响）
+        if any(abs(di.slide.x) > 0.01 for di in self.icons):
+            vertical = edge != "bottom"
+            for i, r in enumerate(rects):
+                d = self.icons[i].slide.x
+                if abs(d) <= 0.01:
+                    continue
+                if vertical:
+                    rects[i] = QtCore.QRectF(r.x(), r.y() + d, r.width(), r.height())
+                else:
+                    rects[i] = QtCore.QRectF(r.x() + d, r.y(), r.width(), r.height())
 
         self._cur_centers = centers
         self._cur_scales = scales
@@ -940,13 +1014,16 @@ class DockBar(QtWidgets.QWidget):
 
         self._axis_sp.step(dt)
         self._mag_sp.step(dt)
+        for di in self.icons:
+            di.slide.step(dt)
         mag = clamp(self._mag_sp.x, 0.0, 1.0)
         if self._mouse_axis >= 0:
             self._smooth_axis = self._axis_sp.x
         self._mag = mag
 
         changed = (not self._axis_sp.rest) or (not self._mag_sp.rest) \
-            or abs(self._mag_target - self._mag) > 0.004 or any(di.bounce_t > 0 for di in self.icons)
+            or abs(self._mag_target - self._mag) > 0.004 or any(di.bounce_t > 0 for di in self.icons) \
+            or any(not di.slide.rest for di in self.icons)
 
         self._recompute_wave()
         self.update()

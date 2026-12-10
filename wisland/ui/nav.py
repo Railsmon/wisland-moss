@@ -15,8 +15,12 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .anim import Spring, clamp
 from .theme import W, icon_font, theme, ui_font
 from .widgets import IconButton, painter
+from ..core.config import DATA_DIR, cfg
 
 Qt = QtCore.Qt
+
+ICON_DIR = DATA_DIR / "icons"
+_IMG_CACHE: dict[str, tuple[float, QtGui.QPixmap]] = {}
 
 ICON_W = 29.0
 GAP = 10.0
@@ -306,6 +310,49 @@ class NavBar(QtWidgets.QWidget):
         d = -1 if e.angleDelta().y() > 0 else 1
         self.set_current(self.items[int(clamp(self.index + d, 0, len(self.items) - 1))][0], emit=True)
 
+    # --- 图标绘制 ---
+    def _icon_image(self, key: str) -> QtGui.QPixmap | None:
+        """icon.glyphs 里存成 "img:文件名" 时，从 data\\icons 读用户自备图标（带缓存）。"""
+        val = str((cfg.get("icon.glyphs") or {}).get(key) or "")
+        if not val.startswith("img:"):
+            return None
+        path = ICON_DIR / val[4:]
+        try:
+            mtime = path.stat().st_mtime
+        except Exception:  # noqa: BLE001
+            return None
+        hit = _IMG_CACHE.get(str(path))
+        if hit and hit[0] == mtime:
+            return hit[1]
+        pm = QtGui.QPixmap(str(path))
+        if pm.isNull():
+            return None
+        _IMG_CACHE[str(path)] = (mtime, pm)
+        return pm
+
+    def _draw_icon(self, p: QtGui.QPainter, key: str, glyph: str,
+                   box: QtCore.QRectF, scale: float, color: QtGui.QColor):
+        pm = self._icon_image(key)
+        if pm is None:
+            p.setPen(color)
+            p.drawText(box, Qt.AlignmentFlag.AlignCenter, glyph)
+            return
+        px = int(round(box.height() * 0.86))
+        px = max(10, min(px, 48))
+        small = pm.scaled(px, px, Qt.AspectRatioMode.KeepAspectRatio,
+                          Qt.TransformationMode.SmoothTransformation)
+        tinted = QtGui.QPixmap(small.size())
+        tinted.setDevicePixelRatio(small.devicePixelRatio())
+        tinted.fill(Qt.GlobalColor.transparent)
+        qp = QtGui.QPainter(tinted)
+        qp.drawPixmap(0, 0, small)
+        qp.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_SourceIn)
+        qp.fillRect(tinted.rect(), color)
+        qp.end()
+        x = box.center().x() - tinted.width() / (2 * (tinted.devicePixelRatio() or 1))
+        y = box.center().y() - tinted.height() / (2 * (tinted.devicePixelRatio() or 1))
+        p.drawPixmap(QtCore.QPointF(x, y), tinted)
+
     # --- 绘制 ---
     def paintEvent(self, e):
         p = painter(self)
@@ -318,11 +365,18 @@ class NavBar(QtWidgets.QWidget):
                 return r
             return QtCore.QRectF(r.x() + sp.x, r.y(), r.width(), r.height())
 
-        # 当前项底块：半透明白色圆角
+        # 当前项底块：半透明白色圆角；自定义皮肤开了渐变就画渐变
         ar = _shift(self.index, rects[self.index])
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(theme.active_pill())
-        p.drawRoundedRect(ar, ar.height() / 2, ar.height() / 2)
+        p.setBrush(theme.pill_brush(ar))
+        ar_rad = min(ar.height(), ar.width()) / 2
+        p.drawRoundedRect(ar, ar_rad, ar_rad)
+        try:
+            icon_scale = float(cfg.get("icon.size") or 1.0)
+        except Exception:  # noqa: BLE001
+            icon_scale = 1.0
+        icon_style = str(cfg.get("icon.style") or "none")
+        glyphs = cfg.get("icon.glyphs") or {}
         for i, (key, glyph, label) in enumerate(self.items):
             r = _shift(i, rects[i])
             active = i == self.index
@@ -330,12 +384,29 @@ class NavBar(QtWidgets.QWidget):
             if not active and self.hover[i].x > 0.01:
                 c = theme.hover()
                 c.setAlphaF(c.alphaF() * self.hover[i].x * 0.8)
+                p.setPen(Qt.PenStyle.NoPen)     # 不重设的话会沿用上一项图标的文字色，画出一圈白描边
                 p.setBrush(c)
-                p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+                rad = min(r.height(), r.width()) / 2
+                p.drawRoundedRect(r, rad, rad)
+            # 图标底块（自定义皮肤里的“图标样式”）：圆形 / 药丸形浅底
+            if not active and icon_style != "none":
+                c = theme.hover()
+                c.setAlphaF(min(1.0, c.alphaF() * 0.9))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(c)
+                cx = r.x() + ICON_W / 2
+                cy = r.y() + r.height() / 2
+                d = 13.5 * icon_scale + 11
+                if icon_style == "pill":
+                    p.drawRoundedRect(QtCore.QRectF(cx - d / 2 - 3, cy - d / 2, d + 6, d), d / 2, d / 2)
+                else:
+                    p.drawEllipse(QtCore.QPointF(cx, cy), d / 2, d / 2)
             a = 1.0 if active else 0.55 + 0.4 * self.hover[i].x
-            p.setFont(icon_font(15))
-            p.setPen(theme.pill_text() if active else theme.text(a))
-            p.drawText(QtCore.QRectF(r.x(), r.y(), ICON_W, r.height()), Qt.AlignmentFlag.AlignCenter, glyph)
+            p.setFont(icon_font(15 * icon_scale))
+            color = theme.pill_text() if active else theme.text(a)
+            p.setPen(color)
+            self._draw_icon(p, key, glyphs.get(key) or glyph,
+                            QtCore.QRectF(r.x(), r.y(), ICON_W, r.height()), icon_scale, color)
             # 文字：随宽度展开渐显，裁剪在本项矩形内
             extra = self.full_w[i] - ICON_W
             prog = clamp((r.width() - ICON_W) / extra, 0, 1) if extra > 0 else 0
