@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 import traceback
 import winreg
@@ -17,6 +18,7 @@ from .core.config import CONFIG_PATH, DATA_DIR, ROOT, cfg, expand
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 SINGLE_KEY = "wisland-moss-single-ipc"
 _SINGLE_SERVER = None       # QLocalServer 必须保活，否则被 GC 后 IPC 就断了
+_SINGLE_MUTEX = None        # Windows 命名互斥体：同一安装目录只允许一个实例
 
 
 class Actions(QtCore.QObject):
@@ -166,7 +168,40 @@ def _send_to_running(cmd: str = "settings") -> bool:
         return False
 
 
+def _acquire_instance_mutex() -> bool:
+    """同一安装目录只允许一个进程；重复启动直接转交给已有实例，不再新开第二个岛。"""
+    global _SINGLE_MUTEX
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import hashlib
+        name = "Local\\WislandMoss_" + hashlib.sha1(str(ROOT).lower().encode("utf-8")).hexdigest()[:16]
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k.CreateMutexW.restype = ctypes.c_void_p
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k.CreateMutexW(None, False, name)
+        if not h:
+            return True
+        if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
+            k.CloseHandle(h)
+            return False
+        _SINGLE_MUTEX = h
+        return True
+    except Exception:                           # noqa: BLE001
+        return True
+
+
 def main():
+    if not _acquire_instance_mutex():
+        # 已有实例：优先让它打开设置；若旧实例无响应，继续启动一个新实例，避免开始菜单点了没反应
+        for _ in range(4):
+            if _send_to_running("settings"):
+                print("灵动moss 已在运行，已通知它打开设置")
+                return 0
+            time.sleep(0.35)
+        print("灵动moss 旧实例无响应，重新启动")
     QtCore.QCoreApplication.setAttribute(QtCore.Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
     app = QtWidgets.QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -175,26 +210,6 @@ def main():
     app.setWindowIcon(app_icon())
     bg.init()
 
-    lock = QtCore.QLockFile(str(DATA_DIR / "wisland.lock"))
-    lock.setStaleLockTime(0)
-    if not lock.tryLock(100):
-        if _lock_owner_alive():
-            # 已经有一个实例在跑：把「打开设置」转给它，用户再点一次图标就有反应
-            if _send_to_running("settings"):
-                print("灵动moss 已在运行，已通知它打开设置")
-            else:
-                print("灵动moss 已在运行")
-            return 0
-        try:
-            lock.removeStaleLockFile()
-        except Exception:  # noqa: BLE001
-            pass
-        if not lock.tryLock(300):
-            if _send_to_running("settings"):
-                print("灵动moss 已在运行，已通知它打开设置")
-            else:
-                print("灵动moss 已在运行")
-            return 0
     fix_autostart()
 
     from .services.audio import AudioService, BrightnessService, SessionMixer
@@ -214,6 +229,7 @@ def main():
     from .services.focus import FocusService
     from .services.todo import TodoService
     from .services.schedule import ScheduleService
+    from .services.camera_monitor import CameraMonitorService, ui_app_name as _cam_app
     from .ui.island import Island
     from .ui.dock import DockBar
     from .ui.pages.base import LazyPage
@@ -241,6 +257,7 @@ def main():
     ctx.focus = FocusService()
     ctx.todo = TodoService()
     ctx.schedule = ScheduleService()
+    ctx.camera = CameraMonitorService()
     ctx.perf = PerfService()
     if cfg.get("island.show_perf", False):
         ctx.perf.watching = 1        # 收起态要显示性能：按 1 秒采样
@@ -346,6 +363,14 @@ def main():
         pg.media.set_media(ctx.media.state)
         if ctx._last_cover is not None:
             pg.media.set_cover(ctx._last_cover)
+        cam = getattr(ctx, "camera", None)
+        if cam is not None:
+            try:
+                d = cam.last if hasattr(cam, "last") else cam.snapshot()
+                if d:
+                    pg.set_camera(d)
+            except Exception:
+                pass
 
     pages = [
         LazyPage("home", G.HOME, "主页", 176, _make_home, _init_home),
@@ -436,7 +461,7 @@ def main():
     def on_volume(v, muted):
         if P["ctl"].inner is not None:
             P["ctl"].inner.set_volume(v, muted)
-        if P["home"].inner is not None:
+        if P["home"].inner is not None and hasattr(P["home"].inner, "set_muted"):
             P["home"].inner.set_muted(muted)
         key = (round(v, 3), muted)
         if vol_state["init"]:
@@ -450,7 +475,7 @@ def main():
             island._kick()
         vol_state["last"] = key
     ctx.audio.volume_changed.connect(on_volume)
-    compact.set_view(cfg.get("island.compact_view", "clock"))
+    compact.set_view(cfg.get("island.compact_default_view", cfg.get("island.compact_view", "clock")) or "clock")
 
     def on_wheel(d):
         v = compact.cycle_view(d)
@@ -481,8 +506,6 @@ def main():
         glyph = {"mail": G.MAIL, "qq": G.CHAT, "wechat": G.MESSAGE}.get(kind, G.BELL)
         sub = "新邮件" if kind == "mail" else (n.get("sender") or "新消息")
         compact.pet.react("surprise")
-        if P["home"].inner is not None:
-            P["home"].inner.pet.face.react("surprise")
         island.activity({"glyph": glyph, "color": KIND_COLORS.get(kind, KIND_COLORS["other"]),
                          "title": n.get("name", kind), "sub": sub}, 4.0)
         if P["msg"].active and P["msg"].inner is not None:
@@ -557,6 +580,8 @@ def main():
 
     def on_running(on):
         compact.set_sub_running(on)
+        if P["home"].inner is not None and hasattr(P["home"].inner, "a_live"):
+            P["home"].inner.a_live.set_on(on, None, "聆听中" if on else "实时字幕")
         island._kick()
     ctx.live.partial.connect(on_partial)
     ctx.live.segment.connect(on_segment)
@@ -588,6 +613,47 @@ def main():
         island._kick()
     ctx.perf.updated.connect(on_perf)
 
+    # ---------------- 摄像头提醒 ----------------
+    camera_st = {"in_use": False, "last_diag": None}
+
+    def on_camera(d):
+        if not isinstance(d, dict):
+            return
+        camera_st["last_diag"] = d
+        state = d.get("state")
+        in_use = state == "in_use"
+        was_in_use = camera_st["in_use"]
+        enabled = bool(cfg.get("camera.enabled", True))
+        show_compact = bool(cfg.get("camera.show_in_compact", True))
+        show_app = bool(cfg.get("camera.show_app_name", True))
+        app_name = _cam_app(d) if show_app else ""
+        # 收起态：正在使用（或使用后状态未知）时持续显示；检测不可用在设置/主页/诊断说明，不常驻打扰
+        on = in_use or (state == "unknown" and was_in_use)
+        if on and not enabled:
+            on = False
+        if on and not show_compact:
+            on = False
+        compact.set_camera(on, app_name, unknown=(not in_use))
+        try:
+            hp = P.get("home")
+            if hp is not None and hp.inner is not None:
+                hp.inner.set_camera(d)
+        except Exception:  # noqa: BLE001
+            pass
+        if in_use and not was_in_use and enabled and bool(cfg.get("camera.notify_on_start", True)) and not show_compact:
+            cnt = int(d.get("active_count") or 0)
+            if app_name:
+                sub = f"{app_name} 正在使用摄像头"
+                if cnt > 1:
+                    sub = f"{app_name} 等 {cnt} 个应用正在使用摄像头"
+            else:
+                sub = "有应用正在使用摄像头" if cnt <= 1 else f"有 {cnt} 个应用正在使用摄像头"
+            island.activity({"glyph": G.CAMERA, "color": theme.sem("danger"),
+                             "title": "摄像头正在使用", "sub": sub}, 4.0)
+        camera_st["in_use"] = in_use
+        island._kick()
+    ctx.camera.changed.connect(on_camera)
+
     def on_focus_changed(d):
         # 健康检查每 15s 会带着 sit_seconds 变化重发一次；收起态只关心番茄钟，
         # 没有实际变化就不要 _kick，否则会周期性把空闲帧率拉回 60fps 造成 CPU 尖峰。
@@ -609,6 +675,20 @@ def main():
     ctx.focus.changed.connect(on_focus_changed)
     ctx.focus.pomodoro_alert.connect(on_pomo_alert)
     ctx.focus.health_alert.connect(on_health_alert)
+
+    # 待办 ↔ 专注轻量联动：专注结束由用户确认后标记关联待办完成；结束展示本轮结果
+    ctx.focus.todo_done_requested.connect(lambda tid: ctx.todo.set_done(tid, True) if tid else None)
+
+    def on_session_finished(res):
+        if not isinstance(res, dict):
+            return
+        mins = max(1, int(round(float(res.get("focus_s") or 0) / 60.0)))
+        sub = f"专注 {mins} 分钟"
+        if res.get("todo_text"):
+            sub += f" · 关联待办：{res['todo_text'][:24]}"
+        island.activity({"glyph": G.TIMER, "color": theme.sem("ok"), "title": "本次专注完成", "sub": sub}, 3.2)
+
+    ctx.focus.session_finished.connect(on_session_finished)
 
     def on_todo_reminder(a):
         island.activity({"glyph": G.TASKS, "color": theme.sem("warn"),
@@ -814,6 +894,52 @@ def main():
         except Exception:                       # noqa: BLE001
             pass
 
+    def quit_app():
+        """托盘 / IPC 退出入口：先保存配置、隐藏界面，再兜底强制结束进程，避免清理阶段卡住导致退不掉。"""
+        if getattr(app, "_wisland_quitting", False):
+            return
+        app._wisland_quitting = True
+        _slog("退出请求：开始关闭")
+        try:
+            cfg.save()
+        except Exception:                         # noqa: BLE001
+            pass
+        for obj, fn in ((island, "hide"), (ctx.dock, "close")):
+            try:
+                getattr(obj, fn)()
+            except Exception:                     # noqa: BLE001
+                pass
+        try:
+            tr = globals().get("_WISLAND_TRAY") or locals().get("tray")
+            if tr is not None:
+                tr.hide()
+                tr.setVisible(False)
+        except Exception:                         # noqa: BLE001
+            pass
+        try:
+            for w in list(app.topLevelWidgets()):
+                try:
+                    w.hide()
+                except Exception:                 # noqa: BLE001
+                    pass
+        except Exception:                         # noqa: BLE001
+            pass
+
+        def _watchdog():
+            time.sleep(2.0)
+            try:
+                with open(DATA_DIR / "settings_debug.log", "a", encoding="utf-8") as f:
+                    f.write(time.strftime("%m-%d %H:%M:%S") + " 退出超时，强制结束进程\n")
+            except Exception:                     # noqa: BLE001
+                pass
+            os._exit(0)
+
+        threading.Thread(target=_watchdog, name="wisland-quit-watchdog", daemon=True).start()
+        try:
+            QtCore.QTimer.singleShot(0, app.quit)
+        except Exception:                         # noqa: BLE001
+            os._exit(0)
+
     # ---- 单实例 IPC：用户再次双击桌面图标时，不新起进程，而是让这个实例打开设置 ----
     try:
         from PySide6.QtNetwork import QLocalServer
@@ -838,6 +964,8 @@ def main():
                         open_settings("general")
                     elif "toggle" in msg:
                         island.toggle()
+                    elif "quit" in msg:
+                        QtCore.QTimer.singleShot(0, quit_app)
             _SINGLE_SERVER.newConnection.connect(_on_ipc)
             _slog("单实例 IPC 已就绪")
         else:
@@ -875,7 +1003,7 @@ def main():
         menu.addAction("位置与停靠…").triggered.connect(lambda: open_settings("position"))
         menu.addAction("Dock 栏设置…").triggered.connect(lambda: open_settings("dock"))
         menu.addSeparator()
-        menu.addAction("退出 灵动moss").triggered.connect(app.quit)
+        menu.addAction("退出 灵动moss").triggered.connect(lambda _=False: quit_app())
 
     def show_menu(pos):
         from .ui.pages.system import styled_menu
@@ -885,13 +1013,13 @@ def main():
         m.aboutToHide.connect(lambda: island.locks.discard("menu"))
         m.popup(pos)
     island.menu_requested.connect(show_menu)
-    # 导航：「主页」标签放在播放器封面正上方
+    # 导航：「主页」标签放在播放器封面正上方；主页无媒体时整组居中
     def nav_anchor():
         pg = P["home"].inner
         if pg is None:
             return None
-        m = pg.media
-        if m.width() < 10:
+        m = pg.anchor_widget() if hasattr(pg, "anchor_widget") else None
+        if m is None or not m.isVisible() or m.width() < 10:
             return None
         g = m.mapToGlobal(QtCore.QPoint(m.width() // 2, 0))
         return island.nav.mapFromGlobal(g).x()
@@ -903,7 +1031,7 @@ def main():
             _apply_home_mode(P["home"].inner, mode)
 
     def on_pt(on):
-        if P["home"].inner is not None:
+        if P["home"].inner is not None and hasattr(P["home"].inner, "a_pt"):
             P["home"].inner.a_pt.set_on(on, None, "可穿透")
         if on:
             compact.set_view("pet")            # 穿透时直接显示小形象
@@ -912,6 +1040,7 @@ def main():
     island.passthrough_changed.connect(on_pt)
     if island.passthrough():
         compact.set_view("pet")
+    ctx.open_settings = open_settings
     island.nav.add_right_button(G.GEAR, "设置", lambda: open_settings("general"))
     island.nav.right_buttons[-1].clicked.connect(island.clear_hint)   # 打开设置就收掉图标气泡
 
@@ -921,8 +1050,12 @@ def main():
     if ctx.dock._enabled():
         ctx.dock.show()
         ctx.dock.apply_window_mode()
+    # 灵动岛展开 / 收起时暂停 Dock 自动隐藏，避免两个窗口互相抢焦点
+    island.expanded_changed.connect(lambda on: ctx.dock.set_island_expanded(on) if hasattr(ctx.dock, "set_island_expanded") else None)
 
     tray = QtWidgets.QSystemTrayIcon(QtGui.QIcon(app_icon()), app)
+    global _WISLAND_TRAY
+    _WISLAND_TRAY = tray
     tray.setToolTip("灵动moss 灵动岛")
     tmenu = QtWidgets.QMenu()
     def foreground_island():
@@ -1001,14 +1134,19 @@ def main():
             cycle_state["last"] = time.monotonic()
             _apply_always_view()
             return
+        if not compact.auto_cycle_enabled():
+            cycle_state["last"] = time.monotonic()
+            return
         cyc = int(cfg.get("island.auto_cycle_s", 30) or 0)
         if cyc <= 0:
             return
         if time.monotonic() - cycle_state["last"] < cyc:
             return
         cycle_state["last"] = time.monotonic()
-        if compact.view in ("clock", "pet"):
-            compact.set_view("pet" if compact.view == "clock" else "clock")
+        # 只轮播用户勾选的「可轮播内容」，默认 常驻信息 ↔ 小形象
+        items = compact.cycle_items()
+        if compact.view in items or len(items) > 1:
+            compact.next_cycle_view()
             island._kick()
 
     # 每秒检查一次：设置里改周期间隔或“总是显示”选项后立即生效，无需重启
@@ -1026,10 +1164,20 @@ def main():
             pass
     fs_timer = QtCore.QTimer(app, interval=1000, timeout=check_fullscreen)
 
-    # ---------------- 定期内存裁剪（收起静止时保持低占用） ----------------
-    from .core.mem import trim_working_set
-    mem_timer = QtCore.QTimer(app, interval=20_000,
-                              timeout=lambda: None if island.expanded else trim_working_set(collect=True))
+    # ---------------- 低频 GC：不再周期性强制裁剪 Working Set ----------------
+    # 以前每 20 秒 SetProcessWorkingSetSize(-1,-1)+gc.collect()，会把活跃页面反复换出再换入，
+    # 造成切换卡顿与页面错误抖动。改为 5 分钟在收起空闲时做一次普通垃圾回收。
+    import gc as _gc
+
+    def _periodic_gc():
+        if island.expanded or compact.busy():
+            return
+        try:
+            _gc.collect()
+        except Exception:  # noqa: BLE001
+            pass
+
+    mem_timer = QtCore.QTimer(app, interval=300_000, timeout=_periodic_gc)
     mem_timer.start()
 
     # ---------------- 启动 ----------------
@@ -1047,10 +1195,24 @@ def main():
         bg.run_bg(check_github_update, on_done=_on_upd, on_error=lambda _e: None)
 
     QtCore.QTimer.singleShot(5000, _auto_check_update)
+
+    def _maybe_onboard():
+        try:
+            from .ui.onboarding import maybe_show_onboarding
+            maybe_show_onboarding(app, ctx, {
+                "autostart_enabled": autostart_enabled,
+                "set_autostart": set_autostart,
+                "reload_cfg": reload_cfg,
+            })
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+
+    # 首次启动轻量引导：只在全新配置（ui.onboarded=False）时出现，老配置升级自动跳过
+    QtCore.QTimer.singleShot(700, _maybe_onboard)
     island.show()
     for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify,
               ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn,
-              ctx.wireless, ctx.focus, ctx.perf, ctx.todo, ctx.schedule):
+              ctx.wireless, ctx.focus, ctx.perf, ctx.todo, ctx.schedule, ctx.camera):
         try:
             if hasattr(s, "start"):
                 s.start()
@@ -1061,16 +1223,30 @@ def main():
     fs_timer.start()
 
     def shutdown():
-        ctx.live.stop(wait=True)
+        try:
+            cfg.save()
+        except Exception:                         # noqa: BLE001
+            pass
+        try:
+            if _SINGLE_SERVER is not None:
+                _SINGLE_SERVER.close()
+        except Exception:                         # noqa: BLE001
+            pass
+        try:
+            if hasattr(ctx.live, "shutdown"):
+                ctx.live.shutdown()
+            else:
+                ctx.live.stop(wait=True)
+        except Exception:  # noqa: BLE001
+            pass
         for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.notify, ctx.stocks,
                   ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn,
-                  ctx.wireless, ctx.focus, ctx.perf, ctx.todo, ctx.schedule):
+                  ctx.wireless, ctx.focus, ctx.perf, ctx.todo, ctx.schedule, ctx.camera):
             try:
                 s.stop()
             except Exception:  # noqa: BLE001
                 pass
         cfg.save()
         ctx.dock.close()
-        lock.unlock()
     app.aboutToQuit.connect(shutdown)
     return app.exec()

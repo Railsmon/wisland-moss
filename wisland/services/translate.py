@@ -170,6 +170,8 @@ class TranslateService(QtCore.QObject):
         if not self._alive(rid):
             return  # 还没开始就已被更新的请求取代
         usage = None
+        from ..core import netstate
+        netstate.mark("translate", netstate.LOADING)
         try:
             key, base, model = self._settings()
             if not key:
@@ -218,13 +220,17 @@ class TranslateService(QtCore.QObject):
                 return
             if not out:
                 raise RuntimeError("DeepSeek 未返回译文")
+            netstate.mark("translate", netstate.OK)
             self.finished.emit(rid, out)
             ui(lambda: self._add_history(text, out))
         except _Cancelled:
+            netstate.mark("translate", netstate.IDLE, "已取消")
             return
         except Exception as e:  # noqa: BLE001
             if self._alive(rid):
-                self.failed.emit(rid, friendly_error(e))
+                msg = friendly_error(e)
+                netstate.mark("translate", netstate.classify(e), msg)
+                self.failed.emit(rid, msg)
         finally:
             if usage:
                 record_usage(base, usage)

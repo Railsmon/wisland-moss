@@ -127,6 +127,13 @@ class PetFace:
         self._t = time.monotonic()
         self.spread = 0.0          # 被按压时两眼额外分开的距离（s=1 时的像素）
         self.tilt = 0.0            # 被按压时每只眼向外倾斜的角度
+        self.jump = Spring(0.0, 360, 0.34, 0.35)      # 被戳时向上弹一下
+        self.squish = Spring(0.0, 380, 0.5, 0.004)     # 按住时压扁
+        self._poke_until = 0.0
+        self._poke_mood: str | None = None
+        self._last_poke = 0.0
+        self._combo = 0
+        self._fx: list[dict] = []                      # 戳击冒出的爱心 / 小星星
 
     # ---------- 事件 ----------
     def react(self, kind: str = "surprise"):
@@ -134,6 +141,90 @@ class PetFace:
         if kind == "surprise":
             self.surprise_until = time.monotonic() + 1.4
             self.wide.v += 9.0
+
+    def set_pressed(self, on: bool):
+        self.squish.to(1.0 if on else 0.0, 420 if on else 300, 0.52 if on else 0.38)
+
+    def poke(self, sx: float = 0.0):
+        """被戳一下：弹跳 + 随机表情 + 冒出小爱心/星星。连续快戳会叠加。"""
+        import random
+        now = time.monotonic()
+        self.last_attention = now
+        if now - self._last_poke < 0.9:
+            self._combo = min(6, self._combo + 1)
+        else:
+            self._combo = 1
+        self._last_poke = now
+        choices = ["happy", "wink", "love", "star", "shy", "pout", "squint", "laugh", "surprise"]
+        choices = [c for c in choices if c != self._last_mood] or choices
+        mood = "laugh" if (self._combo >= 3 and random.random() < 0.55) else random.choice(choices)
+        self._poke_mood = mood
+        self._last_mood = mood
+        self._poke_until = now + (1.1 + min(3, self._combo - 1) * 0.12)
+        self.jump.v = -(210.0 + 28.0 * min(3, self._combo - 1))
+        self.wide.v += 7.0
+        if mood in ("love", "shy", "laugh"):
+            self.blush.v += 3.0
+        n = 3 + min(5, self._combo)
+        for _ in range(n):
+            ang = random.uniform(-2.65, -0.5)         # 朝上半圆散开
+            spd = random.uniform(46.0, 104.0)
+            self._fx.append({
+                "kind": random.choice(("heart", "star", "sparkle", "sparkle")),
+                "x": sx + random.uniform(-9.0, 9.0),
+                "y": random.uniform(-5.0, 2.0),
+                "vx": math.cos(ang) * spd,
+                "vy": math.sin(ang) * spd,
+                "age": 0.0,
+                "life": random.uniform(0.55, 0.95),
+                "size": random.uniform(4.2, 7.2),
+                "side": random.choice((-1, 1)),
+            })
+        if len(self._fx) > 36:
+            self._fx = self._fx[-36:]
+
+    def _step_fx(self, dt: float):
+        if not self._fx:
+            return
+        alive = []
+        for f in self._fx:
+            f["age"] += dt
+            if f["age"] >= f["life"]:
+                continue
+            f["vy"] += 62.0 * dt                      # 轻微重力，飘起来再落下
+            f["vx"] *= (1.0 - min(1.0, 1.4 * dt))
+            f["x"] += f["vx"] * dt
+            f["y"] += f["vy"] * dt
+            alive.append(f)
+        self._fx = alive
+
+    def _paint_fx(self, p: QtGui.QPainter, cx: float, cy: float, s: float, a: float):
+        if not self._fx:
+            return
+        for f in self._fx:
+            k = clamp(f["age"] / f["life"], 0.0, 1.0)
+            al = a * (1.0 - k * k) * min(1.0, f["age"] / 0.07)
+            if al <= 0.01:
+                continue
+            px = cx + f["x"] * s
+            py = cy + f["y"] * s
+            sz = f["size"] * s * (0.72 + 0.35 * math.sin(min(1.0, k * 3.0) * math.pi * 0.5))
+            kind = f["kind"]
+            if kind == "heart":
+                col = QtGui.QColor(255, 105, 150)
+            elif kind == "star":
+                col = QtGui.QColor(255, 206, 96)
+            else:
+                col = QtGui.QColor(theme.on_color()) if theme.dark else QtGui.QColor(255, 128, 168)
+            col.setAlphaF(al)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            if kind == "heart":
+                p.drawPath(self._heart(px, py, sz))
+            elif kind == "star":
+                p.drawPath(self._sparkle(px, py, sz))
+            else:
+                p.drawEllipse(QtCore.QPointF(px, py), max(1.0, sz * 0.24), max(1.0, sz * 0.24))
 
     def _pick(self):
         import random
@@ -156,6 +247,8 @@ class PetFace:
         m = self.mood if near else "default"
         if now < self.surprise_until:
             m = "surprise"
+        if now < self._poke_until and self._poke_mood:
+            m = self._poke_mood
         self._m = m
         # 视线
         # 视线始终跟随光标：按“方向 + 距离”算位移，近处轻微、越远越明显
@@ -177,8 +270,10 @@ class PetFace:
         self.wide.to({"star": 0.3, "surprise": 0.35}.get(m, 0.0))
         self.morph.to(1.0 if m in ("love", "squint", "pout") else 0.0)
         self.blush.to({"shy": 1.0, "love": 0.8, "happy": 0.5, "laugh": 0.6, "wink": 0.5}.get(m, 0.0))
-        for sp in (self.ex, self.ey, self.lh, self.rh, self.tired, self.wide, self.morph, self.blush):
+        for sp in (self.ex, self.ey, self.lh, self.rh, self.tired, self.wide, self.morph, self.blush,
+                   self.jump, self.squish):
             sp.step(dt)
+        self._step_fx(dt)
         # 眨眼（特殊表情时不眨）
         dur = 0.16 + 0.18 * self.tired.x
         if now >= self.blink_at + dur:
@@ -224,6 +319,15 @@ class PetFace:
         eye_col = theme.text(0.95 * a)
         glow_col = QtGui.QColor(theme.on_color()) if theme.dark else QtGui.QColor(0, 0, 0, 0)
         pink = QtGui.QColor(255, 92, 138)
+        # 被戳 / 被按住：整张脸弹跳并压扁，眼睛跟着外扩
+        jump_y = self.jump.x * s
+        sq = clamp(self.squish.x, -0.4, 1.3)
+        did_xf = abs(jump_y) > 0.03 or abs(sq) > 0.003
+        if did_xf:
+            p.save()
+            p.translate(cx, cy + jump_y)
+            p.scale(1.0 + 0.11 * sq, 1.0 - 0.12 * sq)
+            p.translate(-cx, -cy)
         centers = []
         for side in (-1, 1):
             p.save()
@@ -352,6 +456,9 @@ class PetFace:
             path.quadTo(mx, my + 3.5 * s, mx + mw / 2, my)
             p.setPen(pen)
             p.drawPath(path)
+        if did_xf:
+            p.restore()
+        self._paint_fx(p, cx, cy, s, a)
 
 
 class CompactView:
@@ -364,10 +471,13 @@ class CompactView:
         self.ticker: list[tuple[str, float, float]] = []  # (name, price, pct)
         self._mode = "idle"
         self._mode_t = 0.0
+        self._was_notice = False
+        self._prev_view_before_notice = "clock"
         # 收起态视图（滚轮切换）：clock = 时间天气，pet = 可爱形象，music = 音乐
         self.views = ["clock", "pet", "music"]
         self.view = "clock"
         self._view_t = -10.0
+        self._view_dir = 0                    # 滚轮切视图方向：内容轻微横移后归位
         self._last_frame_t = time.monotonic()
         self.look = QtCore.QPointF(0, 0)      # 光标相对胶囊中心的位置（形象的眼睛会看过去）
         self.near = False                      # 光标在附近（形象开心）
@@ -395,8 +505,24 @@ class CompactView:
         # 收起态音乐视图右侧的播放 / 暂停键（灵动岛坐标，绘制时更新）
         self.play_rect: QtCore.QRectF | None = None
         self.play_hover = 0.0
+        # 摄像头隐私提醒：持续活动标识（独立于一次性通知）
+        self.camera_on = False
+        self.camera_app = ""
+        self.camera_unknown = False
+        self._camera_text_until = 0.0
 
     # --- 数据 ---
+    def set_camera(self, on: bool, app: str = "", unknown: bool = False):
+        was_on = self.camera_on
+        self.camera_on = bool(on)
+        self.camera_app = str(app or "")[:32]
+        self.camera_unknown = bool(unknown)
+        if self.camera_on and not was_on:
+            # 开始使用时先在岛内短暂显示一行文字，之后收成纯图标常驻
+            self._camera_text_until = time.monotonic() + 3.2
+        elif not self.camera_on:
+            self._camera_text_until = 0.0
+
     def set_media(self, m: dict):
         self.media = m or {}
 
@@ -447,9 +573,16 @@ class CompactView:
 
     def show_activity(self, act: dict, duration: float = 2.4):
         a = dict(act)
-        a["until"] = time.monotonic() + duration
-        a["start"] = time.monotonic()
+        now = time.monotonic()
+        # 普通通知允许被设置临时关闭覆盖；音量/亮度等操作反馈不受影响
+        if a.get("notice"):
+            if not cfg.get("island.compact_notice_override", True):
+                return
+            self._prev_view_before_notice = self.view
+        a["until"] = now + duration
+        a["start"] = now
         self.activity = a
+        self._was_notice = bool(a.get("notice"))
 
     def update_activity(self, **kw):
         """原地更新（例如连续调音量时不重新入场）。"""
@@ -457,29 +590,117 @@ class CompactView:
             self.activity.update(kw)
 
     def set_view(self, v: str):
-        if v in self.views:
+        if v in self.views and v != self.view:
             self.view = v
+            self._view_t = time.monotonic()
+            self._view_dir = 0
+
+    def cycle_items(self) -> list[str]:
+        raw = cfg.get("island.compact_cycle_items")
+        if not isinstance(raw, list) or not raw:
+            raw = self.views
+        out = []
+        for v in raw:
+            if v in self.views and v not in out:
+                out.append(v)
+        return out or [self.view]
 
     def cycle_view(self, d: int):
-        i = self.views.index(self.view) if self.view in self.views else 0
-        self.view = self.views[(i + (1 if d < 0 else -1)) % len(self.views)]
+        items = self.cycle_items()
+        if self.view not in items:
+            items = [self.view] + items
+        i = items.index(self.view)
+        self.view = items[(i + (1 if d < 0 else -1)) % len(items)]
         self._view_t = time.monotonic()
+        self._view_dir = 1 if d < 0 else -1
+        return self.view
+
+    def auto_cycle_enabled(self) -> bool:
+        if not bool(cfg.get("island.compact_auto_cycle", True)):
+            return False
+        try:
+            return int(cfg.get("island.auto_cycle_s", 30) or 0) > 0
+        except (TypeError, ValueError):
+            return True
+
+    def next_cycle_view(self) -> str:
+        """按用户选择的「可轮播内容」前进到下一项；不在列表内时回到列表第一项。"""
+        items = self.cycle_items()
+        if not items:
+            return self.view
+        if self.view not in items:
+            self.view = items[0]
+        else:
+            self.view = items[(items.index(self.view) + 1) % len(items)]
+        self._view_t = time.monotonic()
+        self._view_dir = -1
         return self.view
 
     def playing(self) -> bool:
         return bool(self.media.get("has_session") and self.media.get("playing") and self.media.get("title"))
 
+    def focus_active(self) -> bool:
+        p = self.pomodoro or {}
+        return p.get("phase", "idle") != "idle" and bool(p.get("running") or p.get("remaining_s", 0) > 0)
+
     def mode(self) -> str:
         now = time.monotonic()
-        if self.activity and now < self.activity["until"]:
-            m = "activity"
-        elif self.sub_active():
-            m = "subtitle"            # 有人在说话时字幕优先；安静几秒后回到原视图（音乐 / 时间 / 小形象）
-            self.activity = None
+        prev_mode = self._mode
+        # 临时通知到期后：按用户选择恢复之前内容，或回到默认展示内容
+        if (self._was_notice and not (self.activity and now < self.activity.get("until", 0))
+                and str(cfg.get("island.compact_restore", "previous")) == "default"):
+            default = str(cfg.get("island.compact_default_view", "clock") or "clock")
+            if default in self.views and self.view != default:
+                self.view = default
+            self._was_notice = False
+        priority = cfg.get("island.compact_priority")
+        if not isinstance(priority, list) or not priority:
+            priority = ["notification", "camera", "subtitle", "media", "focus", "idle"]
         else:
+            priority = list(priority)
+            if "camera" not in priority:
+                # 旧配置没有 camera 项：自动插到通知之后（或最前），保证升级后生效
+                try:
+                    priority.insert(priority.index("notification") + 1, "camera")
+                except ValueError:
+                    priority.insert(0, "camera")
+        m = None
+        for p in priority:
+            if p == "notification":
+                if self.activity and now < self.activity.get("until", 0):
+                    m = "activity"
+                    break
+            elif p == "camera":
+                # 摄像头刚开启时，无论当前是表情还是时钟视图，都先在岛内短时显示一行文字
+                if self.camera_on and now < self._camera_text_until:
+                    m = "camera"
+                    break
+            elif p == "subtitle":
+                if self.sub_active():
+                    m = "subtitle"
+                    break
+            elif p == "media":
+                if self.playing() or self.view == "music":
+                    m = "media"
+                    break
+            elif p == "focus":
+                if self.focus_active():
+                    m = "focus"
+                    break
+            elif p == "idle":
+                m = "pet" if self.view == "pet" else "idle"
+                break
+            elif p in ("pet", "clock"):
+                if (p == "pet" and self.view == "pet") or (p == "clock" and self.view != "pet"):
+                    m = "pet" if p == "pet" else "idle"
+                    break
+        if m is None:
+            m = "pet" if self.view == "pet" else "idle"
+        if not (self.activity and now < self.activity.get("until", 0)):
             self.activity = None
-            m = {"music": "media", "pet": "pet"}.get(self.view, "idle")
         if m != self._mode:
+            if prev_mode == "activity":
+                self._was_notice = False
             self._mode = m
             self._mode_t = now
         return m
@@ -491,21 +712,53 @@ class CompactView:
     def needs_frame(self) -> bool:
         """收起空闲时是否真的需要重绘；没有变化就由 island 跳过 paint。"""
         m = self.mode()
-        if m in ("media", "activity", "subtitle") or self.playing():
+        if m in ("media", "activity", "subtitle", "focus") or self.playing():
             return True
         now = time.monotonic()
-        pet = self.pet
-        # 眨眼到点 / 眨眼进行中
-        if now >= pet.blink_at:
-            return True
-        # 情绪、视线、眼睑等弹簧仍在运动
-        for sp in (pet.ex, pet.ey, pet.lh, pet.rh, pet.tired, pet.wide, pet.morph, pet.blush):
-            if not sp.rest:
+        if m == "camera":
+            # 只播放入场淡入；之后静态显示，到点由 next_wake_delay 唤醒切回普通视图
+            return (now - self._mode_t) < 0.32
+        if m == "pet":
+            pet = self.pet
+            # 眨眼到点 / 眨眼进行中
+            if now >= pet.blink_at:
                 return True
-        # 非小形象视图至少每秒刷新一次时间 / 电量
-        if m != "pet" and now - self._last_frame_t >= 1.0:
+            # 情绪、视线、眼睑等弹簧仍在运动
+            for sp in (pet.ex, pet.ey, pet.lh, pet.rh, pet.tired, pet.wide, pet.morph, pet.blush):
+                if not sp.rest:
+                    return True
+            # 戳击跳跃 / 按住压扁 / 爱心星星粒子
+            if not pet.jump.rest or not pet.squish.rest or pet._fx:
+                return True
+            return False
+        # 时钟等静态视图只在整秒到点刷新时间 / 电量；不要被未显示的小形象眨眼计时拖住
+        if now - self._last_frame_t >= 0.98:
             return True
         return False
+
+    def next_wake_delay(self) -> float:
+        """收起静止时距离下一次真正需要重绘的时间（秒），供 island 单次定时唤醒。"""
+        now = time.monotonic()
+        if self.busy():
+            return 0.0
+        m = self.mode()
+        if m == "camera":
+            if (now - self._mode_t) < 0.32:
+                return 0.016
+            return max(0.02, self._camera_text_until - now)
+        pet = self.pet
+        if m == "pet" or self.view == "pet":
+            if now >= pet.blink_at:
+                return 0.0
+            for sp in (pet.ex, pet.ey, pet.lh, pet.rh, pet.tired, pet.wide, pet.morph, pet.blush,
+                       pet.jump, pet.squish):
+                if not sp.rest:
+                    return 0.016
+            if pet._fx:
+                return 0.016
+            return max(0.05, min(8.0, pet.blink_at - now))
+        # 时间 / 日期 / 天气 / 电量：对齐下一次整秒刷新
+        return max(0.05, 1.0 - (now - self._last_frame_t))
 
     def is_vertical(self) -> bool:
         return self.edge in ("left", "right")
@@ -538,7 +791,41 @@ class CompactView:
             "pc": pc if show_pc else None,
             "pomo": pomo if show_pomo else None,
             "perf": self.perf if show_perf else None,
+            "camera": bool(self.camera_on),
         }
+
+    def _camera_label(self) -> str:
+        if not self.camera_on:
+            return ""
+        if time.monotonic() >= self._camera_text_until:
+            return ""
+        if self.camera_unknown:
+            return "状态未知"
+        return "摄像头已启用"
+
+    def _camera_item_w(self) -> float:
+        if not self.camera_on:
+            return 0.0
+        label = self._camera_label()
+        if label:
+            fm = QtGui.QFontMetrics(ui_font(11.5, W.Medium))
+            tw = min(96.0, fm.horizontalAdvance(label))
+            return tw + 14.0
+        return 26.0 + 6.0
+
+    def _paint_camera_mark(self, p: QtGui.QPainter, cx: float, cy: float, a: float, radius: float = 10.0):
+        col = theme.sem("warn") if self.camera_unknown else theme.sem("danger")
+        bg = QtGui.QColor(col)
+        bg.setAlphaF(0.16 * a)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawEllipse(QtCore.QPointF(cx, cy), radius, radius)
+        c2 = QtGui.QColor(col)
+        c2.setAlphaF(a)
+        p.setPen(c2)
+        p.setFont(icon_font(radius * 1.15))
+        p.drawText(QtCore.QRectF(cx - radius, cy - radius, radius * 2, radius * 2),
+                   Qt.AlignmentFlag.AlignCenter, G.CAMERA)
 
     # --- 尺寸 ---
     def size_hint(self) -> tuple[float, float]:
@@ -552,8 +839,17 @@ class CompactView:
             fm = QtGui.QFontMetrics(ui_font(13, W.DemiBold))
             w = 70 + fm.horizontalAdvance(a.get("title", "")) + QtGui.QFontMetrics(ui_font(12)).horizontalAdvance(a.get("sub", ""))
             return clamp(w + 24, 220, 460), H_ACT
+        if m == "camera":
+            if self.is_vertical():
+                return W_VERT, 44.0
+            label = "状态未知" if self.camera_unknown else "摄像头已启用"
+            fm = QtGui.QFontMetrics(ui_font(12.5, W.Medium))
+            w = fm.horizontalAdvance(label) + 46.0
+            return clamp(w + nb * 12, 118, 280), H_IDLE
         if m == "subtitle":
             return W_TEXT + nb * 12, H_SUB                        # 固定宽度：说话时不会一直伸缩
+        if m == "focus":
+            m = "idle"
         if self.is_vertical():
             if m == "media":
                 h = (96 if self.media.get("title") else 70) + (14 if nb else 0)
@@ -574,6 +870,8 @@ class CompactView:
             if it["pomo"]:
                 h += 36.0
             if it["perf"]:
+                h += 36.0
+            if it["camera"]:
                 h += 36.0
             if nb:
                 h += 14.0
@@ -599,6 +897,8 @@ class CompactView:
             w += 62.0
         if it["perf"]:
             w += 92.0
+        if it["camera"]:
+            w += self._camera_item_w()
         w += nb * 14.0
         return max(92.0, w), H_IDLE
 
@@ -608,16 +908,31 @@ class CompactView:
             return
         self._last_frame_t = time.monotonic()
         m = self.mode()
-        fade = ease_out((time.monotonic() - self._mode_t) / 0.28)
+        now = time.monotonic()
+        fade = ease_out((now - self._mode_t) / 0.28)
+        # 滚轮切视图：内容沿切换方向轻微滑入并淡入，配合外层胶囊宽高弹簧，
+        # 形成一次完整的「压扁 → 回弹 → 内容落位」动画，而不是硬切。
+        enter_u = clamp((now - self._view_t) / 0.32, 0.0, 1.0)
+        enter = ease_out(enter_u)
+        slide = self._view_dir * (1.0 - enter) * 10.0 if self._view_dir else 0.0
+        rise = (1.0 - enter) * 2.5 if self._view_dir else 0.0
+        if m == "focus":
+            fade_m = "idle"
+        else:
+            fade_m = m
         a = alpha * fade
         self._peak = self._peak * 0.6 + peak * 0.4
         p.save()
         p.setClipRect(r.adjusted(2, 2, -2, -2) if (self.is_vertical() and m not in ("activity", "subtitle"))
                       else r.adjusted(6, 0, -6, 0), Qt.ClipOperation.IntersectClip)
+        if slide or rise:
+            p.translate(slide, rise)
         if m != "media":
             self.play_rect = None
         if m == "activity":
             self._paint_activity(p, r, a)
+        elif m == "camera":
+            self._paint_camera(p, r, a)
         elif m == "subtitle":
             self._paint_subtitle(p, r, a)
         elif m == "media":
@@ -627,7 +942,7 @@ class CompactView:
                 self._paint_no_media(p, r, a)
             else:
                 self._paint_media(p, r, a)
-        elif m == "pet":
+        elif fade_m == "pet":
             self._paint_pet(p, r, a)
         else:
             if self.is_vertical():
@@ -655,6 +970,31 @@ class CompactView:
             w = 9 if on else 3.4
             x = cx + (i - (n - 1) / 2) * 9
             p.drawRoundedRect(QtCore.QRectF(x - w / 2, y - 1.7, w, 3.4), 1.7, 1.7)
+
+    def _paint_camera(self, p, r, a):
+        """摄像头开启瞬间的一行短提示（只显示文字，随后自动收成状态行里的纯图标）。"""
+        label = "状态未知" if self.camera_unknown else "摄像头已启用"
+        if self.is_vertical():
+            p.setFont(ui_font(9.5, W.Medium))
+            fm = QtGui.QFontMetrics(p.font())
+            p.setPen(theme.text(0.94 * a))
+            if fm.horizontalAdvance(label) > r.width() - 8:
+                lines = (label[:3], label[3:])
+            else:
+                lines = (label,)
+            lh = 14.0
+            y0 = r.center().y() - lh * len(lines) / 2.0
+            for i, line in enumerate(lines):
+                p.drawText(QtCore.QRectF(r.x(), y0 + i * lh, r.width(), lh),
+                           Qt.AlignmentFlag.AlignCenter, line)
+            return
+        p.setFont(ui_font(12.5, W.Medium))
+        fm = QtGui.QFontMetrics(p.font())
+        p.setPen(theme.text(0.95 * a))
+        w = max(10.0, r.width() - 36.0)
+        p.drawText(QtCore.QRectF(r.x() + 18.0, r.y(), w, r.height()),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter,
+                   fm.elidedText(label, Qt.TextElideMode.ElideRight, int(w)))
 
     def _paint_subtitle(self, p, r, a):
         """两行字幕：上面日语（小字，较淡），下面中文（大字）；太长时保留结尾（最新的话）。"""
@@ -820,6 +1160,21 @@ class CompactView:
             p.setPen(theme.text(a))
             p.drawText(QtCore.QRectF(x + 66, r.y(), 34, r.height()), Qt.AlignmentFlag.AlignVCenter,
                        f"{round(pf.get('mem_pct') or 0)}%")
+            x += 92.0
+        if it["camera"]:
+            label = self._camera_label()
+            if label:
+                p.setFont(ui_font(11.5, W.Medium))
+                fm = QtGui.QFontMetrics(p.font())
+                cw = min(96, fm.horizontalAdvance(label))
+                if cw > 3:
+                    p.setPen(theme.text(0.94 * a))
+                    p.drawText(QtCore.QRectF(x, r.y(), cw + 2, r.height()),
+                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                               fm.elidedText(label, Qt.TextElideMode.ElideRight, int(cw)))
+            else:
+                self._paint_camera_mark(p, x + 10.0, cy, a, 10.0)
+                x += 24.0
         self._badges(p, r.right() - 14, cy, a)
 
     def _paint_idle_vertical(self, p, r, a):
@@ -887,6 +1242,18 @@ class CompactView:
             p.setPen(theme.text2(a))
             p.drawText(QtCore.QRectF(r.x(), y + 16, w, 14), Qt.AlignmentFlag.AlignCenter,
                        f"内存 {round(pf.get('mem_pct') or 0)}%")
+            y += 36.0
+        if it["camera"]:
+            label = self._camera_label()
+            if label:
+                p.setFont(ui_font(9.5, W.Medium))
+                p.setPen(theme.text(0.94 * a))
+                fm = QtGui.QFontMetrics(p.font())
+                p.drawText(QtCore.QRectF(r.x() + 2, y + 4.0, w - 4, 28),
+                           Qt.AlignmentFlag.AlignCenter,
+                           fm.elidedText(label, Qt.TextElideMode.ElideRight, int(max(8, w - 6))))
+            else:
+                self._paint_camera_mark(p, cx, y + 10.0, a, 10.0)
             y += 36.0
         if any(self.badges.values()):
             self._badges_vertical(p, cx, r.bottom() - 10, a)

@@ -399,6 +399,52 @@ class NotifyService(QtCore.QObject):
                 pass
 
     # ---------- public ----------
+    def dnd_active(self, now: float | None = None) -> bool:
+        """免打扰：显式开关、专注期间、或配置的免打扰时间段。"""
+        now = time.time() if now is None else now
+        if bool(cfg.get("notify.dnd", False)):
+            return True
+        if bool(cfg.get("focus.dnd", True)):
+            focus = getattr(self, "focus", None)
+            if focus is not None:
+                try:
+                    if focus.is_focusing():
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+        s = str(cfg.get("notify.dnd_start") or "").strip()
+        e = str(cfg.get("notify.dnd_end") or "").strip()
+        if s and e:
+            try:
+                def minutes(v):
+                    h, m = v.split(":", 1)
+                    return int(h) * 60 + int(m)
+                cur = time.localtime(now)
+                cm = cur.tm_hour * 60 + cur.tm_min
+                a, b = minutes(s), minutes(e)
+                if a <= b:
+                    return a <= cm < b
+                return cm >= a or cm < b
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    def is_muted(self, kind: str) -> bool:
+        return kind in [str(k) for k in (cfg.get("notify.muted_apps") or [])]
+
+    def set_muted(self, kind: str, muted: bool):
+        cur = [str(k) for k in (cfg.get("notify.muted_apps") or [])]
+        if muted and kind not in cur:
+            cur.append(kind)
+        elif not muted:
+            cur = [k for k in cur if k != kind]
+        cfg.set("notify.muted_apps", cur)
+
+    def clear_history(self):
+        self.history.clear()
+        self.counts = {k: 0 for k in self.counts}
+        self.counts_changed.emit(dict(self.counts))
+
     def clear(self, kind: str):
         if self.counts.get(kind):
             self.counts[kind] = 0
@@ -536,26 +582,59 @@ class NotifyService(QtCore.QObject):
     def _emit(self, d: dict):
         kind = d["kind"]
         now = time.time()
-        # 如果刚刚 2.5 秒内同一应用先触发了一次无发件人的 taskbar flash，紧接着 toast 到达，则就地补全发送者而不重复计数
-        if d.get("source") == "toast" and self.history:
-            top = self.history[0]
-            if (top.get("kind") == kind and top.get("source") == "flash"
-                    and now - float(top.get("time") or 0) < 2.5):
-                if d.get("sender"):
-                    top["sender"] = d["sender"]
-                top["source"] = "toast"
+        if self.is_muted(kind):
+            return
+        d = dict(d)
+        d.setdefault("event_id", f"{kind}:{d.get('source', '')}:{int(now * 1000)}")
+        window = max(0.5, float(cfg.get("notify.dedupe_window_s") or 8.0))
+        # 统一去重：同应用、同来源事件、同会话/发件人、在时间窗内只算一次。
+        # 关键：不同应用（kind 不同）或不同会话（sender 不同）即使文字相同也不会合并。
+        for item in self.history[:6]:
+            if item.get("kind") != kind:
+                continue
+            age = now - float(item.get("time") or 0)
+            if age > window:
+                continue
+            same_sender = (item.get("sender") or "") == (d.get("sender") or "")
+            # toast 补全 2.5 秒内的 flash：保持原有行为，就地合并
+            flash_to_toast = (d.get("source") == "toast" and item.get("source") == "flash" and age < 2.5)
+            ids = (item.get("event_id"), d.get("event_id"))
+            merge_win = max(0.5, float(cfg.get("notify.merge_window_s") or 4.0))
+            if flash_to_toast:
+                same_event = True
+            elif ids[0] and ids[1]:
+                # 两边都有明确事件标识时只认同一事件；同一发送者连续发来的不同事件不能误合并
+                same_event = ids[0] == ids[1]
+            else:
+                # 没有 event_id 的渠道（部分闪屏/旧文件通知）按 来源应用 + 会话 + 较短合并窗口 聚合
+                same_event = (same_sender and item.get("source") == d.get("source")
+                              and age <= merge_win)
+            if same_event:
+                if d.get("sender") and not item.get("sender"):
+                    item["sender"] = d["sender"]
+                if d.get("launch"):
+                    item["launch"] = d["launch"]
+                if d.get("source") == "toast":
+                    item["source"] = "toast"
+                if bool(cfg.get("notify.merge", True)):
+                    item["count"] = int(item.get("count") or 1) + 1
+                item["time"] = now
                 self._last_by_kind[kind] = now
-                self.notified.emit(dict(top))
+                if not self.dnd_active(now):
+                    self.notified.emit(dict(item))
+                self.counts_changed.emit(dict(self.counts))
                 return
         self._last_by_kind[kind] = now
         if kind == "mail":
             d.pop("sender", None)
             if d.get("source") == "toast":
                 self._last_mail_toast = now
+        d["count"] = 1
         self.history.insert(0, d)
         del self.history[HISTORY_MAX:]
         self.counts[kind] = self.counts.get(kind, 0) + 1
-        self.notified.emit(d)
+        if not self.dnd_active(now):
+            self.notified.emit(d)
         self.counts_changed.emit(dict(self.counts))
 
     @staticmethod

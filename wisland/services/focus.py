@@ -38,6 +38,8 @@ class FocusService(QtCore.QObject):
     changed = QtCore.Signal(dict)
     pomodoro_alert = QtCore.Signal(dict)   # {phase: 'focus'|'break', title, sub}
     health_alert = QtCore.Signal(dict)     # {kind: 'water'|'sit', title, sub}
+    session_finished = QtCore.Signal(dict) # 本轮专注结果 {todo_id, todo_text, focus_s, linked}
+    todo_done_requested = QtCore.Signal(str)  # 专注结束后允许标记关联待办完成
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -49,8 +51,14 @@ class FocusService(QtCore.QObject):
         self.water_ml = 0
         self.pomodoros = 0
         self.sit_seconds = 0
+        self.linked_todo_id = ""
+        self.linked_todo_text = ""
+        self.last_session: dict = {}
+        self._focus_started_at = 0.0
         self._last_water_ts = time.monotonic()
         self._last_sit_ts = time.monotonic()
+        self._w_on = bool(cfg.get("health.water_enabled", True))
+        self._s_on = bool(cfg.get("health.sit_enabled", True))
         self._sit_snooze_until = 0.0
         self._deferred_water = False
         self._deferred_sit = False
@@ -63,7 +71,30 @@ class FocusService(QtCore.QObject):
         now = time.monotonic()
         self._last_water_ts = now
         self._last_sit_ts = now
-        self._health_timer.start()
+        self.refresh_health()
+        self._emit()
+
+    def refresh_health(self):
+        """喝水 / 久坐都关掉时把 15 秒轮询彻底停掉，不再计时——关掉提醒就别再烧 CPU。"""
+        w_on = bool(cfg.get("health.water_enabled", True))
+        s_on = bool(cfg.get("health.sit_enabled", True))
+        now = time.monotonic()
+        was_w = bool(getattr(self, "_w_on", w_on))
+        was_s = bool(getattr(self, "_s_on", s_on))
+        # 关掉提醒即停表：计时基准推到当前时刻；重新打开时也从这一刻起算，避免一开就弹提醒
+        if not w_on or not was_w:
+            self._last_water_ts = now
+            self._deferred_water = False
+        if not s_on or not was_s:
+            self._last_sit_ts = now
+            self.sit_seconds = 0
+            self._sit_snooze_until = 0.0
+            self._deferred_sit = False
+        self._w_on, self._s_on = w_on, s_on
+        if not w_on and not s_on:
+            self._health_timer.stop()
+        elif not self._health_timer.isActive():
+            self._health_timer.start()
         self._emit()
 
     def stop(self):
@@ -79,6 +110,75 @@ class FocusService(QtCore.QObject):
     @staticmethod
     def _break_secs() -> int:
         return max(1, int(cfg.get("focus.break_min") or 5)) * 60
+
+    MAX_PRESETS = 6
+    DEFAULT_PRESETS = [
+        {"name": "标准番茄", "focus": 25, "break": 5},
+        {"name": "深度工作", "focus": 50, "break": 10},
+        {"name": "短休息", "focus": 15, "break": 3},
+        {"name": "长专注", "focus": 45, "break": 15},
+    ]
+
+    @staticmethod
+    def _clamp_int(v, lo: int, hi: int, default: int) -> int:
+        try:
+            return max(lo, min(hi, int(v)))
+        except (TypeError, ValueError):
+            return default
+
+    @classmethod
+    def normalize_presets(cls, raw) -> list[dict]:
+        """兼容旧配置、坏 JSON 和用户手改：名称去空白，时长夹到合理范围，最多 6 组。"""
+        out: list[dict] = []
+        for idx, item in enumerate(raw or []):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or f"预设 {idx + 1}").strip()[:12] or f"预设 {idx + 1}"
+            out.append({
+                "name": name,
+                "focus": cls._clamp_int(item.get("focus"), 1, 180, 25),
+                "break": cls._clamp_int(item.get("break"), 1, 60, 5),
+            })
+            if len(out) >= cls.MAX_PRESETS:
+                break
+        return out or [dict(x) for x in cls.DEFAULT_PRESETS]
+
+    def presets(self) -> list[dict]:
+        return self.normalize_presets(cfg.get("focus.presets"))
+
+    def active_preset_index(self) -> int:
+        count = len(self.presets())
+        return max(0, min(count - 1, int(cfg.get("focus.active_preset") or 0)))
+
+    def select_preset(self, index: int):
+        ps = self.presets()
+        idx = max(0, min(len(ps) - 1, int(index)))
+        p = ps[idx]
+        cfg.set("focus.active_preset", idx)
+        cfg.set("focus.focus_min", p["focus"])
+        cfg.set("focus.break_min", p["break"])
+        self.reload_durations()
+        self._emit()
+
+    def save_presets(self, presets: list[dict], active: int | None = None):
+        ps = self.normalize_presets(presets)
+        idx = self.active_preset_index() if active is None else max(0, min(len(ps) - 1, int(active)))
+        cfg.set("focus.presets", ps)
+        cfg.set("focus.active_preset", idx)
+        cfg.set("focus.focus_min", ps[idx]["focus"])
+        cfg.set("focus.break_min", ps[idx]["break"])
+        self.reload_durations()
+        self._emit()
+
+    def sync_active_preset(self):
+        """设置页直接改了专注/休息时长后，把当前预设同步成同样的值。"""
+        ps = self.presets()
+        idx = self.active_preset_index()
+        focus = self._clamp_int(cfg.get("focus.focus_min"), 1, 180, ps[idx]["focus"])
+        brk = self._clamp_int(cfg.get("focus.break_min"), 1, 60, ps[idx]["break"])
+        if ps[idx]["focus"] != focus or ps[idx]["break"] != brk:
+            ps[idx]["focus"], ps[idx]["break"] = focus, brk
+            cfg.set("focus.presets", ps)
 
     def reload_durations(self):
         if self.phase == "idle" and not self.running:
@@ -117,13 +217,37 @@ class FocusService(QtCore.QObject):
             pass
 
     # ---------------- 番茄钟控制 ----------------
-    def start_focus(self):
+    def is_focusing(self) -> bool:
+        """正在专注阶段（用于通知免打扰判断）。"""
+        return bool(self.running and self.phase == "focus")
+
+    def start_focus(self, todo_id: str = "", todo_text: str = ""):
+        if todo_id:
+            self.linked_todo_id = str(todo_id)
+            self.linked_todo_text = str(todo_text or "")
+            cfg.set("focus.linked_todo", self.linked_todo_id, save=False)
         self.phase = "focus"
         self.total_s = self._focus_secs()
         self.remaining_s = self.total_s
         self.running = True
+        self._focus_started_at = time.monotonic()
         self._pomo_timer.start()
         self._emit()
+
+    def start_focus_for_todo(self, todo_id: str, text: str = ""):
+        """从待办直接开始专注（轻量联动，不修改待办本身的数据结构）。"""
+        self.start_focus(todo_id, text)
+
+    def complete_linked_todo(self):
+        """专注完成后请求标记关联待办完成，由 app 连接到 TodoService。"""
+        tid = self.linked_todo_id
+        if tid:
+            self.todo_done_requested.emit(tid)
+            self.last_session = dict(self.last_session or {}, todo_done=True)
+            self.linked_todo_id = ""
+            self.linked_todo_text = ""
+            cfg.set("focus.linked_todo", "", save=False)
+            self._emit()
 
     def start_break(self):
         self.phase = "break"
@@ -173,7 +297,16 @@ class FocusService(QtCore.QObject):
         if finished == "focus":
             self.pomodoros += 1
             self._save_daily()
+            elapsed = self.total_s
+            self.last_session = {
+                "todo_id": self.linked_todo_id,
+                "todo_text": self.linked_todo_text,
+                "focus_s": elapsed,
+                "linked": bool(self.linked_todo_id),
+                "finished_at": time.time(),
+            }
             self.start_break()
+            self.session_finished.emit(dict(self.last_session))
             self.pomodoro_alert.emit({
                 "phase": "focus",
                 "title": "番茄专注完成",
@@ -242,14 +375,30 @@ class FocusService(QtCore.QObject):
         })
 
     def _on_health_tick(self):
+        w_on = bool(cfg.get("health.water_enabled", True))
+        s_on = bool(cfg.get("health.sit_enabled", True))
+        if not w_on and not s_on:
+            # 两个提醒都关了：直接停表，不再累计久坐秒数
+            self._health_timer.stop()
+            self.sit_seconds = 0
+            self._emit()
+            return
         self._rollover_if_needed()
         now = time.monotonic()
-        self.sit_seconds = max(0, int(now - self._last_sit_ts))
+        if not s_on:
+            self._last_sit_ts = now
+            self.sit_seconds = 0
+            self._sit_snooze_until = 0.0
+            self._deferred_sit = False
+        else:
+            self.sit_seconds = max(0, int(now - self._last_sit_ts))
+        if not w_on:
+            self._deferred_water = False
         if self._in_quiet_time():
             self._emit()
             return
         focusing = self.running and self.phase == "focus"
-        if cfg.get("health.water_enabled", True):
+        if w_on:
             goal = int(cfg.get("health.water_goal_ml") or 2000)
             w_iv_v = cfg.get("health.water_interval_min")
             iv_s = max(1, int(45 if w_iv_v is None else w_iv_v)) * 60
@@ -258,7 +407,7 @@ class FocusService(QtCore.QObject):
                     self._deferred_water = True
                 else:
                     self._fire_water_alert()
-        if cfg.get("health.sit_enabled", True) and now >= self._sit_snooze_until:
+        if s_on and now >= self._sit_snooze_until:
             s_iv_v = cfg.get("health.sit_interval_min")
             iv_s = max(1, int(60 if s_iv_v is None else s_iv_v)) * 60
             if (now - self._last_sit_ts) >= iv_s:
@@ -291,6 +440,8 @@ class FocusService(QtCore.QObject):
 
     def snapshot(self) -> dict:
         now = time.monotonic()
+        w_on = bool(cfg.get("health.water_enabled", True))
+        s_on = bool(cfg.get("health.sit_enabled", True))
         w_iv = max(5, int(cfg.get("health.water_interval_min") or 45)) * 60
         s_iv = max(10, int(cfg.get("health.sit_interval_min") or 60)) * 60
         return {
@@ -299,12 +450,20 @@ class FocusService(QtCore.QObject):
             "remaining_s": self.remaining_s,
             "total_s": max(1, self.total_s),
             "pomodoros": self.pomodoros,
+            "presets": self.presets(),
+            "active_preset": self.active_preset_index(),
             "water_ml": self.water_ml,
             "water_goal": int(cfg.get("health.water_goal_ml") or 2000),
             "water_cup": int(cfg.get("health.water_cup_ml") or 250),
-            "water_next_s": max(0, int(w_iv - (now - self._last_water_ts))),
-            "sit_s": max(0, int(now - self._last_sit_ts)),
+            "water_enabled": w_on,
+            "sit_enabled": s_on,
+            "water_next_s": max(0, int(w_iv - (now - self._last_water_ts))) if w_on else 0,
+            "sit_s": max(0, int(now - self._last_sit_ts)) if s_on else 0,
             "sit_goal_s": s_iv,
+            "linked_todo_id": self.linked_todo_id,
+            "linked_todo_text": self.linked_todo_text,
+            "last_session": dict(self.last_session or {}),
+            "dnd": bool(cfg.get("focus.dnd", True)),
         }
 
     def _emit(self):

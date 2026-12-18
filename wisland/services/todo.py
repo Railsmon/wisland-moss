@@ -85,6 +85,18 @@ class TodoService(QtCore.QObject):
         self._emit()
         return it
 
+    def set_done(self, item_id: str, done: bool = True):
+        for it in self._items:
+            if it.get("id") == item_id:
+                was = bool(it.get("done"))
+                it["done"] = bool(done)
+                if it["done"]:
+                    self._alerted.discard(item_id)
+                if was != it["done"]:
+                    self._save()
+                    self._emit()
+                return
+
     def toggle(self, item_id: str):
         for it in self._items:
             if it.get("id") == item_id:

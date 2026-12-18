@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.5.1"
 REPO_URL = "https://github.com/Railsmon/wisland-moss"
 RELEASES_URL = f"{REPO_URL}/releases"
 API_LATEST = "https://api.github.com/repos/Railsmon/wisland-moss/releases/latest"
@@ -293,4 +293,5 @@ def download_update(asset_url: str, dest_path: str, timeout: float = 30.0) -> st
                 pass
 
     raise RuntimeError("所有下载线路均失败：" + " | ".join(errors[-4:]))
+
 

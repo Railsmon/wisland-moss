@@ -2,17 +2,20 @@
 """可视化设置中心（参考现代桌面设置界面，替代直接编辑 JSON）。"""
 from __future__ import annotations
 
+import copy
 import os
 from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.bg import run_bg, ui
-from ..core.config import CONFIG_PATH, DATA_DIR, cfg
+from ..core.config import CONFIG_PATH, DATA_DIR, DEFAULTS, cfg
+from .settings_meta import CATEGORY_LABELS, TABS, TIPS_BY_KEYWORD
 from ..core.mem import trim_working_set
 from .compact import draw_battery_ring, draw_tomato
 from .theme import (THEME_NAMES, UI_FONT, G, W, apply_mode, auto_second, icon_font,
                     settings_palette, theme, ui_font)
+from .widgets import IconButton, PillButton
 
 Qt = QtCore.Qt
 
@@ -442,7 +445,13 @@ class SettingsWindow(QtWidgets.QWidget):
     closed = QtCore.Signal()
 
     def __init__(self, ctx, callbacks: dict[str, Callable]):
-        super().__init__(None)
+        # 必须用 Dialog 窗口类型：普通顶层 QWidget 在「中文名 pythonw 副本」（灵动moss.exe）下
+        # 首次 show() 会触发 Qt 6.12 的 Windows 平台崩溃（ucrtbase 0xc0000409），
+        # Dialog 窗口类不受影响；显式保留最小化/最大化按钮，外观与原来一致。
+        super().__init__(None, QtCore.Qt.WindowType.Dialog
+                         | QtCore.Qt.WindowType.WindowMinimizeButtonHint
+                         | QtCore.Qt.WindowType.WindowMaximizeButtonHint
+                         | QtCore.Qt.WindowType.WindowCloseButtonHint)
         self.ctx = ctx
         self.cb = callbacks
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -452,6 +461,11 @@ class SettingsWindow(QtWidgets.QWidget):
         self.resize(940, 640)
         self.setMinimumSize(840, 560)
         self._root: QtWidgets.QHBoxLayout | None = None
+        valid_cats = {k for k, _ in CATEGORY_LABELS}
+        self._category = str(cfg.get("ui.settings_category") or "all")
+        if self._category not in valid_cats:
+            self._category = "all"
+        self._cat_combo: ChevronCombo | None = None
         self._build_ui()
         # 主题切换（手动或自动跟随背景）后整页重建，色板与灵动岛保持一致
         theme.changed.connect(self._on_theme_changed)
@@ -511,11 +525,28 @@ class SettingsWindow(QtWidgets.QWidget):
 
         # ---- 左侧导航 ----
         sidebar = QtWidgets.QWidget()
-        sidebar.setFixedWidth(184)
+        sidebar.setFixedWidth(198)
         sidebar.setStyleSheet(f"background:{P.sidebar};border-right:1px solid {P.border}")
         sb_lay = QtWidgets.QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(10, 14, 10, 14)
         sb_lay.setSpacing(2)
+
+        cat_lbl = QtWidgets.QLabel("设置分类")
+        cat_lbl.setFont(ui_font(11, W.Medium))
+        cat_lbl.setStyleSheet(f"color:{P.text3};background:transparent;padding:0 4px 2px 4px")
+        cat_lbl.setToolTip("常用设置默认排在前面；高级设置涉及系统行为，诊断页用于排查问题。")
+        sb_lay.addWidget(cat_lbl)
+        self._cat_combo = ChevronCombo()
+        self._cat_combo.setFixedHeight(30)
+        self._cat_combo.setFont(ui_font(12, W.Medium))
+        for key, label in CATEGORY_LABELS:
+            self._cat_combo.addItem(label, key)
+        idx = max(0, self._cat_combo.findData(self._category))
+        self._cat_combo.setCurrentIndex(idx)
+        self._cat_combo.currentIndexChanged.connect(
+            lambda i: self._on_category_changed(self._cat_combo.itemData(i)))
+        sb_lay.addWidget(self._cat_combo)
+        sb_lay.addSpacing(4)
 
         self._nav_btns: dict[str, QtWidgets.QPushButton] = {}
         self.stack = QtWidgets.QStackedWidget()
@@ -533,6 +564,7 @@ class SettingsWindow(QtWidgets.QWidget):
             b.setFixedHeight(34)
             b.setFont(ui_font(13, W.Medium))
             b.setProperty("tab_key", key)
+            b.setToolTip(TABS.get(key, {}).get("desc", title))
             b.clicked.connect(lambda _=False, k=key: self.select_tab(k))
             sb_lay.addWidget(b)
             self._nav_btns[key] = b
@@ -547,23 +579,34 @@ class SettingsWindow(QtWidgets.QWidget):
         self._tab_builders: dict[str, Callable[[], QtWidgets.QWidget]] = {}
         self._tab_titles: dict[str, str] = {}
         self._tab_built: set[str] = set()
-        add_group("灵动岛")
-        add_tab("general", G.GEAR, "通用", self._build_general)
-        add_tab("appearance", G.PALETTE, "外观", self._build_appearance)
-        add_tab("position", G.PIN_POS, "位置", self._build_position)
-        add_tab("pages", G.APPS, "页面管理", self._build_pages)
-        add_group("桌面 Dock")
-        add_tab("dock", G.DEVICES, "Dock 栏", self._build_dock)
-        add_group("功能")
-        add_tab("focus", G.TIMER, "专注与健康", self._build_focus)
-        add_tab("wireless", G.BT, "无线设备", self._build_wireless)
-        add_tab("media_msg", G.MUSIC, "音乐与消息", self._build_media_msg)
-        add_tab("perf", G.CPU, "性能", self._build_perf)
-        add_tab("trans_net", G.TRANSLATE, "翻译与代理", self._build_trans_net)
-        add_tab("info", G.CLOUD, "天气与股票", self._build_info)
-        add_tab("todo_schedule", G.CALENDAR, "待办与日程", self._build_todo_schedule)
-        add_tab("ai_usage", G.SLIDERS, "AI 额度", self._build_ai_usage)
-        add_tab("about", G.GEAR, "关于与更新", self._build_about)
+        tab_defs = {
+            "general": (G.GEAR, self._build_general),
+            "appearance": (G.PALETTE, self._build_appearance),
+            "position": (G.PIN_POS, self._build_position),
+            "pages": (G.APPS, self._build_pages),
+            "dock": (G.DEVICES, self._build_dock),
+            "focus": (G.TIMER, self._build_focus),
+            "media_msg": (G.MUSIC, self._build_media_msg),
+            "camera": (G.CAMERA, self._build_camera),
+            "info": (G.CLOUD, self._build_info),
+            "todo_schedule": (G.CALENDAR, self._build_todo_schedule),
+            "wireless": (G.BT, self._build_wireless),
+            "perf": (G.CPU, self._build_perf),
+            "trans_net": (G.TRANSLATE, self._build_trans_net),
+            "ai_usage": (G.SLIDERS, self._build_ai_usage),
+            "diagnostics": (G.CHECK, self._build_diagnostics),
+            "about": (G.GEAR, self._build_about),
+        }
+        order_cats = ["basic", "advanced", "dev"] if self._category == "all" else [self._category]
+        for cat in order_cats:
+            meta_items = sorted(((meta["order"], k) for k, meta in TABS.items()
+                                 if meta.get("category") == cat and k in tab_defs), key=lambda x: x[0])
+            if not meta_items:
+                continue
+            add_group({"basic": "常用设置", "advanced": "高级设置", "dev": "开发与诊断"}.get(cat, cat))
+            for _order, key in meta_items:
+                glyph, builder = tab_defs[key]
+                add_tab(key, glyph, TABS[key]["title"], builder)
         sb_lay.addStretch(1)
 
         root = QtWidgets.QHBoxLayout(self)
@@ -572,7 +615,48 @@ class SettingsWindow(QtWidgets.QWidget):
         root.addWidget(sidebar)
         root.addWidget(self.stack, 1)
         self._root = root
+        if self._cat_combo is not None:
+            self._cat_combo.blockSignals(True)
+            self._cat_combo.setCurrentIndex(max(0, self._cat_combo.findData(self._category)))
+            self._cat_combo.blockSignals(False)
         self.select_tab(focus if focus in self._tab_index else "general")
+
+    def _on_category_changed(self, key):
+        self._category = key if key in {k for k, _ in CATEGORY_LABELS} else "all"
+        cfg.set("ui.settings_category", self._category)
+        cur = self._current_tab() or "general"
+        cur_cat = TABS.get(cur, {}).get("category", "basic")
+        if self._category not in ("all", cur_cat):
+            cur = next((k for k, m in sorted(TABS.items(), key=lambda kv: kv[1]["order"])
+                        if m["category"] == self._category), "general")
+        self._cat_combo = None
+        self._build_ui(cur)
+
+    def _apply_tooltips(self, page: QtWidgets.QWidget):
+        for lbl in page.findChildren(QtWidgets.QLabel):
+            txt = lbl.text() or ""
+            for kw, tip in TIPS_BY_KEYWORD:
+                if kw in txt:
+                    lbl.setToolTip(tip)
+                    par = lbl.parentWidget()
+                    if par is not None:
+                        par.setToolTip(tip)
+                    break
+
+    def restore_page_defaults(self, key: str):
+        """只重置当前页面对应的配置段，不覆盖无关设置；可正常重新读取旧配置。"""
+        sections = list(TABS.get(key, {}).get("sections") or [])
+        if not sections:
+            return
+        for section in sections:
+            if section in DEFAULTS:
+                cfg.set(section, copy.deepcopy(DEFAULTS[section]), save=False)
+        cfg.save()
+        try:
+            self.cb["reload_cfg"]()
+        except Exception:  # noqa: BLE001
+            pass
+        self._build_ui(key)
 
     def _ensure_page(self, key: str):
         """首次切到某页时才搭建它；皮肤切换后旧页面全部作废，按需重建。"""
@@ -588,11 +672,31 @@ class SettingsWindow(QtWidgets.QWidget):
         v = QtWidgets.QVBoxLayout(inner)
         v.setContentsMargins(24, 20, 24, 24)
         v.setSpacing(14)
+        meta = TABS.get(key, {})
+        head_row = QtWidgets.QHBoxLayout()
+        head_row.setContentsMargins(0, 0, 0, 0)
+        head_row.setSpacing(10)
         hdr = QtWidgets.QLabel(self._tab_titles.get(key, ""))
         hdr.setFont(ui_font(20, W.Bold))
         hdr.setStyleSheet(f"color:{P.text1};background:transparent;padding-bottom:2px")
-        v.addWidget(hdr)
-        v.addWidget(self._tab_builders[key]())
+        head_row.addWidget(hdr)
+        head_row.addStretch(1)
+        if meta.get("sections"):
+            reset_btn = self._btn("恢复本页默认值")
+            reset_btn.setToolTip("只重置当前页面对应的配置段，不影响其他设置和个人数据；可先在「通用」里备份配置。")
+            reset_btn.clicked.connect(lambda _=False, k=key: self._confirm_restore_defaults(k))
+            head_row.addWidget(reset_btn)
+        v.addLayout(head_row)
+        desc = meta.get("desc") or ""
+        if desc:
+            dl = QtWidgets.QLabel(desc)
+            dl.setFont(ui_font(12.5))
+            dl.setWordWrap(True)
+            dl.setStyleSheet(f"color:{P.text2};background:transparent;padding-bottom:6px")
+            v.addWidget(dl)
+        page = self._tab_builders[key]()
+        self._apply_tooltips(page)
+        v.addWidget(page)
         v.addStretch(1)
         sc.setWidget(inner)
         old = self.stack.widget(idx)
@@ -601,6 +705,16 @@ class SettingsWindow(QtWidgets.QWidget):
         if old is not None:
             old.deleteLater()
         self._tab_built.add(key)
+
+    def _confirm_restore_defaults(self, key: str):
+        meta = TABS.get(key, {})
+        ans = QtWidgets.QMessageBox.question(
+            self, "恢复本页默认值",
+            f"确定把「{meta.get('title', key)}」页对应的设置恢复为默认值吗？\n其他页面和个人数据不会受影响。",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No)
+        if ans == QtWidgets.QMessageBox.StandardButton.Yes:
+            self.restore_page_defaults(key)
 
     def select_tab(self, key: str):
         if key not in self._tab_index:
@@ -1155,12 +1269,100 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("活跃帧率", st_fps_active, "展开、悬停、拖动时的动画上限，默认 60"),
             _setting_row("毛玻璃采样帧率", st_blur, "适当降低可进一步省电"),
         ]))
-        lay.addWidget(_section_label("收起态轮换"))
+        sw_cycle_auto = ToggleSwitch(bool(cfg.get("island.compact_auto_cycle", True)))
+        sw_cycle_auto.toggled.connect(lambda on: (cfg.set("island.compact_auto_cycle", on),
+                                                 cfg.set("island.auto_cycle_s", int(cfg.get("island.auto_cycle_s") or 30) if on else 0)))
+        seg_default = SegGroup([("clock", "常驻信息"), ("pet", "小形象"), ("music", "媒体")],
+                               str(cfg.get("island.compact_default_view", "clock") or "clock"))
+        seg_default.changed.connect(lambda v: (cfg.set("island.compact_default_view", v),
+                                               self.ctx.island.compact.set_view(v)))
+        sw_notice = ToggleSwitch(bool(cfg.get("island.compact_notice_override", True)))
+        sw_notice.toggled.connect(lambda on: cfg.set("island.compact_notice_override", on))
+        seg_restore = SegGroup([("previous", "恢复之前内容"), ("default", "回到默认内容")],
+                               str(cfg.get("island.compact_restore", "previous") or "previous"))
+        seg_restore.changed.connect(lambda v: cfg.set("island.compact_restore", v))
+
+        prio_names = [("notification", "临时通知"), ("subtitle", "实时字幕"), ("media", "媒体播放"),
+                      ("focus", "专注计时"), ("idle", "常驻信息")]
+        prio_map = dict(prio_names)
+        prio_box = QtWidgets.QWidget()
+        prio_lay = QtWidgets.QVBoxLayout(prio_box)
+        prio_lay.setContentsMargins(16, 8, 16, 8)
+        prio_lay.setSpacing(4)
+
+        def _prio_list() -> list[str]:
+            raw = cfg.get("island.compact_priority")
+            keys = [p for p, _ in prio_names]
+            cur = [p for p in (raw if isinstance(raw, list) else []) if p in keys]
+            return cur + [p for p in keys if p not in cur]
+
+        def _move_prio(index: int, delta: int):
+            cur = _prio_list()
+            j = index + delta
+            if not (0 <= index < len(cur) and 0 <= j < len(cur)):
+                return
+            cur[index], cur[j] = cur[j], cur[index]
+            cfg.set("island.compact_priority", cur)
+            self.ctx.island.compact._kick() if hasattr(self.ctx.island.compact, "_kick") else self.ctx.island._kick()
+            _render_prio()
+
+        def _render_prio():
+            while prio_lay.count():
+                it = prio_lay.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.setParent(None)
+                    w.deleteLater()
+            cur = _prio_list()
+            for i, p in enumerate(cur):
+                row = QtWidgets.QWidget()
+                row.setStyleSheet("background:transparent")
+                rl = QtWidgets.QHBoxLayout(row)
+                rl.setContentsMargins(0, 0, 0, 0)
+                rl.setSpacing(6)
+                num = QtWidgets.QLabel(f"{i + 1}.")
+                num.setFont(ui_font(12, W.Medium, num=True))
+                num.setStyleSheet(f"color:{P.text3};background:transparent")
+                lbl = QtWidgets.QLabel(prio_map[p])
+                lbl.setFont(ui_font(12.5, W.Medium))
+                lbl.setStyleSheet(f"color:{P.text1};background:transparent")
+                rl.addWidget(num)
+                rl.addWidget(lbl)
+                rl.addStretch(1)
+                up = self._btn("↑")
+                down = self._btn("↓")
+                up.setFixedWidth(30)
+                down.setFixedWidth(30)
+                up.setEnabled(i > 0)
+                down.setEnabled(i < len(cur) - 1)
+                up.clicked.connect(lambda _=False, idx=i: _move_prio(idx, -1))
+                down.clicked.connect(lambda _=False, idx=i: _move_prio(idx, 1))
+                rl.addWidget(up)
+                rl.addWidget(down)
+                prio_lay.addWidget(row)
+
+        _render_prio()
+
+        lay.addWidget(_section_label("收起态轮换与优先级"))
         lay.addWidget(_build_card([
+            _setting_row("自动轮播", sw_cycle_auto, "关闭后固定展示默认内容；滚轮仍可手动切换"),
             _setting_row("表情 / 信息轮换间隔", st_cycle, "0 = 不自动轮换；滚轮仍可手动切换视图"),
+            _setting_row("默认展示内容", seg_default, "停止轮播或临时通知结束后可回到这里选择的内容"),
             _setting_row("总是显示表情", sw_always_pet, "收起态固定显示小形象，不再切回时间与天气"),
             _setting_row("总是显示信息", sw_always_info, "收起态固定显示时间、天气与设备电量"),
+            _setting_row("通知临时覆盖", sw_notice, "关闭后普通消息只记录不抢占收起态；音量等操作反馈不受影响"),
+            _setting_row("临时覆盖结束后", seg_restore),
         ]))
+        prio_card = _card_frame()
+        pcl = QtWidgets.QVBoxLayout(prio_card)
+        pcl.setContentsMargins(0, 6, 0, 6)
+        pcl.setSpacing(0)
+        hint = QtWidgets.QLabel("下面越靠前优先级越高（用 ↑ ↓ 调整，自动保存）")
+        hint.setFont(ui_font(11.5))
+        hint.setStyleSheet(f"color:{P.text2};background:transparent;padding:4px 16px")
+        pcl.addWidget(hint)
+        pcl.addWidget(prio_box)
+        lay.addWidget(prio_card)
         return box
 
     # ---------------- 位置（参考图三） ----------------
@@ -1535,9 +1737,274 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("显示快速启动应用", sw_apps, "开启后与「快速启动」双向同步，拖入 Dock 也会同步添加到快速启动"),
             _setting_row("快速启动列表", btn_manage, "提示：也可直接把图标拖出 Dock 栏外侧以删除"),
         ]))
+
+        btn_dock_export = self._btn("导出布局")
+        btn_dock_import = self._btn("导入布局")
+        btn_dock_restore = self._btn("恢复上次布局")
+        btn_dock_export.clicked.connect(self.export_dock_layout)
+        btn_dock_import.clicked.connect(self.import_dock_layout)
+        btn_dock_restore.clicked.connect(self.restore_dock_layout)
+        dock_act = QtWidgets.QWidget()
+        dal = QtWidgets.QHBoxLayout(dock_act)
+        dal.setContentsMargins(0, 0, 0, 0)
+        dal.setSpacing(8)
+        dal.addWidget(btn_dock_export)
+        dal.addWidget(btn_dock_import)
+        dal.addWidget(btn_dock_restore)
+        dal.addStretch(1)
+        lay.addWidget(_section_label("Dock 布局备份与分享"))
+        lay.addWidget(_build_card([
+            _setting_row("导入 / 导出 / 恢复", dock_act,
+                         "导出包含停靠边、图标大小间距、背景圆角透明度、悬停放大、倒影标签、运行标识和项目顺序。"
+                         "默认不包含本地应用绝对路径；无效文件不会破坏当前配置；导入前会自动备份，可一键恢复。"),
+        ]))
         return box
 
+    def _dock_layout_refresh(self):
+        dock = getattr(self.ctx, "dock", None)
+        if dock is not None:
+            try:
+                dock.rebuild()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                dock.apply_window_mode()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def export_dock_layout(self):
+        from ..core.docklayout import export_layout
+        ans = QtWidgets.QMessageBox.question(
+            self, "导出 Dock 布局",
+            "是否在布局文件中包含本地应用的绝对路径？\n\n"
+            "否（推荐）：不含路径，适合分享给其他电脑；\n是：仅用于自己备份，会包含本机路径。",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No)
+        include_paths = ans == QtWidgets.QMessageBox.StandardButton.Yes
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "导出 Dock 布局", os.path.join(os.path.expanduser("~"), "wisland-dock-layout.json"),
+            "Dock 布局 (*.json)")
+        if not p:
+            return
+        try:
+            data = export_layout(include_paths=include_paths)
+            import json
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            QtWidgets.QMessageBox.information(self, "导出成功", f"Dock 布局已导出至：\n{p}")
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(self, "导出失败", str(e))
+
+    def import_dock_layout(self):
+        from ..core.docklayout import import_layout
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "导入 Dock 布局", "", "Dock 布局 (*.json)")
+        if not p:
+            return
+        try:
+            ok, msg = import_layout(p)
+        except Exception as e:  # noqa: BLE001
+            ok, msg = False, str(e)
+        if not ok:
+            QtWidgets.QMessageBox.warning(self, "导入失败", f"布局文件无效，当前配置未改动：\n{msg}")
+            return
+        self._dock_layout_refresh()
+        QtWidgets.QMessageBox.information(self, "导入成功", msg or "Dock 布局已应用。")
+
+    def restore_dock_layout(self):
+        from ..core.docklayout import restore_backup
+        try:
+            ok, msg = restore_backup()
+        except Exception as e:  # noqa: BLE001
+            ok, msg = False, str(e)
+        if not ok:
+            QtWidgets.QMessageBox.information(self, "恢复布局", msg or "还没有导入过的布局备份。")
+            return
+        self._dock_layout_refresh()
+        QtWidgets.QMessageBox.information(self, "已恢复", msg or "已恢复上一次导入前的 Dock 布局。")
+
     # ---------------- 专注与健康（参考图五） ----------------
+    def _build_preset_editor(self) -> QtWidgets.QWidget:
+        card = _card_frame()
+        outer = QtWidgets.QVBoxLayout(card)
+        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setSpacing(10)
+
+        self._preset_grid = QtWidgets.QGridLayout()
+        self._preset_grid.setHorizontalSpacing(10)
+        self._preset_grid.setVerticalSpacing(8)
+        outer.addLayout(self._preset_grid)
+
+        bottom = QtWidgets.QHBoxLayout()
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.setSpacing(10)
+        self._preset_add_btn = PillButton("添加预设", G.ADD, height=28)
+        self._preset_add_btn.clicked.connect(self._add_preset)
+        self._preset_hint = QtWidgets.QLabel("最多 6 组；运行中的番茄钟会在下一阶段使用新时长")
+        self._preset_hint.setFont(ui_font(11))
+        self._preset_hint.setStyleSheet(f"color:{P.text3};background:transparent")
+        bottom.addWidget(self._preset_add_btn)
+        bottom.addWidget(self._preset_hint, 1)
+        outer.addLayout(bottom)
+
+        self._rebuild_preset_editor()
+        self.ctx.focus.changed.connect(self._on_focus_service_changed)
+        return card
+
+    def _preset_signature(self, presets: list[dict]) -> tuple:
+        return tuple(
+            (str(p.get("name", "")), int(p.get("focus", 0)), int(p.get("break", 0)))
+            for p in presets
+        )
+
+    def _rebuild_preset_editor(self):
+        while self._preset_grid.count():
+            item = self._preset_grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._preset_rows = []
+        self._preset_ui_state = None
+        presets = self.ctx.focus.presets()
+        self._preset_sig = self._preset_signature(presets)
+
+        headers = ("预设名称", "专注", "休息", "", "")
+        for col, text in enumerate(headers):
+            lbl = QtWidgets.QLabel(text)
+            lbl.setFont(ui_font(11, W.Medium))
+            lbl.setStyleSheet(f"color:{P.text3};background:transparent")
+            self._preset_grid.addWidget(lbl, 0, col)
+
+        for i, p in enumerate(presets):
+            name = QtWidgets.QLineEdit(str(p.get("name") or f"预设 {i + 1}"))
+            name.setMaxLength(12)
+            name.setFixedHeight(30)
+            name.setPlaceholderText(f"预设 {i + 1}")
+            name.setStyleSheet(
+                f"QLineEdit{{background:{P.seg_bg};border:1px solid {P.border};border-radius:8px;"
+                f"color:{P.text1};padding:0 10px;font-size:12.5px}}"
+            )
+            focus = Stepper(int(p.get("focus", 25)), 1, 180, 5, "分")
+            brk = Stepper(int(p.get("break", 5)), 1, 60, 1, "分")
+            use = PillButton("使用", height=28)
+            delete = IconButton(G.TRASH, 28, 12, "删除这组预设")
+
+            name.editingFinished.connect(self._save_preset_editor)
+            focus.changed.connect(lambda _v, idx=i: self._save_preset_editor(idx))
+            brk.changed.connect(lambda _v, idx=i: self._save_preset_editor(idx))
+            use.clicked.connect(lambda _checked=False, idx=i: self._select_preset(idx))
+            delete.clicked.connect(lambda _checked=False, idx=i: self._delete_preset(idx))
+
+            self._preset_grid.addWidget(name, i + 1, 0)
+            self._preset_grid.addWidget(focus, i + 1, 1)
+            self._preset_grid.addWidget(brk, i + 1, 2)
+            self._preset_grid.addWidget(use, i + 1, 3)
+            self._preset_grid.addWidget(delete, i + 1, 4)
+            self._preset_rows.append({
+                "name": name, "focus": focus, "break": brk, "use": use, "delete": delete,
+            })
+
+        self._preset_grid.setColumnStretch(0, 1)
+        self._refresh_preset_editor_state()
+
+    def _collect_preset_editor(self) -> list[dict]:
+        out = []
+        for i, row in enumerate(getattr(self, "_preset_rows", [])):
+            name = row["name"].text().strip() or f"预设 {i + 1}"
+            out.append({
+                "name": name[:12],
+                "focus": int(row["focus"].value),
+                "break": int(row["break"].value),
+            })
+        return out
+
+    def _refresh_preset_editor_state(self):
+        rows = getattr(self, "_preset_rows", [])
+        active = self.ctx.focus.active_preset_index()
+        add_enabled = len(rows) < self.ctx.focus.MAX_PRESETS
+        state = (
+            len(rows),
+            tuple(i == active for i in range(len(rows))),
+            tuple(len(rows) > 1 for _ in rows),
+            add_enabled,
+        )
+        if getattr(self, "_preset_ui_state", None) == state:
+            return
+        self._preset_ui_state = state
+        for i, row in enumerate(rows):
+            is_active = i == active
+            row["use"].set_text("使用中" if is_active else "使用")
+            row["use"].primary = is_active
+            row["use"].setEnabled(not is_active)
+            row["delete"].setEnabled(len(rows) > 1)
+        if hasattr(self, "_preset_add_btn"):
+            self._preset_add_btn.setEnabled(add_enabled)
+        if hasattr(self, "_preset_hint"):
+            self._preset_hint.setText(
+                f"已设置 {len(rows)}/{self.ctx.focus.MAX_PRESETS} 组；运行中的番茄钟会在下一阶段使用新时长"
+            )
+
+    def _save_preset_editor(self, active: int | None = None):
+        if not hasattr(self, "_preset_rows"):
+            return
+        presets = self._collect_preset_editor()
+        if active is None:
+            active = self.ctx.focus.active_preset_index()
+        self.ctx.focus.save_presets(presets, active)
+        self._refresh_preset_editor_state()
+
+    def _select_preset(self, index: int):
+        self._save_preset_editor(index)
+
+    def _add_preset(self):
+        presets = self._collect_preset_editor()
+        if len(presets) >= self.ctx.focus.MAX_PRESETS:
+            return
+        presets.append({"name": f"预设 {len(presets) + 1}", "focus": 25, "break": 5})
+        self.ctx.focus.save_presets(presets, self.ctx.focus.active_preset_index())
+        self._rebuild_preset_editor()
+        if self._preset_rows:
+            name = self._preset_rows[-1]["name"]
+            QtCore.QTimer.singleShot(0, lambda: (name.setFocus(), name.selectAll()))
+
+    def _delete_preset(self, index: int):
+        presets = self._collect_preset_editor()
+        if len(presets) <= 1:
+            return
+        active = self.ctx.focus.active_preset_index()
+        if index == active:
+            active = max(0, index - 1)
+        elif index < active:
+            active -= 1
+        presets.pop(index)
+        self.ctx.focus.save_presets(presets, active)
+        self._rebuild_preset_editor()
+
+    def _sync_active_preset_editor(self):
+        if not hasattr(self, "_preset_rows"):
+            return
+        idx = self.ctx.focus.active_preset_index()
+        if idx >= len(self._preset_rows):
+            return
+        row = self._preset_rows[idx]
+        row["focus"].value = int(cfg.get("focus.focus_min") or 25)
+        row["focus"]._update_text()
+        row["break"].value = int(cfg.get("focus.break_min") or 5)
+        row["break"]._update_text()
+
+    def _on_focus_service_changed(self, data: dict):
+        if not hasattr(self, "_preset_rows"):
+            return
+        presets = (data or {}).get("presets")
+        if not presets:
+            self._refresh_preset_editor_state()
+            return
+        sig = self._preset_signature(presets)
+        if sig != getattr(self, "_preset_sig", None):
+            self._rebuild_preset_editor()
+        else:
+            self._refresh_preset_editor_state()
+
     def _build_focus(self) -> QtWidgets.QWidget:
         box = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(box)
@@ -1547,20 +2014,39 @@ class SettingsWindow(QtWidgets.QWidget):
         btn_open_focus = self._btn("打开专注页")
         btn_open_focus.clicked.connect(lambda: (self.ctx.island.expand("focus"), self.ctx.island.raise_()))
 
-        st_focus = Stepper(int(cfg.get("focus.focus_min") or 25), 5, 90, 5, "分钟")
-        st_focus.changed.connect(lambda v: (cfg.set("focus.focus_min", v), self.ctx.focus.reload_durations()))
-        st_break = Stepper(int(cfg.get("focus.break_min") or 5), 1, 30, 1, "分钟")
-        st_break.changed.connect(lambda v: (cfg.set("focus.break_min", v), self.ctx.focus.reload_durations()))
+        st_focus = Stepper(int(cfg.get("focus.focus_min") or 25), 5, 180, 5, "分钟")
+        st_focus.changed.connect(lambda v: (
+            cfg.set("focus.focus_min", v),
+            self.ctx.focus.sync_active_preset(),
+            self.ctx.focus.reload_durations(),
+            self._sync_active_preset_editor(),
+        ))
+        st_break = Stepper(int(cfg.get("focus.break_min") or 5), 1, 60, 1, "分钟")
+        st_break.changed.connect(lambda v: (
+            cfg.set("focus.break_min", v),
+            self.ctx.focus.sync_active_preset(),
+            self.ctx.focus.reload_durations(),
+            self._sync_active_preset_editor(),
+        ))
         sw_sound = ToggleSwitch(bool(cfg.get("focus.sound", True)))
         sw_sound.toggled.connect(lambda on: cfg.set("focus.sound", on))
 
         lay.addWidget(_section_label("番茄钟"))
+        sw_f_dnd = ToggleSwitch(bool(cfg.get("focus.dnd", True)))
+        sw_f_dnd.toggled.connect(lambda on: (cfg.set("focus.dnd", on), self.ctx.focus._emit()))
+        sw_f_link = ToggleSwitch(bool(cfg.get("focus.link_todo", True)))
+        sw_f_link.toggled.connect(lambda on: (cfg.set("focus.link_todo", on), self.ctx.focus._emit()))
         lay.addWidget(_build_card([
             _setting_row("专注模式", btn_open_focus, "在灵动岛上直接开始 / 暂停番茄倒计时"),
             _setting_row("专注时长", st_focus),
             _setting_row("休息时长", st_break, "调整后从下一阶段开始生效"),
             _setting_row("阶段结束提示音", sw_sound),
+            _setting_row("专注期间自动免打扰", sw_f_dnd, "开启后专注期间只有重要的专注/健康提醒，普通消息不弹窗；专注结束自动恢复"),
+            _setting_row("待办与专注联动", sw_f_link, "可从待办直接开始专注，专注结束后标记关联待办完成"),
         ]))
+
+        lay.addWidget(_section_label("时长预设（最多 6 组）"))
+        lay.addWidget(self._build_preset_editor())
 
         sw_water = ToggleSwitch(bool(cfg.get("health.water_enabled", True)))
         sw_water.toggled.connect(lambda on: (cfg.set("health.water_enabled", on),
@@ -1778,6 +2264,132 @@ class SettingsWindow(QtWidgets.QWidget):
         return box
 
     # ---------------- 性能 ----------------
+    def _build_camera(self) -> QtWidgets.QWidget:
+        from ..services.camera_monitor import state_text, ui_app_name, STATE_IN_USE, STATE_UNAVAILABLE, STATE_UNKNOWN
+        import time as _t
+
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+        cam = getattr(self.ctx, "camera", None)
+
+        def push():
+            if cam is not None and hasattr(cam, "reapply"):
+                cam.reapply()
+
+        def make_sw(key: str, default: bool, after=None):
+            sw = ToggleSwitch(bool(cfg.get(key, default)))
+            def _on(on):
+                cfg.set(key, bool(on))
+                if after is not None:
+                    after()
+                push()
+            sw.toggled.connect(_on)
+            return sw
+
+        sw_enabled = make_sw("camera.enabled", True)
+        sw_compact = make_sw("camera.show_in_compact", True)
+        sw_notify = make_sw("camera.notify_on_start", True)
+        sw_appname = make_sw("camera.show_app_name", True)
+        lay.addWidget(_section_label("摄像头使用提醒"))
+        lay.addWidget(_build_card([
+            _setting_row("摄像头使用提醒总开关", sw_enabled, "关闭后不再提醒、收起态不显示标识，但检测状态仍继续更新"),
+            _setting_row("收起态显示摄像头活动", sw_compact, "使用期间持续显示标识，直到确认摄像头停止使用"),
+            _setting_row("开始使用时弹出通知", sw_notify, "只在开始使用时提醒一次，停止使用不重复打扰"),
+            _setting_row("显示使用摄像头的应用名", sw_appname, "仅在 Windows 系统记录可靠提供应用身份时展示，否则显示通用状态"),
+        ]))
+
+        lbl_state = QtWidgets.QLabel("")
+        lbl_state.setWordWrap(True)
+        lbl_state.setFont(ui_font(13, W.DemiBold))
+        lbl_state.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lbl_check = QtWidgets.QLabel("")
+        lbl_check.setWordWrap(True)
+        lbl_check.setFont(ui_font(11.5))
+        lbl_check.setStyleSheet(f"color:{P.text2};background:transparent")
+        lbl_cap = QtWidgets.QLabel("")
+        lbl_cap.setWordWrap(True)
+        lbl_cap.setFont(ui_font(11.5))
+        lbl_cap.setStyleSheet(f"color:{P.text3};background:transparent")
+        btn_now = self._btn("立即检测")
+
+        status_rows = [lbl_state, lbl_check, lbl_cap]
+        status_wrap = QtWidgets.QWidget()
+        status_wrap.setStyleSheet("background:transparent")
+        sl = QtWidgets.QVBoxLayout(status_wrap)
+        sl.setContentsMargins(16, 12, 16, 12)
+        sl.setSpacing(6)
+        for w in status_rows:
+            sl.addWidget(w)
+        row_now = QtWidgets.QWidget()
+        rl = QtWidgets.QHBoxLayout(row_now)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(btn_now)
+        rl.addStretch(1)
+        sl.addWidget(row_now)
+        lay.addWidget(_section_label("检测状态（与提醒开关分离）"))
+        lay.addWidget(_build_card([status_wrap]))
+
+        def refresh():
+            if cam is None:
+                d = {"state": STATE_UNAVAILABLE, "supported": False, "reason": "摄像头服务未启动", "last_check": 0}
+            elif hasattr(cam, "snapshot"):
+                d = cam.snapshot()
+            else:
+                d = {}
+            st = d.get("state")
+            show_app = bool(cfg.get("camera.show_app_name", True))
+            lbl_state.setText("当前状态：" + state_text(d, with_app=show_app))
+            if st == STATE_IN_USE:
+                lbl_state.setStyleSheet(f"color:{P.danger};background:transparent")
+            elif st == "unused":
+                lbl_state.setStyleSheet(f"color:{P.ok};background:transparent")
+            else:
+                lbl_state.setStyleSheet(f"color:{P.warn};background:transparent")
+            lc = d.get("last_check") or 0
+            last_txt = _t.strftime("%H:%M:%S", _t.localtime(lc)) if lc else "—"
+            wm = d.get("watch_mode") or "未启动"
+            run_txt = "监控中" if (cam is not None and d.get("supported")) else "未运行"
+            line = f"最近检测：{last_txt} · 更新方式：{wm} · {run_txt}"
+            if d.get("last_change"):
+                line += " · 最近变化：" + _t.strftime("%H:%M:%S", _t.localtime(d.get("last_change")))
+            if not bool(cfg.get("camera.enabled", True)):
+                line += " · 提醒开关已关闭（检测仍继续）"
+            lbl_check.setText(line)
+            if not d.get("supported"):
+                lbl_cap.setText(
+                    "检测能力限制：当前 Windows 环境未提供可读取的摄像头使用记录（ConsentStore\\webcam），"
+                    "无法可靠检测摄像头开关；状态会明确显示为“检测不可用”，不会伪造成“未使用”。")
+            else:
+                lbl_cap.setText(
+                    "检测方式：只读 Windows 摄像头隐私记录（LastUsedTimeStart / Stop），不打开摄像头、不采集或保存画面、不录制、不上传。"
+                    "兼容性：Windows 11 / 较新的 Windows 10 提供该记录；USB 与内置摄像头均由系统统一记录。"
+                    "应用身份来自系统记录（打包应用为包标识，非打包应用为 exe 名称）；无法可靠获取时只显示通用文案。"
+                    "若注册表变更通知不可用会退回每 1.5 秒轻量轮询。")
+
+        def do_now():
+            if cam is not None and hasattr(cam, "refresh_now"):
+                cam.refresh_now()
+            refresh()
+
+        btn_now.clicked.connect(do_now)
+        if cam is not None and hasattr(cam, "changed"):
+            cam.changed.connect(lambda *_: refresh())
+        refresh()
+
+        timer = QtCore.QTimer(box)
+        timer.timeout.connect(lambda: refresh() if box.isVisible() else None)
+        timer.start(1500)
+
+        tip = QtWidgets.QLabel("隐私说明：提醒只基于系统使用记录做本地展示；关闭总开关不会停止检测状态更新。")
+        tip.setWordWrap(True)
+        tip.setFont(ui_font(11.5))
+        tip.setStyleSheet(f"color:{P.text3};background:transparent;padding:2px 4px")
+        lay.addWidget(tip)
+        lay.addStretch(1)
+        return box
+
     def _build_perf(self) -> QtWidgets.QWidget:
         from .pages import perf as perf_page
 
@@ -1894,12 +2506,74 @@ class SettingsWindow(QtWidgets.QWidget):
         sw_code = ToggleSwitch(bool(cfg.get("mail.auto_copy_code", True)))
         sw_code.toggled.connect(lambda on: cfg.set("mail.auto_copy_code", on))
 
+        sw_dnd = ToggleSwitch(bool(cfg.get("notify.dnd", False)))
+        sw_dnd.toggled.connect(lambda on: cfg.set("notify.dnd", on))
+        sw_merge = ToggleSwitch(bool(cfg.get("notify.merge", True)))
+        sw_merge.toggled.connect(lambda on: cfg.set("notify.merge", on))
+        dnd_time_w = QtWidgets.QWidget()
+        dtl = QtWidgets.QHBoxLayout(dnd_time_w)
+        dtl.setContentsMargins(0, 0, 0, 0)
+        dtl.setSpacing(6)
+        ed_dnd_s = self._line_input(str(cfg.get("notify.dnd_start", "") or ""), "如 23:00", width=76)
+        ed_dnd_e = self._line_input(str(cfg.get("notify.dnd_end", "") or ""), "如 07:00", width=76)
+        ed_dnd_s.editingFinished.connect(lambda: cfg.set("notify.dnd_start", ed_dnd_s.text().strip()))
+        ed_dnd_e.editingFinished.connect(lambda: cfg.set("notify.dnd_end", ed_dnd_e.text().strip()))
+        dtl.addWidget(ed_dnd_s)
+        dtl.addWidget(QtWidgets.QLabel("至"))
+        dtl.addWidget(ed_dnd_e)
+        dtl.addWidget(QtWidgets.QLabel("（留空=不启用定时免打扰）"))
+
+        notify = getattr(self.ctx, "notify", None)
+        mute_wraps = []
+        for app_key, app_name in (("qq", "QQ"), ("wechat", "微信"), ("mail", "邮件")):
+            sw_m = ToggleSwitch(bool(notify.is_muted(app_key)) if notify is not None and hasattr(notify, "is_muted") else False)
+            def _toggle_mute(on, k=app_key):
+                if notify is not None and hasattr(notify, "set_muted"):
+                    notify.set_muted(k, bool(on))
+            sw_m.toggled.connect(_toggle_mute)
+            mute_wraps.append((app_name, sw_m))
+        lbl_hist = QtWidgets.QLabel("")
+        lbl_hist.setFont(ui_font(12))
+        lbl_hist.setStyleSheet(f"color:{P.text2};background:transparent")
+        btn_clear_hist = self._btn("清理通知历史")
+        hist_wrap = QtWidgets.QWidget()
+        hwl = QtWidgets.QHBoxLayout(hist_wrap)
+        hwl.setContentsMargins(0, 0, 0, 0)
+        hwl.setSpacing(8)
+        hwl.addWidget(lbl_hist)
+        hwl.addWidget(btn_clear_hist)
+        hwl.addStretch(1)
+
+        def _refresh_hist():
+            n = len(getattr(notify, "history", []) or []) if notify is not None else 0
+            lbl_hist.setText(f"已记录 {n} 条（同一事件按来源应用 + 事件标识 + 时间窗口去重）")
+
+        def _clear_hist():
+            if notify is not None and hasattr(notify, "clear_history"):
+                notify.clear_history()
+                _refresh_hist()
+
+        btn_clear_hist.clicked.connect(_clear_hist)
+        if notify is not None and hasattr(notify, "history_changed"):
+            notify.history_changed.connect(lambda *_: _refresh_hist())
+        _refresh_hist()
+
         lay.addWidget(_section_label("消息与邮件快捷打开路径"))
         lay.addWidget(_build_card([
             _setting_row("QQ 程序路径", path_picker("notify.open.qq", "C:/.../QQ.exe")),
             _setting_row("微信程序路径", path_picker("notify.open.wechat", "C:/.../Weixin.exe")),
             _setting_row("邮件客户端路径", path_picker("notify.open.mail", "C:/.../thunderbird.exe")),
             _setting_row("IMAP 邮件检查间隔", st_mail),
+        ]))
+        lay.addWidget(_section_label("通知反馈与免打扰"))
+        lay.addWidget(_build_card([
+            _setting_row("免打扰", sw_dnd, "开启后仅记录历史和角标，不弹窗、不闪任务栏；点击通知仍可打开应用"),
+            _setting_row("定时免打扰", dnd_time_w, "支持跨午夜（如 23:00 至 07:00）"),
+            _setting_row("自动合并同来源通知", sw_merge, "同一应用同一事件在时间窗内合并计数，不同应用不会误合并"),
+            _setting_row("QQ 通知静音", mute_wraps[0][1], "仍可在灵动岛历史里查看，但不会弹出提醒"),
+            _setting_row("微信通知静音", mute_wraps[1][1]),
+            _setting_row("邮件通知静音", mute_wraps[2][1]),
+            _setting_row("通知历史", hist_wrap, "可一键清空已聚合的通知记录与计数"),
         ]))
         lay.addWidget(_section_label("邮箱验证码"))
         lay.addWidget(_build_card([
@@ -2398,6 +3072,69 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(_section_label("自定义 API 供应商（在灵动岛用量页独立显示）"))
         lay.addWidget(_build_card([_setting_row("新增供应商", btn_add, "支持 GPT、Gemini、千问及任意 OpenAI 兼容中转站")]))
         lay.addWidget(prov_box)
+        return box
+
+    # ---------------- 功能状态诊断 ----------------
+    def _build_diagnostics(self) -> QtWidgets.QWidget:
+        from ..core import diagnostics as diag
+
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        view = QtWidgets.QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setMinimumHeight(360)
+        view.setFont(QtGui.QFont("Consolas", 10) if os.name == "nt" else QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.SystemFont.FixedFont))
+        view.setStyleSheet(
+            f"QPlainTextEdit{{background:{P.card};border:1px solid {P.border};border-radius:10px;"
+            f"color:{P.text1};padding:10px}}")
+        lbl_time = QtWidgets.QLabel("")
+        lbl_time.setFont(ui_font(11.5))
+        lbl_time.setStyleSheet(f"color:{P.text3};background:transparent")
+        btn_refresh = self._btn("刷新诊断")
+        btn_copy = self._btn("复制诊断信息", primary=True)
+
+        state = {"text": ""}
+
+        def refresh():
+            rows = diag.collect(self.ctx)
+            txt = diag.format_report(rows)
+            state["text"] = txt
+            view.setPlainText(txt)
+            import time as _t
+            lbl_time.setText("最近刷新：" + _t.strftime("%H:%M:%S") + " · 诊断只读，不修改任何配置")
+            return rows
+
+        def copy_report():
+            if not state["text"]:
+                refresh()
+            QtWidgets.QApplication.clipboard().setText(state["text"])
+            btn_copy.setText("已复制")
+            QtCore.QTimer.singleShot(1400, lambda: btn_copy.setText("复制诊断信息") if btn_copy is not None else None)
+
+        btn_refresh.clicked.connect(refresh)
+        btn_copy.clicked.connect(copy_report)
+        self._diag_view = view
+        self.refresh_diagnostics = refresh
+
+        act = QtWidgets.QWidget()
+        al = QtWidgets.QHBoxLayout(act)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(8)
+        al.addWidget(btn_refresh)
+        al.addWidget(btn_copy)
+        al.addWidget(lbl_time)
+        al.addStretch(1)
+
+        lay.addWidget(_build_card([_setting_row(
+            "运行状态总览", act,
+            "检查灵动岛、Dock、后台服务、实时字幕模型、网络与翻译、天气、无线扫描、数据文件和线程。"
+            "诊断信息不会包含 API Key、账号密码或邮件验证码。")]))
+        lay.addWidget(view)
+        refresh()
         return box
 
     # ---------------- 关于与更新 ----------------

@@ -74,6 +74,7 @@ class G:
     UNPIN = "\uE77A"
     CLOSE = "\uE711"
     REFRESH = "\uE72C"
+    CAMERA = "\uE722"
     POWER = "\uE7E8"
     SPEED = "\uEC4A"
     BOLT = "\uE945"

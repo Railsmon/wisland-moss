@@ -272,6 +272,9 @@ class WeatherService(QtCore.QObject):
         if not query:
             self.city_added.emit(False, "请输入城市名")
             return
+        if query.casefold() in {str(c.get("name") or "").strip().casefold() for c in self.cities()}:
+            self.city_added.emit(False, f"已经在列表里了：{query}")
+            return
 
         def geo():
             if not key:
@@ -316,6 +319,8 @@ class WeatherService(QtCore.QObject):
             return
         key = str(cfg.get("weather.api_key") or "").strip()      # 空 = 用 Open-Meteo
         self._busy = True
+        from ..core import netstate
+        netstate.mark("weather", netstate.LOADING, detail=str(cfg.get("weather.city") or ""))
         run_bg(self._fetch_all, key, self.cities(), on_done=self._done, on_error=self._fail)
 
     def _params(self, key: str, c: dict) -> dict:
@@ -327,14 +332,95 @@ class WeatherService(QtCore.QObject):
         return p
 
     def _geocode(self, name: str) -> dict | None:
-        """Open-Meteo 地理编码（支持中文城市名）-> {lat, lon, country} 或 None。"""
-        r = _net.get(OM_GEO, params={"name": name, "count": 1, "language": "zh", "format": "json"}, timeout=20.0)
-        r.raise_for_status()
-        res = (r.json().get("results") or [])
-        if not res:
+        """地理编码 -> {lat, lon, country} 或 None。
+
+        Open-Meteo 的 GeoNames 中文库只收录了部分县的「市」级名称：
+        例如搜「长沙」「九江」「青岛」只会返回外省同名小村，搜「北京市」「广州市」
+        反而 0 结果。这里同时尝试「原名 / 补市 / 去市」多个写法，按人口与行政级别
+        选出真正的城市；仍找不到时回退到 Photon（OSM），它对中文市县覆盖更全。
+        """
+        name = (name or "").strip()
+        if not name:
             return None
-        g = res[0]
-        return {"lat": g["latitude"], "lon": g["longitude"], "country": g.get("country_code", "")}
+        has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in name)
+        variants = [name]
+        if has_cjk:
+            if name.endswith("市") and len(name) > 2:
+                variants.append(name[:-1])
+            elif not name.endswith(("市", "县", "区", "镇")):
+                variants.append(name + "市")
+
+        def om_rank(g: dict) -> tuple:
+            pop = g.get("population") or 0
+            code = str(g.get("feature_code") or "")
+            cr = {"PPLC": 5, "PPLA": 4, "PPLA2": 3, "PPLA3": 2, "PPLA4": 1}.get(code, 0)
+            return (pop, cr)
+
+        def is_strong(g: dict | None) -> bool:
+            if not g:
+                return False
+            pop = g.get("population") or 0
+            code = str(g.get("feature_code") or "")
+            return pop >= 500_000 or code in ("PPLC", "PPLA")
+
+        best: dict | None = None
+        last_err: Exception | None = None
+        for v in variants:
+            try:
+                r = _net.get(OM_GEO, params={"name": v, "count": 10, "language": "zh", "format": "json"},
+                             timeout=8.0)
+                r.raise_for_status()
+                res = (r.json().get("results") or [])
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                break
+            for g in res:
+                if g.get("latitude") is None or g.get("longitude") is None:
+                    continue
+                if best is None or om_rank(g) > om_rank(best):
+                    best = g
+            if is_strong(best):
+                break
+
+        if is_strong(best):
+            return {"lat": round(float(best["latitude"]), 4), "lon": round(float(best["longitude"]), 4),
+                    "country": best.get("country_code", "")}
+
+        # Photon 兜底：优先 place=city/town，其次县/区；避免选中同名火车站、学校等 POI
+        for v in variants:
+            try:
+                r = _net.get("https://photon.komoot.io/api/", params={"q": v, "limit": 10}, timeout=8.0)
+                r.raise_for_status()
+                feats = r.json().get("features") or []
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                continue
+            cands = []
+            for f in feats:
+                p = f.get("properties") or {}
+                coords = (f.get("geometry") or {}).get("coordinates") or []
+                if len(coords) < 2 or p.get("osm_key") != "place":
+                    continue
+                val = str(p.get("osm_value") or "")
+                vr = {"municipality": 6, "city": 5, "town": 4, "county": 3, "district": 2, "state": 1}.get(val, 0)
+                if vr <= 0:
+                    continue
+                exact = 1 if p.get("name") in (name, name + "市", name.rstrip("市")) else 0
+                cands.append(((exact, vr), f, p, coords))
+            if cands:
+                cands.sort(key=lambda x: x[0], reverse=True)
+                _, f, p, coords = cands[0]
+                return {"lat": round(float(coords[1]), 4), "lon": round(float(coords[0]), 4),
+                        "country": p.get("countrycode") or p.get("country") or ""}
+
+        if best is not None:
+            return {"lat": round(float(best["latitude"]), 4), "lon": round(float(best["longitude"]), 4),
+                    "country": best.get("country_code", "")}
+        if last_err is not None and not isinstance(last_err, (ValueError, KeyError)):
+            # 如果两个服务的网络都失败，把错误抛出去，让上层显示“查询失败/无法连接”
+            if isinstance(last_err, _net.TransportError) or isinstance(last_err, _net.HTTPStatusError):
+                raise last_err
+        return None
 
     def _fetch_open_meteo(self, c: dict) -> dict:
         lat, lon = c.get("lat"), c.get("lon")
@@ -405,6 +491,19 @@ class WeatherService(QtCore.QObject):
             else:
                 merged.append(d)
         self.cities_data = merged
+        from ..core import netstate
+        ok = [d for d in merged if d.get("ok")]
+        bad = [d for d in merged if not d.get("ok")]
+        if ok and not bad:
+            netstate.mark("weather", netstate.OK, detail=ok[0].get("name") or "")
+        elif bad and not any(d.get("temp") is not None for d in merged if not d.get("ok")):
+            err = bad[0].get("error") or "天气请求失败"
+            netstate.mark("weather", netstate.classify(err), err)
+        elif bad:
+            # 有旧数据可用：标记为数据过期，而不是变空或把旧数据当成功
+            netstate.mark("weather", netstate.STALE, bad[0].get("error") or "部分城市更新失败")
+        elif not merged:
+            netstate.mark("weather", netstate.CONFIG, "未添加天气城市")
         self._publish()
         if self._again:
             self._again = False
@@ -420,7 +519,10 @@ class WeatherService(QtCore.QObject):
     def _fail(self, e: Exception):
         self._busy = False
         d = dict(self.last) if self.last.get("ok") else {}
-        d.update({"ok": False, "error": self._friendly(e)})
+        msg = self._friendly(e)
+        d.update({"ok": False, "error": msg})
+        from ..core import netstate
+        netstate.mark("weather", netstate.classify(e, config_hint="API Key"), msg)
         self._emit_first(d)
 
     @staticmethod

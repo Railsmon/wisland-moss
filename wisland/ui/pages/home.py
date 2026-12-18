@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""主页（正在播放 + 快捷操作 + 自定义启动器）与消息页（QQ / 微信 / 邮件提醒）。"""
+"""主页（媒体卡 + 小形象 + 快捷操作，0.5.4 恢复旧版简洁布局并去掉固定入口）与消息页。"""
 from __future__ import annotations
 
 import os
@@ -386,69 +386,96 @@ class LaunchIcon(Hoverable):
 
 
 class PetWidget(QtWidgets.QWidget):
-    """主页中间的大号小形象：眼睛跟随光标，鼠标靠近时开心。"""
+    """主页中间的大号小形象：保留旧版表情与交互，仅在眨眼/弹簧/粒子时运行动画定时器。"""
     def __init__(self, parent=None, scale: float = 2.3):
         super().__init__(parent)
         from ..compact import PetFace
         self.face = PetFace()
         self.scale = scale
         self.setMinimumWidth(round(64 * scale))
-        self._t = QtCore.QTimer(self, interval=16, timeout=self.update)
-        self._t.setTimerType(Qt.TimerType.PreciseTimer)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+        self._pressing = False
+        # 只在眨眼 / 弹簧 / 粒子动画进行时运行定时器，静止时不空转 CPU
+        self._t = QtCore.QTimer(self, interval=33, timeout=self._tick)
+        self._wake = QtCore.QTimer(self, singleShot=True, timeout=self._on_wake)
         theme.changed.connect(self.update)
 
+    def _needs_anim(self) -> bool:
+        face = self.face
+        now = time.monotonic()
+        if now >= face.blink_at:
+            return True
+        for sp in (face.ex, face.ey, face.lh, face.rh, face.tired, face.wide,
+                   face.morph, face.blush, face.jump, face.squish):
+            if not sp.rest:
+                return True
+        return bool(face._fx)
+
+    def _kick(self):
+        if self.isVisible() and not self._t.isActive():
+            self._t.start()
+        self.update()
+
+    def _tick(self):
+        self.update()
+        if not self._needs_anim():
+            self._t.stop()
+            delay = max(0.05, min(8.0, self.face.blink_at - time.monotonic()))
+            self._wake.start(max(40, int(delay * 1000)))
+
+    def _on_wake(self):
+        self._kick()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._pressing = True
+            c = QtCore.QRectF(self.rect()).center()
+            self.face.poke((e.position().x() - c.x()) / max(1.0, self.scale))
+            self.face.set_pressed(True)
+            self._kick()
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self._pressing:
+            self._pressing = False
+            self.face.set_pressed(False)
+            self._kick()
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def mouseMoveEvent(self, e):
+        self._kick()
+        super().mouseMoveEvent(e)
+
+    def enterEvent(self, e):
+        self._kick()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._kick()
+        super().leaveEvent(e)
+
     def showEvent(self, e):
-        self._t.start()
+        super().showEvent(e)
+        self._kick()
 
     def hideEvent(self, e):
+        super().hideEvent(e)
         self._t.stop()
+        self._wake.stop()
 
     def paintEvent(self, e):
         p = painter(self)
         c = QtCore.QRectF(self.rect()).center()
         gc = QtCore.QPointF(self.mapToGlobal(c.toPoint()))
         look = QtCore.QPointF(QtGui.QCursor.pos()) - gc
-        near = self.rect().adjusted(-24, -24, 24, 24).contains(self.mapFromGlobal(QtGui.QCursor.pos()))
+        near = (self._pressing
+                or self.rect().adjusted(-24, -24, 24, 24).contains(self.mapFromGlobal(QtGui.QCursor.pos())))
         self.face.paint(p, c.x(), c.y() - 4, self.scale, 1.0, look, near)
-
-
-class LaunchStrip(QtWidgets.QScrollArea):
-    """启动器横条：应用多到放不下时，滚轮横向平滑滚动（不显示滚动条）。"""
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setWidgetResizable(True)
-        self.setFixedHeight(46)
-        self.viewport().setAutoFillBackground(False)
-        self.setStyleSheet("QScrollArea{background:transparent;border:none}")
-        self.viewport().setStyleSheet("background:transparent")
-        self.inner = QtWidgets.QWidget()
-        self.inner.setObjectName("stripInner")
-        self.inner.setStyleSheet("#stripInner{background:transparent}")
-        self.setWidget(self.inner)
-        self.inner.setAutoFillBackground(False)
-        self.row = QtWidgets.QHBoxLayout(self.inner)
-        self.row.setContentsMargins(0, 0, 0, 0)
-        self.row.setSpacing(2)
-        self._anim = QtCore.QPropertyAnimation(self.horizontalScrollBar(), b"value", self)
-        self._anim.setDuration(220)
-        self._anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
-
-    def wheelEvent(self, e):
-        bar = self.horizontalScrollBar()
-        if bar.maximum() <= 0:
-            e.ignore()
-            return
-        d = e.angleDelta().y() or e.angleDelta().x()
-        start = self._anim.endValue() if self._anim.state() == QtCore.QAbstractAnimation.State.Running else bar.value()
-        target = max(0, min(bar.maximum(), int(start) - d))
-        self._anim.stop()
-        self._anim.setStartValue(bar.value())
-        self._anim.setEndValue(target)
-        self._anim.start()
-        e.accept()
 
 
 class HomePage(Page):
@@ -462,11 +489,11 @@ class HomePage(Page):
         self.a_pt = Action(G.POINTER, "可穿透")
         self.a_mute = Action(G.VOLUME, "静音")
         self.a_live = Action(G.LIVE, "实时字幕")
-        self.a_mute.clicked.connect(lambda: ctx.audio.toggle_mute())
+        self.a_mute.clicked.connect(lambda: ctx.audio.set_muted(not ctx.audio.muted()))
         self.a_live.clicked.connect(self._toggle_live)
-        ctx.live.running_changed.connect(lambda on: self.a_live.set_on(on, None, "聆听中" if on else "实时字幕"))
         grid = QtWidgets.QGridLayout()
-        grid.setSpacing(8)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(7)
         grid.addWidget(self.a_pin, 0, 0)
         grid.addWidget(self.a_pt, 0, 1)
         grid.addWidget(self.a_mute, 1, 0)
@@ -475,22 +502,28 @@ class HomePage(Page):
         gw.setLayout(grid)
         gw.setFixedWidth(150)
         self.pet = PetWidget()
-        # 播放卡贴左、四个按钮贴右，各自收窄；中间整块留给小形象（快速启动已独立成页）
-        self.media.setFixedWidth(200)
-        lay = hbox(self.media, (self.pet, 1), gw, spacing=12)
+        mid = QtWidgets.QWidget()
+        mid.setLayout(vbox((self.pet, 1), spacing=0, margins=(0, 0, 0, 0)))
+        lay = hbox(self.media, (mid, 1), gw, spacing=12)
+        lay.setContentsMargins(0, 0, 10, 0)
         self.setLayout(lay)
 
+    def on_show(self):
+        super().on_show()
+
     def _toggle_live(self):
-        self.ctx.live.toggle()
-        if self.ctx.live.running and self.island:
-            trans = self.ctx.pages["trans"]
-            if hasattr(trans, "ensure"):
-                trans = trans.ensure()
-            trans.show_live()
-            self.island.show_page("trans")
+        if self.ctx.live.running:
+            self.ctx.live.stop()
+        else:
+            self.ctx.live.start()
 
     def set_muted(self, muted: bool):
-        self.a_mute.set_on(muted, G.MUTE if muted else G.VOLUME, "已静音" if muted else "静音")
+        self.a_mute.set_on(bool(muted), G.VOLUME_OFF if muted else G.VOLUME,
+                           "开启声音" if muted else "静音")
+
+    def set_camera(self, d: dict):
+        """摄像头提示只显示在收起态灵动岛状态行，主页保持原来的小形象布局不额外加字。"""
+        return
 
 
 def cfg_path():

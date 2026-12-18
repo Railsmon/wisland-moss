@@ -22,6 +22,7 @@ DEFAULTS: dict = {
         "screen": 0,
         "screen_name": "",          # 拖动后记住显示器名称；兼容旧配置的序号
         "hidden_pages": [],         # 隐藏的导航页；关闭股票页也会停止行情和提醒
+        "home_pins": [],   # 兼容保留的旧键：0.5.4 起不再使用，读取时安全忽略，不迁移不报错
         "theme": "auto",            # auto / light / dark
         "hide_fullscreen": False,      # True = 前台全屏（游戏/视频）时隐藏灵动岛
         "hover_expand_ms": 120,
@@ -40,6 +41,12 @@ DEFAULTS: dict = {
         "compact_view": "clock",    # 收起态视图：clock / pet / music（滚轮切换）
         "edge_strip": False,        # 收起时仅显示沿吸附边的 4 像素细条
         "auto_cycle_s": 30,         # 时间天气与小形象自动轮换的间隔（秒），0 = 不轮换
+        "compact_auto_cycle": True, # 收起态是否自动轮播（关掉后固定显示默认展示内容）
+        "compact_cycle_items": ["clock", "pet"],   # 允许轮播的收起态内容
+        "compact_default_view": "clock",           # 默认展示：clock 常驻信息 / pet 小形象 / music 媒体
+        "compact_priority": ["notification", "camera", "subtitle", "media", "focus", "idle"],  # 收起态内容优先级
+        "compact_notice_override": True,           # 重要通知是否允许临时覆盖当前收起态内容
+        "compact_restore": "previous",             # 临时通知结束后：previous 恢复之前内容 / default 回到默认内容
         "always_show_pet": False,   # 收起态总是显示小形象（表情）
         "always_show_info": False,  # 收起态总是显示时间/天气等信息
         "passthrough": False,       # 可穿透：鼠标穿过灵动岛，只响应右键（不影响展开 / 收起）
@@ -75,7 +82,20 @@ DEFAULTS: dict = {
         "netease_log": True,         # 读取网易云本地日志获得播放状态与进度（网易云默认不接入系统媒体控件）
         "priority": ["cloudmusic", "bilibili", "chrome", "zen", "msedge", "firefox"],
     },
+    "camera": {
+        "enabled": True,             # 摄像头使用提醒总开关（关闭仍会继续更新检测状态）
+        "show_in_compact": True,     # 收起态持续显示摄像头活动标识
+        "notify_on_start": True,     # 开始使用时弹出一次通知
+        "show_app_name": True,       # 系统可靠提供应用身份时显示应用名
+    },
     "notify": {
+        "dnd": False,               # 免打扰：只记录不弹出提醒
+        "dnd_start": "",            # 可选：定时免打扰开始（如 22:30），留空表示全天由 dnd 控制
+        "dnd_end": "",
+        "muted_apps": [],           # 不弹提醒的应用 kind，如 ["qq", "mail"]
+        "merge": True,              # 同一应用同一会话的连续消息合并计数
+        "merge_window_s": 4.0,
+        "dedupe_window_s": 8.0,     # 跨渠道（toast/flash/文件）同一事件去重窗口
         # wpndatabase 中的 NotificationHandler.PrimaryId 前缀 -> 显示名 / 类型
         "toast_apps": {
             "QQ": {"name": "QQ", "kind": "qq"},
@@ -126,6 +146,12 @@ DEFAULTS: dict = {
         "cities": [],          # [{"name": "上海", "lat": 31.23, "lon": 121.47}]，第一个显示在收起态
     },
     "brightness": {"twinkle": ""},   # 留空 = 直接用 DDC/CI / WMI（便携版 Twinkle 每次调用都会弹"安装中"）
+    "ui": {
+        "onboarded": False,         # 首次启动轻量向导是否已完成/跳过
+        "settings_pos": None,
+        "settings_theme": "follow",
+        "settings_category": "all",
+    },
     "clash": {
         "config_dir": "%APPDATA%/io.github.clash-verge-rev.clash-verge-rev",
         "proxy_port": 7897,
@@ -192,6 +218,16 @@ DEFAULTS: dict = {
         "focus_min": 25,
         "break_min": 5,
         "sound": True,
+        "dnd": True,                # 专注期间开启通知免打扰
+        "link_todo": True,          # 允许从待办直接开始专注 / 结束标记关联待办
+        "active_preset": 0,
+        # 最多 6 组；每组是一组“专注时长 / 休息时长”，名称仅用于切换和识别
+        "presets": [
+            {"name": "标准番茄", "focus": 25, "break": 5},
+            {"name": "深度工作", "focus": 50, "break": 10},
+            {"name": "短休息", "focus": 15, "break": 3},
+            {"name": "长专注", "focus": 45, "break": 15},
+        ],
     },
     "health": {
         "water_enabled": True,
@@ -263,14 +299,35 @@ class Config(QtCore.QObject):
 
     def load(self):
         user = {}
-        if CONFIG_PATH.exists():
+        existed = CONFIG_PATH.exists()
+        if existed:
             try:
                 user = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if not isinstance(user, dict):
+                    user = {}
             except Exception as e:  # noqa: BLE001
                 print("config.json 解析失败，使用默认值：", e)
+        user_ui = user.get("ui") if isinstance(user, dict) and isinstance(user.get("ui"), dict) else {}
+        migrated = existed and "onboarded" not in user_ui
         with self._lock:
             self.data = _merge(DEFAULTS, user)
-        if not CONFIG_PATH.exists():
+            # 兼容升级：老用户已有配置但没有 ui.onboarded 时视为已完成引导，不强制重新配置；
+            # 只有真正没有配置文件的新安装才进入首次向导。必须在合并默认值前判断，否则默认 False 会掩盖旧配置。
+            ui = self.data.setdefault("ui", {})
+            if not isinstance(ui, dict):
+                ui = {}
+                self.data["ui"] = ui
+            if migrated:
+                ui["onboarded"] = True
+            elif not existed:
+                ui["onboarded"] = False
+            # 旧版收起态视图与新增默认展示项同步（仅在旧配置缺少新键时）
+            isl = self.data.setdefault("island", {})
+            if isinstance(isl, dict):
+                isl.setdefault("compact_default_view", isl.get("compact_view", "clock"))
+                isl.setdefault("compact_auto_cycle", bool(int(isl.get("auto_cycle_s", 30) or 0) > 0))
+                isl.setdefault("compact_cycle_items", ["clock", "pet"])
+        if not existed or migrated:
             self.save()
 
     def save(self):

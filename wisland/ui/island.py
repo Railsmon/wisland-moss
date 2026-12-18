@@ -225,6 +225,102 @@ class _BlankDoubleClick(QtCore.QObject):
         return False
 
 
+class _ContentLongDrag(QtCore.QObject):
+    """展开时在任意页面内容区域（非按钮 / 输入框 / 可拖控件）长按，也可以拖动整个灵动岛。
+    导航栏空白处由 NavBar 自己处理；这里只接管页面正文里的非交互区域。"""
+
+    HOLD_MS = 420
+    MOVE_TOL = 8
+
+    def __init__(self, island):
+        super().__init__(island)
+        self.island = island
+        self._obj: QtWidgets.QWidget | None = None
+        self._press = QtCore.QPointF()
+        self._fired = False
+        self._t = QtCore.QTimer(self, singleShot=True, interval=self.HOLD_MS, timeout=self._fire)
+
+    def _cancel(self):
+        self._t.stop()
+        self._obj = None
+        self._fired = False
+
+    @staticmethod
+    def _blocked(w: QtWidgets.QWidget, content: QtWidgets.QWidget) -> bool:
+        """交互控件不参与长按拖动：按钮 / 滑条 / 输入框 / 自绘可点击行 / 滚动条等。"""
+        from .nav import NavBar
+        from .widgets import Hoverable, Label, Slider, Switch, Segmented, LineEdit, TextEdit
+        cur = w
+        while cur is not None:
+            if isinstance(cur, NavBar):
+                return True
+            if isinstance(cur, (Hoverable, Slider, Switch, Segmented, LineEdit, TextEdit)):
+                return True
+            if isinstance(cur, (QtWidgets.QAbstractButton, QtWidgets.QLineEdit, QtWidgets.QTextEdit,
+                                QtWidgets.QPlainTextEdit, QtWidgets.QAbstractSlider, QtWidgets.QScrollBar,
+                                QtWidgets.QComboBox, QtWidgets.QAbstractSpinBox,
+                                QtWidgets.QAbstractItemView, QtWidgets.QTabBar)):
+                return True
+            cls = type(cur)
+            if (not isinstance(cur, Label) and cls.__module__.startswith("wisland.")
+                    and ("mousePressEvent" in cls.__dict__ or "mouseReleaseEvent" in cls.__dict__)):
+                return True     # 日历格子 / 自绘拖拽行等；纯文字 Label 仍允许长按
+            if cur is content:
+                break
+            cur = cur.parentWidget()
+        return False
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t == QtCore.QEvent.Type.MouseButtonPress:
+            if ev.button() != Qt.MouseButton.LeftButton:
+                return False
+            isl = self.island
+            if not (isinstance(obj, QtWidgets.QWidget) and isl.expanded and isl.mode == "anchored"
+                    and isl.content.isVisible() and obj.window() is isl):
+                return False
+            if not (obj is isl.content or isl.content.isAncestorOf(obj)):
+                return False
+            if self._blocked(obj, isl.content):
+                return False
+            self._obj = obj
+            self._press = QtCore.QPointF(ev.globalPosition())
+            self._fired = False
+            self._t.start()
+            return False
+        if t == QtCore.QEvent.Type.MouseMove:
+            if self._obj is not None and not self._fired:
+                if (QtCore.QPointF(ev.globalPosition()) - self._press).manhattanLength() > self.MOVE_TOL:
+                    self._cancel()
+            return False
+        if t == QtCore.QEvent.Type.MouseButtonRelease and ev.button() == Qt.MouseButton.LeftButton:
+            if self._obj is not None:
+                fired = self._fired
+                self._cancel()
+                if fired:
+                    return True          # 已经进入拖动了，别再让原控件收到一次点击
+            return False
+        return False
+
+    def _fire(self):
+        if self._obj is None or self._fired:
+            return
+        isl = self.island
+        if not (isl.expanded and isl.mode == "anchored" and isl.content.isVisible()):
+            self._cancel()
+            return
+        if not (user32.GetAsyncKeyState(0x01) & 0x8000):
+            self._cancel()
+            return
+        cur = QtGui.QCursor.pos()
+        origin = isl.content.mapToGlobal(QtCore.QPoint(0, 0))
+        if not QtCore.QRect(origin, isl.content.size()).contains(cur):
+            self._cancel()
+            return
+        self._fired = True
+        isl.begin_drag(cur)
+
+
 class Island(QtWidgets.QWidget):
     expanded_changed = QtCore.Signal(bool)
     hotkey = QtCore.Signal(str)
@@ -372,11 +468,17 @@ class Island(QtWidgets.QWidget):
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.setInterval(16)
         self.timer.timeout.connect(self._tick)
-        self.poll = QtCore.QTimer(self, interval=25, timeout=self._poll_hover)
+        # 收起静止时停掉帧定时器，只在眨眼 / 整秒刷新时单次唤醒，避免 24fps 空转
+        self._wake_timer = QtCore.QTimer(self)
+        self._wake_timer.setSingleShot(True)
+        self._wake_timer.timeout.connect(self._on_idle_wake)
+        self.poll = QtCore.QTimer(self, interval=80, timeout=self._poll_hover)
         self.lp_timer = QtCore.QTimer(self, singleShot=True, interval=420, timeout=self._long_press)
         self._click_timer = QtCore.QTimer(self, singleShot=True, timeout=self._single_click)
         self._dbl_filter = _BlankDoubleClick(self)
         QtWidgets.QApplication.instance().installEventFilter(self._dbl_filter)
+        self._content_drag = _ContentLongDrag(self)
+        QtWidgets.QApplication.instance().installEventFilter(self._content_drag)
         self.backdrop.ready.connect(self._on_backdrop)
         theme.changed.connect(self._on_theme_changed)
 
@@ -551,6 +653,8 @@ class Island(QtWidgets.QWidget):
                     self.sh.x *= 1.0 + 0.075 * hv
             self.hover_anim.snap(0.0)
             self._hover_on = False
+            self._hover_since = None
+            self._out_since = None
             self.expanded = True
             self.compact_a.to(0, 280, 1.0)
             self.poke.snap(0.0)                       # 展开时清掉按压形变
@@ -575,6 +679,9 @@ class Island(QtWidgets.QWidget):
         self._navtip_t.stop()
         self._navtip_label = ""
         self.expanded = False
+        self._hover_since = None
+        self._out_since = None
+        self._press = None
         self.content_a.snap(0)
         self.content.hide()                   # 立即隐藏内容，玻璃形状再缓冲收回胶囊
         self.veil.hide()
@@ -591,8 +698,6 @@ class Island(QtWidgets.QWidget):
         self.compact_a.to(1, 240, 1.0)
         self.expanded_changed.emit(False)
         self._kick()
-        from ..core.mem import trim_working_set
-        QtCore.QTimer.singleShot(500, lambda: None if self.expanded else trim_working_set())
 
     def toggle(self, page: str | None = None):
         if page and page not in self.nav.keys():
@@ -637,6 +742,20 @@ class Island(QtWidgets.QWidget):
         self.nav.set_items(items, current)
         self.show_page(current)
 
+    def interaction_state(self) -> str:
+        """统一窗口状态：退出中 / 全屏隐藏 / 拖动中 / 鼠标穿透 / 展开 / 收起。"""
+        if getattr(self, "_exiting", False):
+            return "exiting"
+        if self._fs_hidden:
+            return "fullscreen_hidden"
+        if self.mode == "drag":
+            return "dragging"
+        if self.mode == "snap":
+            return "snapping"
+        if self.passthrough() and not self.expanded:
+            return "passthrough"
+        return "expanded" if self.expanded else "collapsed"
+
     def show_page(self, key: str):
         keys = self.nav.keys()
         if key not in keys:
@@ -652,27 +771,43 @@ class Island(QtWidgets.QWidget):
             if self.expanded:
                 self._defer_show(self.pages[i])
         if self.expanded:
+            # 切页时高度直接对齐目标页：以前这里用 300ms 弹簧，每一次切页都要逐帧重建
+            # 整窗轮廓 / 遮罩 / 毛玻璃并重拍背景，高页面之间来回切会明显掉帧。宽度本来就
+            # 不变，高度一步到位只需要一次重绘，切页也更跟手。
             w, h = self.target_size()
-            self.sw.to(w, 300, 0.9)
-            self.sh.to(h, 300, 0.9)
+            changed = abs(self.sh.x - h) > 0.5 or abs(self.sh.v) > 0.5
+            self.sw.snap(w)
+            self.sh.snap(h)
+            if changed:
+                self._paint_dirty = True
         self._kick()
 
     def _defer_show(self, pg):
-        """页面的数据刷新稍后执行，让形变动画先跑起来。"""
+        """页面数据刷新放到本轮事件处理完之后执行，先把新页画出来。"""
         def go():
             if not (self.expanded and self.pages[self.stack.currentIndex()] is pg):
                 return
             pg.on_show()
-            # 懒加载页面在 on_show 里才真正构建，真实高度可能和声明的不一样：同步一次，
-            # 否则首帧按旧高度展开，页面底部会被岛裁掉（月历最后一行就是这样被切掉的）。
+            # 懒加载页面在 on_show 里才真正构建，真实高度可能和声明的不一样：同步一次。
             self.page_size_changed()
-        QtCore.QTimer.singleShot(40, go)
+        QtCore.QTimer.singleShot(0, go)
 
     def page_size_changed(self):
         """页面内容高度变化时由页面调用。"""
         if self.expanded:
             w, h = self.target_size()
-            self.sh.to(h, 300, 0.9)
+            if abs(self.sh.target - h) <= 0.5 and not self.sh.rest:
+                return                       # 展开/收起动画进行中且目标未变，不要打断弹簧
+            if self.sh.rest and abs(self.sh.x - h) <= 0.5 and abs(self.sh.v) <= 0.5:
+                return
+            if not self.sh.rest:
+                # 懒加载页在展开途中才确定真实高度：平滑改目标，不把展开动画一刀切断
+                self.sh.to(h, 520, 1.0)
+            else:
+                # 已完全展开时的页面高度变化（切页后的懒加载同步、列表项增减）直接到位，
+                # 避免每次数据变化都触发一轮 300ms 的整窗重绘
+                self.sh.snap(h)
+                self._paint_dirty = True
             self._kick()
 
     def activity(self, act: dict, duration: float = 2.4):
@@ -758,10 +893,18 @@ class Island(QtWidgets.QWidget):
         self.gap.snap(max(-4.0, gaps[edge]))
         self.gap.v = -v_toward
         self.gap.to(0.0 if self.edge_strip else self._anchored_gap(strip=False), 300, 0.38)
+        self._end_drag_state_cleanup()
         self.mode = "snap"
         if self.neck_edge and self.neck_edge != edge:
             self._break_neck()
         self._kick()
+
+    def _end_drag_state_cleanup(self):
+        """拖动结束 / 被打断：清掉按压、双击计时和提示，避免误触按钮或残留状态。"""
+        self._press = None
+        if hasattr(self, "_click_timer"):
+            self._click_timer.stop()
+        self.clear_hint()
 
     def _break_neck(self):
         if not self.neck_edge:
@@ -829,7 +972,11 @@ class Island(QtWidgets.QWidget):
             self._size_t = now
         return self._size_hint
 
+    def _on_idle_wake(self):
+        self._kick()
+
     def _kick(self):
+        self._wake_timer.stop()
         self._paint_dirty = True
         if not self.timer.isActive():
             self._set_frame_interval(self._active_ms())
@@ -846,9 +993,19 @@ class Island(QtWidgets.QWidget):
                   self.shape_mix):
             if not s.rest:
                 return True
-        if not self.expanded and not self._fs_hidden and not self.edge_strip:
-            return True                  # 收起态：常态动画（圆角呼吸 + 边缘流光）持续运行
+        if not self.expanded and self.compact_a.x > 0.01 and self.compact.needs_frame():
+            return True
         return False
+
+    def _schedule_idle_wake(self):
+        """帧定时器停止后，安排下一次确实需要重绘的唤醒（小形象眨眼 / 时钟整秒）。"""
+        if self.mode != "anchored" or self.expanded or self._fs_hidden:
+            return
+        delay = self.compact.next_wake_delay() if self.compact_a.x > 0.01 else 1.0
+        if delay <= 0.001:
+            self._kick()
+        else:
+            self._wake_timer.start(max(15, int(delay * 1000)))
 
     def _tick(self):
         now = time.perf_counter()
@@ -891,17 +1048,6 @@ class Island(QtWidgets.QWidget):
             if self._poke_sm.isNull():
                 self._poke_sm = QtCore.QPointF(self._poke_pt)
             self._poke_sm += (self._poke_pt - self._poke_sm) * 0.3
-        if not self.expanded:
-            # 小形象看向光标；靠近时开心
-            c = self.body.center() + QtCore.QPointF(self._win_origin)
-            rel = QtCore.QPointF(QtGui.QCursor.pos()) - c
-            near = abs(rel.x()) < self.body.width() / 2 + 40 and abs(rel.y()) < self.body.height() / 2 + 40
-            old = self.compact.look
-            if (abs(rel.x() - old.x()) > 0.6 or abs(rel.y() - old.y()) > 0.6
-                    or self.compact.near != near):
-                self._paint_dirty = True
-            self.compact.look = rel
-            self.compact.near = near
         if self.expanded:
             # 展开态：越过目标后不再回落到目标以下（保留过冲回弹，但不会比内容小）
             for sp, key in ((self.sw, "w"), (self.sh, "h")):
@@ -947,18 +1093,22 @@ class Island(QtWidgets.QWidget):
                     self.veil.setGeometry(self.content.geometry())
                 self.veil.update()
 
-        idle_settled = (self.mode == "anchored" and not self.expanded and self.sw.rest and self.sh.rest
-                        and self.poke.rest and self.hover_anim.rest and not self._hover_on
-                        and not self.drips and self._bd_prev is None)
-        pet_frame = (not self.expanded and self.compact_a.x > 0.01 and self.compact.needs_frame())
-        repaint = bool(self._paint_dirty or (not idle_settled) or pet_frame)
+        settled = (self.mode == "anchored" and self.sw.rest and self.sh.rest
+                   and self.poke.rest and self.hover_anim.rest and not self._hover_on
+                   and not self.drips and self._bd_prev is None
+                   and self.content_a.rest and self.compact_a.rest and self.neck_s.rest
+                   and self.shape_mix.rest)
+        repaint = bool(self._paint_dirty or not settled)
+        if not self.expanded and self.compact_a.x > 0.01 and self.compact.needs_frame():
+            repaint = True
         # 几何只在形状 / 位置真的可能变化时重算：背景交叉淡入期间只需要重绘，不必重算轮廓
         shape_moving = (self.mode != "anchored" or self.expanded or not (self.sw.rest and self.sh.rest)
                         or not self.poke.rest or not self.hover_anim.rest or bool(self.drips)
-                        or not self.shape_mix.rest)
+                        or not self.shape_mix.rest or abs(self.sw.target - self.sw.x) > 0.4
+                        or abs(self.sh.target - self.sh.x) > 0.4)
         wave_on = (self.mode == "anchored" and not self.expanded
                    and self.compact.mode() == "media" and self.compact.playing())
-        geom_due = shape_moving or wave_on or (now - self._geom_t >= 0.25)
+        geom_due = shape_moving or wave_on or (not settled and now - self._geom_t >= 0.25)
         if repaint and geom_due:
             self._geom_t = now
             self._update_geometry(repaint=True)
@@ -969,6 +1119,7 @@ class Island(QtWidgets.QWidget):
         if not self._needs_frames() and self.mode == "anchored":
             self.timer.stop()
             self._set_frame_interval(self._active_ms())
+            self._schedule_idle_wake()
         elif self.mode == "anchored" and self.sw.rest and self.sh.rest and self.poke.rest and self.hover_anim.rest and not self.expanded:
             # 收起空闲：默认 24fps；仅播放 / 字幕时 30fps；悬停 / 展开 / 拖动才回到活跃帧率
             self._set_frame_interval(self._frame_ms())
@@ -1070,6 +1221,7 @@ class Island(QtWidgets.QWidget):
             win_h = min(WIN_H, max(88, math.ceil(h) + 64))
         else:
             win_w, win_h = WIN_W, WIN_H
+        full_refresh = False
         if self.width() != win_w or self.height() != win_h:
             if (win_w < self.width() or win_h < self.height()) and self.isVisible():
                 # 窗口要缩小：先把即将被裁掉的那一圈（当前窗口内、新窗口外）整块刷成透明，
@@ -1081,6 +1233,7 @@ class Island(QtWidgets.QWidget):
                 self._wipe = None
             self.resize(win_w, win_h)
             force = True
+            full_refresh = True
         if self.mode == "anchored":
             # 吸附时窗口贴住吸附边、位置固定：展开 / 收起 / 切页都不移动窗口
             # （移动分层窗口与重绘不是原子操作，会出现内容错位、没有玻璃底的帧）
@@ -1101,6 +1254,7 @@ class Island(QtWidgets.QWidget):
         if origin != self._win_origin or force:
             self._win_origin = origin
             self.move(origin)
+            full_refresh = True
         off = QtCore.QPointF(-wx, -wy)
         lbody = body.translated(off)
 
@@ -1216,6 +1370,7 @@ class Island(QtWidgets.QWidget):
         # 真实轮廓在波动时只需"裁剪 + 贴图"，不必每帧重画毛玻璃与阴影。
         self._plain_path = body_path(lbody, radii)
         self._path_plain = (path is body_p)
+        self._anchored_fillet = fillet
 
         old = self.path.boundingRect().toAlignedRect()
         self.path = path
@@ -1242,9 +1397,9 @@ class Island(QtWidgets.QWidget):
         # ---- 毛玻璃采样（后台线程）：覆盖当前形状 + 目标形状，一次截图够整段展开动画用 ----
         self._request_backdrop()
         if repaint:
-            if self.mode != "anchored":
-                # 拖动 / 吸附：轮廓每帧大幅位移，只刷脏矩形容易漏掉液桥、阴影这类画在轮廓之外的
-                # 像素，留在画布里就成了拖动时的"残影"。这两个状态只持续一两秒，整窗刷新即可。
+            if self.mode != "anchored" or full_refresh:
+                # 拖动 / 吸附 / 窗口缩放或位移：轮廓每帧大幅位移，只刷脏矩形容易漏掉液桥、阴影
+                # 或旧帧留在窗口内的像素，留在画布里就成了"残影/黏滞"。这些状态整窗刷新即可。
                 self.update()
             else:
                 self.update(dirty)
@@ -1302,10 +1457,12 @@ class Island(QtWidgets.QWidget):
         x1, y1 = -((-(g.right() + 1)) // q) * q, -((-(g.bottom() + 1)) // q) * q
         g = QtCore.QRect(x0, y0, x1 - x0, y1 - y0)
         need = self.path.boundingRect().toAlignedRect().translated(self._win_origin).intersected(self._screen().geometry())
-        if not moving and not self._bd_dirty and self.backdrop.covers(need):
-            # 静止时不再周期性重拍背景：每次重拍都要临时把自己排除出截屏约 17ms，
-            # 部分显卡/驱动在这一小段里会让窗体漏帧，看起来就是「边框莫名在抽动」。
-            # 背景只在展开 / 收起 / 悬停 / 切页 / 换形状等变化时更新一次。
+        g_want = g.intersected(self._screen().geometry())
+        if not self._bd_dirty and self.backdrop.covers(g_want):
+            # 展开 / 收起 / 切页动画所需的背景区域第一帧就一次性截够了（g 已包含目标轮廓
+            # 与当前轮廓），后续帧背景没变化就不再以 40fps 反复截屏 + 临时排除自身。以前
+            # 这里只在 moving=False 时才判断覆盖，动画期间每 25ms 重拍一次，既占用后台线程
+            # 又在部分显卡上造成掉帧。
             self.backdrop.pause()
             return
         self._bd_dirty = False
@@ -1346,76 +1503,53 @@ class Island(QtWidgets.QWidget):
 
     def _chrome_geom(self) -> tuple:
         bb = self.body
+        # 贴边刘海 / 液桥的轮廓取决于 edge 与 fillet（耳朵弧度），缓存键必须包含，
+        # 否则会拿旧形状的位图贴到新轮廓里，看起来像一层擦不掉的黏滞残影。
+        fillet_q = round(float(getattr(self, "_anchored_fillet", 0.0)) * 2.0) / 2.0
         return (round(bb.left(), 1), round(bb.top(), 1), round(bb.width(), 1), round(bb.height(), 1),
-                self.shape, round(self.shape_t, 2), bool(self.expanded), bool(self.edge_strip), theme.dark,
+                self.edge, self.shape, round(self.shape_t, 2), fillet_q,
+                bool(self.expanded), bool(self.edge_strip), theme.dark,
                 self._win_origin.x(), self._win_origin.y())
 
     def _chrome_signature(self) -> tuple:
         return self._chrome_geom() + (id(self.backdrop.state[0]),)
 
-    def _bake_chrome(self, plain: QtGui.QPainterPath):
-        """把「阴影 + 毛玻璃 + 色调 + 光泽 + 轮廓」按朴素轮廓烘焙成两张位图。
+    def _bake_chrome(self, path: QtGui.QPainterPath):
+        """按本帧真实轮廓烘焙「阴影 + 毛玻璃 + 色调 + 光泽 + 轮廓」。
 
-        返回 (整块静态底, 只有内部填充, 贴图位置)：形状不变时直接贴整块；
-        轮廓在波动 / 按压时先裁剪再贴内部填充。
+        关键点：必须烘焙最终路径（含贴边耳朵 / 液桥），不能只烘焙圆角矩形再补一块；
+        否则耳朵会因二次叠色、纹理错位而比本体浅一截，看起来像残影。
         """
-        bb = plain.boundingRect()
+        bb = path.boundingRect()
         pad = self.CHROME_PAD
         rect = bb.adjusted(-pad, -pad, pad, pad)
         w = max(1, math.ceil(rect.width()))
         h = max(1, math.ceil(rect.height()))
 
-        def new_pm():
-            pm = QtGui.QPixmap(w, h)
-            pm.fill(Qt.GlobalColor.transparent)
-            pp = QtGui.QPainter(pm)
-            pp.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-            pp.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
-            pp.translate(-rect.left(), -rect.top())
-            return pm, pp
-
-        # 1) 内部填充：毛玻璃 + 色调 + 光泽
-        fill_pm, fp = new_pm()
-        self._fill_glass(fp, plain, crossfade=False)
-        fp.end()
-
-        # 2) 整块：阴影 + 内部填充 + 轮廓
-        chrome_pm, cp = new_pm()
-        sp = plain.translated(0, 1.5)
+        pm = QtGui.QPixmap(w, h)
+        pm.fill(Qt.GlobalColor.transparent)
+        cp = QtGui.QPainter(pm)
+        cp.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        cp.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        cp.translate(-rect.left(), -rect.top())
+        sp = path.translated(0, 1.5)
         for wdt, a in ((14, 5), (8, 9), (4, 14)):
             cp.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
-        cp.drawPixmap(rect.topLeft(), fill_pm)
-        cp.strokePath(plain, QtGui.QPen(theme.outline(), 1.6))
-        cp.strokePath(plain, QtGui.QPen(self._rim_for(bb), 1.0))
+        self._fill_glass(cp, path, crossfade=False)
+        cp.strokePath(path, QtGui.QPen(theme.outline(), 1.6))
+        cp.strokePath(path, QtGui.QPen(self._rim_for(bb), 1.0))
         cp.end()
-        return chrome_pm, fill_pm, rect
+        return pm, rect
 
-    def _blit_chrome(self, p: QtGui.QPainter, path: QtGui.QPainterPath, pack) -> None:
-        chrome_pm, fill_pm, rect = pack
-        if self._path_plain:
-            p.drawPixmap(rect.topLeft(), chrome_pm)
-            return
-        # 轮廓在波动 / 按压：裁剪到真实轮廓后贴内部填充，再补两道描边
-        plain = self._plain_path
-        p.save()
-        p.setClipPath(path)
-        p.drawPixmap(rect.topLeft(), fill_pm)
-        p.restore()
-        # 贴边时轮廓比朴素圆角多出「耳朵 / 颈部」那一小块：位图填充只覆盖朴素轮廓，
-        # 不补的话两角只剩描边、看起来「没有颜色」。这里用同一套玻璃 + 色调 + 光泽补上。
-        if plain is not None:
-            extra = path.subtracted(plain)
-            if not extra.isEmpty():
-                self._fill_glass(p, extra, crossfade=False)
-        p.strokePath(path, QtGui.QPen(theme.outline(), 1.6))
-        p.strokePath(path, QtGui.QPen(self._rim_for(self.body), 1.0))
+    def _blit_chrome(self, p: QtGui.QPainter, pack) -> None:
+        chrome_pm, rect = pack
+        p.drawPixmap(rect.topLeft(), chrome_pm)
 
     def _paint_chrome(self, p: QtGui.QPainter, path: QtGui.QPainterPath) -> bool:
         """静态底能走缓存就贴图并返回 True；否则返回 False 交给逐帧绘制。"""
-        plain = self._plain_path
-        if plain is None:
-            return False
-        if self.drips or not (self.sw.rest and self.sh.rest and self.poke.rest and self.hover_anim.rest):
+        if self.drips or not (self.sw.rest and self.sh.rest and self.poke.rest and self.hover_anim.rest
+                              and self.neck_s.rest and self.shape_mix.rest):
+            self._chrome_prev = None   # 过渡帧不叠旧底图，杜绝轮廓"粘"在上一帧
             return False                     # 形状还在动：重建位图反而更贵
         key = self._chrome_signature()
         if self._chrome_cur is None or key != self._chrome_key:
@@ -1429,18 +1563,18 @@ class Island(QtWidgets.QWidget):
                 # 否则会把上一张"更大一圈"的位图叠到新轮廓里，看起来抽搐一下
                 self._chrome_prev = None
                 self._bd_prev = None
-            self._chrome_cur = self._bake_chrome(plain)
+            self._chrome_cur = self._bake_chrome(path)
             self._chrome_key = key
             self._chrome_geom_key = geom
         self._bd_shown = self.backdrop.state
         fade = (time.perf_counter() - self._bd_fade_t0) / 0.18 if self._bd_prev is not None else 1.0
         if fade < 1.0 and self._chrome_prev is not None:
-            self._blit_chrome(p, path, self._chrome_prev)
+            self._blit_chrome(p, self._chrome_prev)
             p.setOpacity(max(0.0, fade))
-            self._blit_chrome(p, path, self._chrome_cur)
+            self._blit_chrome(p, self._chrome_cur)
             p.setOpacity(1.0)
         else:
-            self._blit_chrome(p, path, self._chrome_cur)
+            self._blit_chrome(p, self._chrome_cur)
             if self._bd_prev is not None and fade >= 1.0:
                 self._bd_prev = None
                 self._chrome_prev = None
@@ -1456,8 +1590,8 @@ class Island(QtWidgets.QWidget):
             for wdt, a in ((14, 5), (8, 9), (4, 14)):
                 p.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
             return
-        # 轮廓在波动时也按朴素轮廓烘焙：阴影本身是糊的，看不出差别，但缓存命中率大幅提高
-        src = self._plain_path if self._plain_path is not None else path
+        # 阴影也按真实轮廓缓存；贴边耳朵与液体颈部同样有阴影，不能只拿圆角矩形糊过去
+        src = path
         bb = src.boundingRect()
         key = (int(round(bb.width())), int(round(bb.height())), self.edge,
                self.shape, round(self.shape_t, 2), bool(self.expanded), bool(self.edge_strip))
@@ -1510,6 +1644,12 @@ class Island(QtWidgets.QWidget):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        # 半透明分层窗口在局部重绘 / 缩放后不会自动擦除旧像素；先整块清透明再重画，
+        # 避免上一帧遗留的轮廓、阴影或颈部曲线形成"黏滞残影"。
+        p.save()
+        p.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_Clear)
+        p.fillRect(self.rect(), Qt.GlobalColor.transparent)
+        p.restore()
         if self._wipe is not None and not self._wipe.isEmpty():
             # 缩小窗口前把要被裁掉的那一圈擦成全透明，之后缩掉它就只剩桌面本来该有的样子
             p.save()
@@ -1621,15 +1761,43 @@ class Island(QtWidgets.QWidget):
             return True
         return self.body.adjusted(-4, -4, 4, 4).contains(lp)
 
+    def _adapt_poll_interval(self):
+        if self._fs_hidden or self.mode != "anchored":
+            want = 150
+        elif self.expanded or self._hover_on or self._hover_since is not None:
+            want = 16
+        else:
+            c = self.body.center() + QtCore.QPointF(self._win_origin)
+            gp = QtCore.QPointF(QtGui.QCursor.pos())
+            dx = max(0.0, abs(gp.x() - c.x()) - self.body.width() / 2)
+            dy = max(0.0, abs(gp.y() - c.y()) - self.body.height() / 2)
+            dist = math.hypot(dx, dy)
+            want = 16 if dist < 60 else (40 if dist < 220 else 80)
+        if self.poll.interval() != want:
+            self.poll.setInterval(want)
+
     def _poll_hover(self):
+        # 根据光标是否靠近/正在交互自适应轮询频率：远处低频，靠近后 16ms 保持跟手
+        try:
+            self._adapt_poll_interval()
+        except Exception:  # noqa: BLE001
+            pass
         # 截图隐藏标志若残留但窗口其实是可见的（截图工具异常退出等），自动复位，避免永久不响应悬停
         if self._capture_hidden and user32.IsWindowVisible(int(self.winId())):
             _hlog("capture_hidden 标志残留但窗口可见，自动复位")
             self._capture_hidden = False
-        # 输入框的键盘焦点：切到别的窗口后立即释放，否则会一直保持展开
+        # 输入框的键盘焦点：切到别的窗口后释放，否则会一直保持展开。
+        # 但刚 request_focus 时前台切换可能是异步的，给 450ms 宽限，避免刚点开就被误判释放。
         if "focus" in self.locks and user32.GetForegroundWindow() != int(self.winId()):
-            self._prev_fg = None
-            self.release_focus()
+            now_f = time.monotonic()
+            if getattr(self, "_focus_lost_at", None) is None:
+                self._focus_lost_at = now_f
+            elif now_f - self._focus_lost_at > 0.45:
+                self._focus_lost_at = None
+                self._prev_fg = None
+                self.release_focus()
+        else:
+            self._focus_lost_at = None
         if self._fs_hidden or self._capture_hidden or self.mode != "anchored":
             self._hover_since = self._out_since = None
             if self._hover_on:
@@ -1638,6 +1806,17 @@ class Island(QtWidgets.QWidget):
                 self._kick()
             return
         inside = self._inside(QtGui.QCursor.pos())
+        if not self.expanded and self.compact_a.x > 0.01:
+            # 小形象看向光标；靠近时开心（放在轮询里，空闲停帧时也能跟手）
+            c = self.body.center() + QtCore.QPointF(self._win_origin)
+            rel = QtCore.QPointF(QtGui.QCursor.pos()) - c
+            near = abs(rel.x()) < self.body.width() / 2 + 40 and abs(rel.y()) < self.body.height() / 2 + 40
+            old = self.compact.look
+            if (abs(rel.x() - old.x()) > 0.6 or abs(rel.y() - old.y()) > 0.6
+                    or self.compact.near != near):
+                self._kick()
+            self.compact.look = rel
+            self.compact.near = near
         now = time.monotonic()
         # 状态有变化时才记一条（平时不写盘），出问题时能还原卡住的环节
         sig = (self.expanded, inside, self.expand_mode(), tuple(sorted(self.locks)),
@@ -1727,6 +1906,9 @@ class Island(QtWidgets.QWidget):
                     self.collapse()
 
     def mousePressEvent(self, e):
+        if self.mode == "drag":
+            e.accept()
+            return
         if not self._inside(e.globalPosition().toPoint()):
             e.ignore()
             return
@@ -1748,6 +1930,9 @@ class Island(QtWidgets.QWidget):
                 and r.adjusted(-6, -8, 6, 8).contains(local))
 
     def mouseReleaseEvent(self, e):
+        if self.mode == "drag":
+            e.accept()
+            return
         self.lp_timer.stop()
         if self._press is not None and self._on_play_button(e.position()) and self._on_play_button(self._press):
             self._press = None
@@ -1768,6 +1953,9 @@ class Island(QtWidgets.QWidget):
             QtCore.QTimer.singleShot(600, lambda: self.locks.discard("pin"))
 
     def mouseDoubleClickEvent(self, e):
+        if self.mode == "drag":
+            e.accept()
+            return
         if e.button() == Qt.MouseButton.LeftButton and self._on_play_button(e.position()):
             self.play_pause_requested.emit()       # 快速连点播放键：当作第二次点击，不切换长关
             return
@@ -1796,9 +1984,17 @@ class Island(QtWidgets.QWidget):
 
     def set_passthrough(self, on: bool):
         cfg.set("island.passthrough", bool(on))
-        self._apply_passthrough()
+        self._hover_since = None
+        self._out_since = None
+        self._press = None
+        self.clear_hint()
+        self.locks.discard("menu")
         if on and self.expanded and not self.pinned():
             self.collapse()
+        self._apply_passthrough()
+        if not on:
+            self.release_focus()
+            self._kick()
         self.passthrough_changed.emit(bool(on))
 
     def _apply_passthrough(self):
@@ -2081,9 +2277,9 @@ class Island(QtWidgets.QWidget):
         self.poll.start()
         self.backdrop.start()
         self._kick()
+        # 启动完成后只裁剪一次冷启动工作集；运行中不再周期性强制换出
         from ..core.mem import trim_working_set
-        QtCore.QTimer.singleShot(2500, lambda: None if self.expanded else trim_working_set())
-        QtCore.QTimer.singleShot(7000, lambda: None if self.expanded else trim_working_set())
+        QtCore.QTimer.singleShot(3000, lambda: None if self.expanded else trim_working_set())
 
     def register_hotkeys(self):
         hwnd = int(self.winId())
@@ -2127,11 +2323,37 @@ class Island(QtWidgets.QWidget):
             return
         self._fs_hidden = hidden
         if hidden:
-            self.collapse()
+            if self.mode == "drag":
+                QtWidgets.QApplication.restoreOverrideCursor()
+                self._end_drag_state_cleanup()
+                self.mode = "anchored"
+            self.lp_timer.stop()
+            self.locks.clear()
+            self.collapse() if self.expanded and not self.pinned() else None
             self.hide()
         else:
+            # 全屏退出恢复：清干净悬停/按压/锁，避免恢复后自动展开或点不动
+            self._hover_since = None
+            self._out_since = None
+            self._press = None
+            self.hover_anim.snap(0.0)
+            self._hover_on = False
+            if self.mode == "drag":
+                self.mode = "anchored"
             self.show()
+            self._apply_passthrough()
             self._kick()
+
+    def diagnose(self) -> dict:
+        return {
+            "state": self.interaction_state(),
+            "visible": bool(self.isVisible()),
+            "expanded": bool(self.expanded),
+            "page": self._page_key,
+            "locks": sorted(self.locks),
+            "passthrough": self.passthrough(),
+            "timer_active": bool(self.timer.isActive()),
+        }
 
     def closeEvent(self, e):
         hwnd = int(self.winId())

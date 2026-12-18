@@ -168,6 +168,8 @@ class PillButton(Hoverable):
         p = painter(self)
         r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
         s = self.press_scale()
+        if not self.isEnabled():
+            p.setOpacity(0.4)
         p.translate(r.center())
         p.scale(s, s)
         p.translate(-r.center())
@@ -175,7 +177,12 @@ class PillButton(Hoverable):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(bg)
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
-        fg = QtGui.QColor(20, 20, 24) if self.primary else theme.text(0.92)
+        if self.primary:
+            # 主按钮底色可能来自自定义主题（甚至深色/黑色），文字按亮度自适应，避免黑底黑字
+            lum = (0.299 * bg.red() + 0.587 * bg.green() + 0.114 * bg.blue()) / 255.0
+            fg = QtGui.QColor(20, 20, 24) if lum > 0.62 else QtGui.QColor(255, 255, 255)
+        else:
+            fg = theme.text(0.92)
         p.setPen(fg)
         x = r.x() + 13
         if self.glyph:

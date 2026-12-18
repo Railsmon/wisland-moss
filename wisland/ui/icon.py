@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""应用图标：浅灰蓝底 + 两个并排的白色胶囊（边缘蓝紫光晕）。
+"""应用图标（简洁版）：浅灰蓝 squircle 底 + 两个并排的白色胶囊（蓝紫柔光）。
+在保持原版极简双胶囊识别度的前提下，优化底板层次、胶囊立体感与细小星光。
 运行时生成多尺寸 QIcon，并写出 icon.ico 与 icon_preview.png。"""
 from __future__ import annotations
 
@@ -11,11 +12,24 @@ Qt = QtCore.Qt
 
 ROOT = Path(__file__).resolve().parents[2]
 
-_BG_TOP = QtGui.QColor("#9fabc0")
-_BG_BOT = QtGui.QColor("#667287")
+_BG_TL = QtGui.QColor("#b7c8e6")
+_BG_MID = QtGui.QColor("#8a9fc4")
+_BG_BR = QtGui.QColor("#677b9d")
 _CAP_TOP = QtGui.QColor("#ffffff")
-_CAP_BOT = QtGui.QColor("#e7edf7")
-_GLOW = QtGui.QColor(138, 160, 255)      # 蓝紫光晕
+_CAP_BOT = QtGui.QColor("#e3ebfa")
+_GLOW = QtGui.QColor(150, 170, 255)
+
+
+def _star_path(cx: float, cy: float, r: float) -> QtGui.QPainterPath:
+    path = QtGui.QPainterPath()
+    k = r * 0.26
+    path.moveTo(cx, cy - r)
+    path.quadTo(cx + k, cy - k, cx + r, cy)
+    path.quadTo(cx + k, cy + k, cx, cy + r)
+    path.quadTo(cx - k, cy + k, cx - r, cy)
+    path.quadTo(cx - k, cy - k, cx, cy - r)
+    path.closeSubpath()
+    return path
 
 
 def _render(size: int) -> QtGui.QPixmap:
@@ -26,42 +40,79 @@ def _render(size: int) -> QtGui.QPixmap:
     p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
     s = float(size)
 
-    # 背景：浅灰蓝圆角方块（iOS 风格 squircle）
+    # 背景：柔和蓝灰 squircle，略带斜向光感
     bg = QtCore.QRectF(0, 0, s, s)
-    bg_grad = QtGui.QLinearGradient(0, 0, 0, s)
-    bg_grad.setColorAt(0, _BG_TOP)
-    bg_grad.setColorAt(1, _BG_BOT)
+    bg_grad = QtGui.QLinearGradient(0, 0, s, s)
+    bg_grad.setColorAt(0.0, _BG_TL)
+    bg_grad.setColorAt(0.55, _BG_MID)
+    bg_grad.setColorAt(1.0, _BG_BR)
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(bg_grad)
-    p.drawRoundedRect(bg, s * 0.225, s * 0.225)
+    r = s * 0.225
+    p.drawRoundedRect(bg, r, r)
 
-    # 两个并排的竖向白色胶囊 + 蓝紫光晕
+    # 左上柔光 + 底部微暗，增加一点立体层次但保持干净
+    glow = QtGui.QRadialGradient(s * 0.26, s * 0.18, s * 0.62)
+    glow.setColorAt(0.0, QtGui.QColor(255, 255, 255, 95))
+    glow.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
+    p.setBrush(glow)
+    p.drawRoundedRect(bg, r, r)
+    shade = QtGui.QLinearGradient(0, s * 0.66, 0, s)
+    shade.setColorAt(0.0, QtGui.QColor(35, 48, 85, 0))
+    shade.setColorAt(1.0, QtGui.QColor(35, 48, 85, 48))
+    p.setBrush(shade)
+    p.drawRoundedRect(bg, r, r)
+    rim = QtGui.QPen(QtGui.QColor(255, 255, 255, 60))
+    rim.setWidthF(max(1.0, s * 0.012))
+    p.setPen(rim)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    inset = max(0.8, s * 0.008)
+    p.drawRoundedRect(bg.adjusted(inset, inset, -inset, -inset), r - inset, r - inset)
+    p.setPen(Qt.PenStyle.NoPen)
+
+    # 两枚并排白色胶囊：柔光 + 轻阴影 + 高光渐变
     cap_w = s * 0.16
     cap_h = s * 0.44
     cap_r = cap_w / 2
     cy = s / 2
-    gap = s * 0.11
+    gap = s * 0.105
     for sign in (-1, 1):
         cx = s / 2 + sign * (cap_w / 2 + gap / 2)
-        # 光晕
-        glow_r = cap_w * 2.05
+        glow_r = cap_w * 2.15
         g = QtGui.QRadialGradient(cx, cy, glow_r)
         c1 = QtGui.QColor(_GLOW)
-        c1.setAlpha(150)
+        c1.setAlpha(165)
         c2 = QtGui.QColor(_GLOW)
         c2.setAlpha(0)
         g.setColorAt(0.0, c1)
         g.setColorAt(1.0, c2)
-        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(g)
         p.drawEllipse(QtCore.QPointF(cx, cy), glow_r, glow_r)
-        # 胶囊
+
+        # 胶囊下方轻阴影，让白色胶囊从底板上轻轻浮起
+        shadow = QtCore.QRectF(cx - cap_w / 2, cy - cap_h / 2 + s * 0.022, cap_w, cap_h)
+        p.setBrush(QtGui.QColor(38, 52, 92, 26))
+        p.drawRoundedRect(shadow.adjusted(-s * 0.005, 0, s * 0.005, s * 0.008), cap_r, cap_r)
+
         cap = QtCore.QRectF(cx - cap_w / 2, cy - cap_h / 2, cap_w, cap_h)
         cg = QtGui.QLinearGradient(cap.topLeft(), cap.bottomRight())
-        cg.setColorAt(0, _CAP_TOP)
-        cg.setColorAt(1, _CAP_BOT)
+        cg.setColorAt(0.0, _CAP_TOP)
+        cg.setColorAt(0.55, QtGui.QColor("#f8faff"))
+        cg.setColorAt(1.0, _CAP_BOT)
         p.setBrush(cg)
         p.drawRoundedRect(cap, cap_r, cap_r)
+        # 顶部小高光，增加润泽感
+        p.setBrush(QtGui.QColor(255, 255, 255, 180))
+        p.drawRoundedRect(QtCore.QRectF(cx - cap_w * 0.28, cap.top() + cap_h * 0.06,
+                                        cap_w * 0.56, cap_h * 0.12), cap_w * 0.2, cap_w * 0.2)
+
+    # 极小的星光点缀：灵动但不抢双胶囊主体
+    p.setBrush(QtGui.QColor(255, 255, 255, 190))
+    p.drawPath(_star_path(s * 0.79, s * 0.23, s * 0.052))
+    p.setBrush(QtGui.QColor(255, 255, 255, 135))
+    p.drawEllipse(QtCore.QPointF(s * 0.215, s * 0.25), s * 0.017, s * 0.017)
+    p.setBrush(QtGui.QColor(255, 255, 255, 105))
+    p.drawEllipse(QtCore.QPointF(s * 0.81, s * 0.8), s * 0.012, s * 0.012)
 
     p.end()
     return pm

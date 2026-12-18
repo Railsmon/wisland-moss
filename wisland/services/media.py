@@ -16,6 +16,7 @@ from PySide6 import QtCore, QtGui
 
 from wisland.core.config import cfg
 from wisland.services.netease import NeteaseLog
+from wisland.services.kuwo import KuwoMonitor
 
 try:
     from winrt.windows.media.control import (
@@ -49,6 +50,10 @@ _FRIENDLY = [
     ("firefox", "Firefox"),
     ("spotify", "Spotify"),
     ("qqmusic", "QQ音乐"),
+    ("kwmusic", "酷我音乐"),
+    ("soda", "汽水音乐"),
+    ("汽水", "汽水音乐"),
+    ("kugou", "酷狗音乐"),
 ]
 
 
@@ -78,7 +83,7 @@ def _secs(v) -> float:
 
 
 def _download_cover(url: str):
-    """下载网易云专辑封面（小图）-> QImage | None。"""
+    """下载专辑封面（小图）-> QImage | None。"""
     try:
         from wisland.core import net as _net
         u = url.replace("http://", "https://", 1)
@@ -88,6 +93,30 @@ def _download_cover(url: str):
         return None if img.isNull() else img
     except Exception:  # noqa: BLE001
         return None
+
+
+def _qq_cover(title: str, artist: str):
+    """酷我音乐没有系统媒体封面接口，用 QQ 音乐公开搜索补一张专辑封面。"""
+    try:
+        from wisland.core import net as _net
+        r = _net.get(
+            "https://c.y.qq.com/soso/fcgi-bin/client_search_cp",
+            params={"w": f"{title} {artist}".strip(), "p": 1, "n": 5,
+                    "format": "json", "cr": 1, "new_json": 1},
+            headers={"Referer": "https://y.qq.com/"}, timeout=8.0)
+        r.raise_for_status()
+        rows = (((r.json().get("data") or {}).get("song") or {}).get("list")) or []
+        low = title.lower()
+        for row in rows:
+            mid = ((row.get("album") or {}).get("mid") or "").strip()
+            name = (row.get("title") or "").strip().lower()
+            if not mid or not name:
+                continue
+            if name == low or low in name or name in low:
+                return _download_cover(f"https://y.qq.com/music/photo_new/T002R300x300M000{mid}.jpg")
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 
 def _empty_state() -> dict:
@@ -112,8 +141,10 @@ class MediaService(QtCore.QObject):
         self._session = None
         self._track_key = None
         self._cover_tries = 0
+        self._cover_task = None
         self._last_emit = None
         self._netease = NeteaseLog()
+        self._kuwo = KuwoMonitor()
 
     # ---------------- 生命周期 ----------------
     def start(self):
@@ -202,6 +233,21 @@ class MediaService(QtCore.QObject):
     async def _poll(self):
         sessions = list(self._mgr.get_sessions() or [])
         s = self._choose(sessions)
+        smtc_playing = False
+        if s is not None:
+            try:
+                info = s.get_playback_info()
+                smtc_playing = info is not None and int(info.playback_status) == _PLAYING
+            except Exception:  # noqa: BLE001
+                pass
+        aid = (s.source_app_user_model_id or "").lower() if s is not None else ""
+        # 酷我音乐不接入系统媒体控件，读取它的本地播放事件 + 音频会话状态
+        kw = None
+        try:
+            self._kuwo.poll()
+            kw = self._kuwo.snapshot()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
         # 网易云默认不接入系统媒体控件（即使接入也没有进度），优先用它的本地日志
         ne = None
         if cfg.get("media.netease_log", True):
@@ -210,18 +256,15 @@ class MediaService(QtCore.QObject):
                 ne = self._netease.snapshot()
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
-        if ne is not None:
-            aid = (s.source_app_user_model_id or "").lower() if s is not None else ""
-            smtc_playing = False
-            if s is not None:
-                try:
-                    info = s.get_playback_info()
-                    smtc_playing = info is not None and int(info.playback_status) == _PLAYING
-                except Exception:  # noqa: BLE001
-                    pass
+        if ne is not None and not (kw is not None and kw["playing"] and not ne["playing"]):
             if s is None or "cloudmusic" in aid or (ne["playing"] and not smtc_playing):
                 self._session = s if s is not None and "cloudmusic" in aid else None
                 await self._publish_netease(ne)
+                return
+        if kw is not None:
+            if s is None or "kwmusic" in aid or (kw["playing"] and not smtc_playing):
+                self._session = None
+                await self._publish_kuwo(kw)
                 return
         self._session = s
         if s is None:
@@ -281,18 +324,41 @@ class MediaService(QtCore.QObject):
         if key != self._track_key:
             self._track_key = key
             self._cover_tries = 0
-            img = await self._read_cover(props)
-            self.cover_changed.emit(img)
-            if img is None:
-                self._cover_tries = 1
-        elif 0 < self._cover_tries < 6:
-            # 浏览器等常常在标题之后才给出缩略图，重试几次
-            self._cover_tries += 1
-            img = await self._read_cover(props)
-            if img is not None:
-                self._cover_tries = 0
-                self.cover_changed.emit(img)
+            self.cover_changed.emit(None)
+            self._start_cover(props, key, app_id, title, artist)
         self._publish(st)
+
+    def _start_cover(self, props, key, app_id: str, title: str, artist: str):
+        """封面后台加载，绝不阻塞媒体轮询（汽水音乐的 SMTC 封面流可能一直不返回）。"""
+        low = (app_id or "").lower()
+        use_thumb = not ("汽水" in low or "soda" in low)
+        async def worker():
+            img = None
+            if use_thumb and props is not None:
+                try:
+                    img = await asyncio.wait_for(self._read_cover(props), timeout=2.5)
+                except Exception:  # noqa: BLE001
+                    img = None
+            if img is None and (title or artist):
+                try:
+                    img = await asyncio.get_running_loop().run_in_executor(
+                        None, _qq_cover, title, artist)
+                except Exception:  # noqa: BLE001
+                    img = None
+            if self._track_key == key and img is not None:
+                self.cover_changed.emit(img)
+            try:
+                if self._cover_task is asyncio.current_task():
+                    self._cover_task = None
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            old = self._cover_task
+            if old is not None and not old.done():
+                old.cancel()
+            self._cover_task = asyncio.create_task(worker())
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _publish_netease(self, ne: dict):
         st = {
@@ -309,6 +375,32 @@ class MediaService(QtCore.QObject):
                 img = await asyncio.get_running_loop().run_in_executor(None, _download_cover, ne["cover"])
             self.cover_changed.emit(img)
         self._publish(st)
+
+    async def _publish_kuwo(self, kw: dict):
+        st = {
+            "has_session": True, "app_id": "kwmusic.exe", "app_name": "酷我音乐",
+            "title": kw["title"], "artist": kw["artist"], "album": kw["album"],
+            "playing": kw["playing"], "position": kw["position"], "duration": 0.0,
+            "stamp": kw["stamp"], "can_prev": True, "can_next": True,
+            "song_id": "", "source": "kuwo",
+        }
+        key = ("kuwo", kw["rid"], kw["title"], kw["artist"])
+        if key != self._track_key:
+            self._track_key = key
+            self.cover_changed.emit(None)
+            try:
+                asyncio.create_task(self._load_kuwo_cover(kw["title"], kw["artist"], key))
+            except Exception:  # noqa: BLE001
+                pass
+        self._publish(st)
+
+    async def _load_kuwo_cover(self, title: str, artist: str, key):
+        try:
+            img = await asyncio.get_running_loop().run_in_executor(None, _qq_cover, title, artist)
+            if self._track_key == key:
+                self.cover_changed.emit(img)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _publish(self, st: dict, force: bool = False):
         cmp = {k: v for k, v in st.items() if k not in ("stamp", "position")}

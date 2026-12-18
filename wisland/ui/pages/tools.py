@@ -655,7 +655,32 @@ class TranslatePage(Page):
         # 实时字幕（移植自译声：系统声音 → 日语识别 → 翻译）
         self.live_btn = PillButton("开始聆听", G.LIVE, height=30, primary=True)
         self.live_btn.clicked.connect(lambda: ctx.live.toggle())
+        self.live_dl_btn = PillButton("下载模型", G.CLOUD, height=30)
+        self.live_dl_btn.clicked.connect(lambda: ctx.live.retry_download())
+        self.live_dl_btn.hide()
+        self.live_check_btn = PillButton("检查环境", G.CHECK, height=30)
+        self.live_check_btn.clicked.connect(self._live_check)
+        # 声音来源与设备选择（loopback 系统声音 / 麦克风）
+        self.live_src = Segmented(["系统声音", "麦克风"])
+        self.live_src.setFixedWidth(180)
+        self.live_src.set_index(0 if str(cfg.get("live.audio.source", "loopback") or "loopback") == "loopback" else 1)
+        self.live_src.changed.connect(self._live_src_changed)
+        self.live_dev = QtWidgets.QComboBox()
+        self.live_dev.setMinimumWidth(190)
+        self.live_dev.setFixedHeight(30)
+        self.live_dev.setStyleSheet(
+            f"QComboBox{{background:{theme.qss_color(theme.card(1))};color:{theme.qss_color(theme.text())};"
+            f"border:1px solid {theme.qss_color(theme.outline())};border-radius:8px;padding:0 10px}}"
+            f"QComboBox QAbstractItemView{{background:{theme.qss_color(theme.card(1))};color:{theme.qss_color(theme.text())}}}")
+        self._live_dev_filling = False
+        self.live_dev.currentTextChanged.connect(self._live_dev_changed)
         self.live_status = Label("", 11.5, level=3)
+        self.live_steps = Label("", 11, level=3, wrap=True)
+        self.live_bar = QtWidgets.QProgressBar()
+        self.live_bar.setRange(0, 1000)
+        self.live_bar.setTextVisible(False)
+        self.live_bar.setFixedHeight(4)
+        self.live_bar.hide()
         self.level = LevelBar()
         clear = IconButton(G.TRASH, 30, 12, "清空")
         self.view = LiveView()
@@ -665,7 +690,10 @@ class TranslatePage(Page):
         live_card = Card(radius=16)
         live_card.setLayout(vbox((self.view, 1), margins=(10, 8, 10, 8)))
         live_w = QtWidgets.QWidget()
-        live_w.setLayout(vbox(hbox(self.live_btn, self.level, self.live_status, None, clear, spacing=8), (live_card, 1), spacing=8))
+        live_w.setLayout(vbox(
+            hbox(self.live_btn, self.live_dl_btn, self.level, self.live_status, None, self.live_check_btn, clear, spacing=8),
+            hbox(Label("声音来源", 11.5, level=3), self.live_src, self.live_dev, None, spacing=6),
+            self.live_steps, self.live_bar, (live_card, 1), spacing=6))
 
         # 查词与单词本（Anki）：弹窗首次查词时再创建，节省常驻内存
         self.popup = None
@@ -676,6 +704,7 @@ class TranslatePage(Page):
 
         self.mode = Segmented(["文本", "实时字幕", "单词本"])
         self.mode.setFixedWidth(240)
+        self.mode.changed.connect(lambda i: self._live_check() if i == 1 else None)
         self.modes = QtWidgets.QStackedWidget()
         self.modes.addWidget(text_w)
         self.modes.addWidget(live_w)
@@ -693,6 +722,9 @@ class TranslatePage(Page):
         lv.error.connect(lambda m: self.live_status.setText(m))
         lv.running_changed.connect(self._live_state)
         lv.downloading_changed.connect(self._dl_state)
+        lv.state_changed.connect(self._live_diag)
+        lv.download_progress.connect(self._live_progress)
+        self._live_diag(dict(getattr(lv, "state", {}) or {}))
         theme.changed.connect(self._style)
         self._style()
         ctx.translate.delta.connect(self._delta)
@@ -747,20 +779,109 @@ class TranslatePage(Page):
         self.mode.set_index(1)
         self.modes.setCurrentIndex(1)
 
-    def _dl_state(self, on: bool):
-        self.live_btn.set_text("取消下载" if on else "开始聆听")
-        self.live_btn.primary = not on
+    def _live_refresh_devices(self):
+        """读取当前来源的可用声音设备并填入下拉框，不自动开始采集。"""
+        from ...live.audio import list_devices
+        src = str(cfg.get("live.audio.source", "loopback") or "loopback")
+        try:
+            pool = list(list_devices().get(src) or [])
+        except Exception:  # noqa: BLE001
+            pool = []
+        cur = str(cfg.get("live.audio.device", "") or "")
+        self._live_dev_filling = True
+        try:
+            self.live_dev.clear()
+            self.live_dev.addItems(pool)
+            if cur and cur in pool:
+                self.live_dev.setCurrentText(cur)
+            elif pool:
+                self.live_dev.setCurrentIndex(0)
+        finally:
+            self._live_dev_filling = False
+
+    def _live_src_changed(self, i: int):
+        cfg.set("live.audio.source", "loopback" if i == 0 else "mic", save=False)
+        cfg.set("live.audio.device", "", save=False)
+        cfg.save()
+        self._live_refresh_devices()
+        self._live_check()
+
+    def _live_dev_changed(self, name: str):
+        if getattr(self, "_live_dev_filling", False):
+            return
+        cfg.set("live.audio.device", str(name or ""), save=True)
+
+    def _live_check(self):
+        try:
+            self._live_refresh_devices()
+            res = self.ctx.live.preflight()
+            checks = res.get("checks") or {}
+            for _k, (lvl, msg) in checks.items():
+                if lvl == "error":
+                    self.live_status.setText(msg)
+                    break
+            self._live_diag(dict(self.ctx.live.state))
+        except Exception as e:  # noqa: BLE001
+            self.live_status.setText(f"环境检查失败：{e}")
+
+    def _live_progress(self, frac: float, text: str):
+        self.live_bar.setValue(int(max(0.0, min(1.0, frac)) * 1000))
+        self.live_status.setText(text)
+
+    def _live_diag(self, st: dict):
+        if not st:
+            return
+        audio = st.get("audio") or "未检查"
+        model = st.get("model") or "未检查"
+        trans = st.get("translate") or "未检查"
+        q = st.get("queue") or {}
+        qtxt = f"队列 {int(q.get('pending') or 0)} 条" if q else "队列空闲"
+        if len(audio) > 16:
+            audio = audio[:15] + "…"
+        if len(trans) > 18:
+            trans = trans[:17] + "…"
+        if len(model) > 18:
+            model = model[:17] + "…"
+        self.live_steps.setText(f"声音：{audio}  ·  模型：{model}  ·  翻译：{trans}  ·  {qtxt}")
+        if st.get("error"):
+            self.live_status.setText(str(st["error"]))
+        elif st.get("status"):
+            self.live_status.setText(str(st["status"]))
+        downloading = bool(st.get("downloading"))
+        self.live_bar.setVisible(downloading)
+        if downloading:
+            self.live_bar.setValue(int(float(st.get("progress") or 0) * 1000))
+        need_model = ("缺少" in str(st.get("model") or "")) or ("失败" in str(st.get("status") or ""))
+        self.live_dl_btn.setVisible(bool(need_model and not downloading and not st.get("running")))
+        self.live_dl_btn.set_text("重试下载" if "失败" in str(st.get("status") or "") else "下载模型")
+        self._sync_live_btn()
+
+    def _sync_live_btn(self):
+        st = getattr(self.ctx.live, "state", {}) or {}
+        down = bool(st.get("downloading")) or bool(getattr(self.ctx.live, "downloading", False))
+        run = bool(st.get("running")) or bool(getattr(self.ctx.live, "running", False))
+        if down:
+            text, primary = "取消下载", False
+        elif run:
+            text, primary = "停止聆听", False
+        else:
+            text, primary = "开始聆听", True
+        self.live_btn.set_text(text)
+        self.live_btn.primary = primary
         self.live_btn.update()
 
+    def _dl_state(self, on: bool):
+        self._sync_live_btn()
+
     def _live_state(self, on: bool):
-        self.live_btn.set_text("停止聆听" if on else "开始聆听")
-        self.live_btn.primary = not on
-        self.live_btn.update()
+        self._sync_live_btn()
         if on:
-            self.live_status.setText("正在聆听系统声音…")
+            if not self.live_status.text():
+                self.live_status.setText("正在聆听系统声音…")
         else:
             self.level.set_level(0)
-            self.live_status.setText("")
+            if not self.live_status.text():
+                self.live_status.setText("已停止")
 
     def _style(self):
         self.out.setStyleSheet(f"color:{theme.qss_color(theme.text())};background:transparent")

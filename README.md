@@ -10,7 +10,7 @@
 
 ### 1. 独立安装包（推荐）
 
-前往 [GitHub Releases](https://github.com/Railsmon/wisland-moss/releases/latest) 下载 `wsl-moss-0.5.0-windows-x64-setup.exe`（自带 Python 运行时与全部依赖，开箱即用）：
+前往 [GitHub Releases](https://github.com/Railsmon/wisland-moss/releases/latest) 下载 `wsl-moss-0.5.1-windows-x64-setup.exe`（自带 Python 运行时与全部依赖，开箱即用）：
 
 - **首次安装**：选择安装目录（默认 `%LOCALAPPDATA%\Programs\Wisland`），支持创建桌面与开始菜单快捷方式。
 - **版本检测与覆盖升级**：安装向导会自动检测已安装版本号，支持覆盖升级并保留原有 `config.json` 与 `data` 数据。
@@ -19,7 +19,7 @@
 ### 2. 轻量源码 / 自配环境运行
 
 1. 安装 **Python 3.10 或更新版本**：<https://www.python.org/downloads/windows/>（勾选 `Add python.exe to PATH`）。
-2. 下载 [GitHub Releases](https://github.com/Railsmon/wisland-moss/releases/latest) 中的 `wsl-moss-0.5.0-no-runtime.zip` 并解压，或克隆仓库：
+2. 下载 [GitHub Releases](https://github.com/Railsmon/wisland-moss/releases/latest) 中的 `wsl-moss-0.5.1-no-runtime.zip` 并解压，或克隆仓库：
    ```bash
    git clone https://github.com/Railsmon/wisland-moss.git
    ```
@@ -46,7 +46,7 @@
 - **快速启动**：独立快速启动页，支持拖放应用与文件夹，自动提取高清图标。
 - **无线设备电量**：支持蓝牙 / BLE 与 2.4G 无线接收器设备电量识别与休眠缓存，常驻展示在灵动岛上；蓝牙耳机优先占位，充电中高亮显示，可设置收起态电量位数量（1–3）。
 - **蓝牙设备面板**：点控制中心「蓝牙」磁贴会列出已配对设备与电量，可扫描附近设备并直接发起配对；系统不允许配对时一键跳到 Windows 蓝牙设置。
-- **专注与健康提醒**：内置番茄钟计时与喝水、久坐健康提醒；两个健康提醒都关掉后计时器彻底停止，不再后台空转。
+- **专注与健康提醒**：内置番茄钟计时与喝水、久坐健康提醒；单独关闭久坐提醒后立即停止计时，重新打开从 0 开始，两个健康提醒都关掉后计时器彻底停止。
 - **消息提醒与智能唤起**：
   - 监听 Windows Toast 通知（需在 QQ 设置 → 消息通知开启「系统通知」）与任务栏闪烁；
   - 点击 QQ / 微信通知或 Dock 图标时，已运行状态下直接通过热键（QQ 默认 `Ctrl+Alt+Z`、微信默认 `Ctrl+Alt+W`）唤起真实聊天窗口，避免重复打开登录框或白屏。

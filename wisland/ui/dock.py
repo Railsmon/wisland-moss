@@ -207,6 +207,8 @@ class DockBar(QtWidgets.QWidget):
         # 拖入 / 拖出交互状态
         self._drop_active = False
         self._drop_insert_slot = -1
+        self._drop_feedback = ""
+        self._drop_feedback_t = 0.0
         self._press_idx = -1
         self._press_pos = QtCore.QPointF()
         self._dragging = False
@@ -216,6 +218,7 @@ class DockBar(QtWidgets.QWidget):
         # 自动隐藏状态
         self._hidden_by_auto = False
         self._auto_leave_at = 0.0
+        self._island_expanded = False
 
         self._t = QtCore.QTimer(self, interval=8, timeout=self._tick)
         self._t.setTimerType(Qt.TimerType.PreciseTimer)
@@ -338,8 +341,30 @@ class DockBar(QtWidgets.QWidget):
             except Exception:  # noqa: BLE001
                 pass
 
+    def set_island_expanded(self, on: bool):
+        """灵动岛展开期间暂停 Dock 自动隐藏，避免两个窗口抢鼠标/焦点；不改变 Dock 显示层级。"""
+        self._island_expanded = bool(on)
+        self._auto_leave_at = 0.0
+        if not on and self._enabled() and self._auto_hide() and self._auto_timer.isActive():
+            self._poll_auto_hide()
+
+    def diagnose(self) -> dict:
+        return {
+            "state": "dragging" if self._dragging else ("drop_target" if self._drop_active else
+                     ("hidden_auto" if self._hidden_by_auto else ("visible" if self.isVisible() else "hidden"))),
+            "enabled": self._enabled(),
+            "visible": bool(self.isVisible()),
+            "auto_hide": self._auto_hide(),
+            "hidden_by_auto": self._hidden_by_auto,
+            "z_mode": self._z_mode(),
+            "icons": len(self.icons),
+            "island_expanded": self._island_expanded,
+            "timers": {"run": self._run_timer.isActive(), "auto": self._auto_timer.isActive(),
+                       "anim": self._t.isActive()},
+        }
+
     def _poll_auto_hide(self):
-        if not self._enabled() or not self._auto_hide() or self._drop_active or self._dragging:
+        if not self._enabled() or not self._auto_hide() or self._drop_active or self._dragging or self._island_expanded:
             return
         scr = QtGui.QGuiApplication.primaryScreen()
         if not scr:
@@ -1150,21 +1175,57 @@ class DockBar(QtWidgets.QWidget):
                 return lidx
         return len(cfg.get("launcher") or [])
 
+    SUPPORTED_DROP_EXTS = {".exe", ".lnk", ".url", ".bat", ".cmd"}
+
+    @staticmethod
+    def _validate_drop_paths(paths: list[str]) -> tuple[list[str], list[str]]:
+        """区分可添加项与不支持项，返回 (accepted, reasons)。目录/应用/快捷方式可添加，其它给出原因。"""
+        accepted: list[str] = []
+        reasons: list[str] = []
+        for p in paths:
+            try:
+                if not p or not os.path.exists(p):
+                    reasons.append(f"{os.path.basename(p) or p}：路径不存在")
+                    continue
+                if os.path.isdir(p) or os.path.splitext(p)[1].lower() in SUPPORTED_DROP_EXTS:
+                    accepted.append(p)
+                else:
+                    reasons.append(f"{os.path.basename(p)}：不支持的文件类型（仅支持应用、快捷方式、脚本和文件夹）")
+            except Exception as e:  # noqa: BLE001
+                reasons.append(f"{os.path.basename(p) or p}：{e}")
+        return accepted, reasons
+
+    def _show_drop_feedback(self, text: str):
+        if not text:
+            return
+        self._drop_feedback = text
+        self._drop_feedback_t = time.monotonic()
+        QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), text, self)
+
     def dragEnterEvent(self, e):
-        if self._drop_paths(e.mimeData()):
+        paths = self._drop_paths(e.mimeData())
+        accepted, reasons = self._validate_drop_paths(paths)
+        if accepted:
+            self._drop_active = True
+            self._drop_insert_slot = self._compute_drop_slot(e.position())
+            if reasons:
+                self._show_drop_feedback(f"已忽略 {len(reasons)} 个不支持的项目")
+            self.update()
+            e.acceptProposedAction()
+        else:
+            if paths:
+                self._show_drop_feedback(reasons[0] if reasons else "无法识别拖入的文件")
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        accepted, _reasons = self._validate_drop_paths(self._drop_paths(e.mimeData()))
+        if accepted:
             self._drop_active = True
             self._drop_insert_slot = self._compute_drop_slot(e.position())
             self.update()
             e.acceptProposedAction()
         else:
-            e.ignore()
-
-    def dragMoveEvent(self, e):
-        if self._drop_paths(e.mimeData()):
-            self._drop_insert_slot = self._compute_drop_slot(e.position())
-            self.update()
-            e.acceptProposedAction()
-        else:
+            self._drop_active = False
             e.ignore()
 
     def dragLeaveEvent(self, e):
@@ -1174,23 +1235,33 @@ class DockBar(QtWidgets.QWidget):
 
     def dropEvent(self, e):
         paths = self._drop_paths(e.mimeData())
+        accepted, reasons = self._validate_drop_paths(paths)
         slot = self._drop_insert_slot
         self._drop_active = False
         self._drop_insert_slot = -1
-        if not paths:
+        if not accepted:
+            self._show_drop_feedback(reasons[0] if reasons else "没有可添加的项目")
             self.update()
             e.ignore()
             return
         items = list(cfg.get("launcher") or [])
         existing = {os.path.normcase(os.path.normpath(expand(str(it.get("path") or "")))) for it in items}
         new_entries = []
-        for p in paths:
-            if not p or not os.path.exists(p):
-                continue
+        dup = 0
+        for p in accepted:
             norm = os.path.normcase(os.path.normpath(p))
             if norm in existing:
+                dup += 1
                 continue
-            new_entries.append(make_launch_entry(p))
+            try:
+                entry = make_launch_entry(p)
+            except Exception as err:  # noqa: BLE001
+                reasons.append(f"{os.path.basename(p)}：{err}")
+                continue
+            if not entry or not entry.get("path"):
+                reasons.append(f"{os.path.basename(p)}：无法创建 Dock 项目")
+                continue
+            new_entries.append(entry)
             existing.add(norm)
         if new_entries:
             ins = len(items) if slot < 0 or slot > len(items) else slot
@@ -1203,9 +1274,25 @@ class DockBar(QtWidgets.QWidget):
             if pg and pg.inner is not None:
                 pg.inner.build_launcher()
             self.items_changed.emit()
-        else:
+            msg = f"已添加 {len(new_entries)} 个项目"
+            extra = []
+            if dup:
+                extra.append(f"{dup} 个已在 Dock 中")
+            if reasons:
+                extra.append(f"{len(reasons)} 个失败")
+            if extra:
+                msg += "；" + "，".join(extra)
+            self._show_drop_feedback(msg)
             self.update()
-        e.acceptProposedAction()
+            e.acceptProposedAction()
+        else:
+            if dup and not reasons:
+                self._show_drop_feedback("这个项目已经在 Dock 中了")
+            elif reasons:
+                self._show_drop_feedback(reasons[0] if len(reasons) == 1 else
+                                         f"{len(reasons)} 个项目无法添加：{reasons[0]}")
+            self.update()
+            e.ignore()
 
     # ---------------------------------------------------------------- 绘制（5种背景样式 + 0~100% 透明度）
     def _paint_shelf(self, p: QtGui.QPainter, shelf: QtCore.QRectF, edge: str):
@@ -1290,13 +1377,41 @@ class DockBar(QtWidgets.QWidget):
         show_refl = self._show_reflection()
         refl = round(icon * self.REFLECT) if show_refl else 0
 
-        # 拖入外部文件时绘制提示边框
+        # 拖入外部文件时绘制提示边框 + 明确的插入目标线
         if self._drop_active:
             p.setPen(QtGui.QPen(theme.on_color(), 2, Qt.PenStyle.DashLine))
             fill = QtGui.QColor(theme.on_color())
             fill.setAlpha(36)
             p.setBrush(fill)
             p.drawRoundedRect(self._shelf_rect.adjusted(-4, -4, 4, 4), 14, 14)
+            slot = self._drop_insert_slot
+            cands = [(di.launcher_idx, r) for di, r in zip(self.icons, self._cur_rects)
+                     if di.launcher_idx >= 0 and r is not None]
+            if cands and slot >= 0:
+                forward = [r for lid, r in cands if lid >= slot]
+                ref = min(forward, key=lambda r: self._axis_center(r)) if forward else max(
+                    cands, key=lambda x: self._axis_center(x[1]))[1]
+                col = theme.sem("info")
+                p.setPen(QtGui.QPen(col, 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                pad = 6.0
+                if self._is_vertical():
+                    y = ref.top() - 3 if forward else ref.bottom() + 3
+                    x0 = self._shelf_rect.left() + 6
+                    x1 = self._shelf_rect.right() - 6
+                    p.drawLine(QtCore.QPointF(x0, y), QtCore.QPointF(x1, y))
+                    p.setBrush(col)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.drawEllipse(QtCore.QPointF(x0, y), 3.5, 3.5)
+                    p.drawEllipse(QtCore.QPointF(x1, y), 3.5, 3.5)
+                else:
+                    x = ref.left() - 3 if forward else ref.right() + 3
+                    y0 = self._shelf_rect.top() + 4
+                    y1 = self._shelf_rect.bottom() - pad
+                    p.drawLine(QtCore.QPointF(x, y0), QtCore.QPointF(x, y1))
+                    p.setBrush(col)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.drawEllipse(QtCore.QPointF(x, y0), 3.5, 3.5)
+                    p.drawEllipse(QtCore.QPointF(x, y1), 3.5, 3.5)
 
         order = sorted(range(len(self.icons)), key=lambda i: self._cur_scales[i])
         for i in order:

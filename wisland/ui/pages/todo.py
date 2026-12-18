@@ -117,6 +117,22 @@ class TodoPage(Page):
         due = it.get("due", "") or ""
         due_lbl = Label(f"🕓 {due}" if due else "", 10.5, level=3, num=True)
 
+        def _start_focus():
+            focus = getattr(self.ctx, "focus", None)
+            if focus is None:
+                return
+            if hasattr(focus, "start_focus_for_todo"):
+                focus.start_focus_for_todo(item_id, text)
+            else:
+                focus.start_focus()
+            isl = getattr(self.ctx, "island", None)
+            if isl is not None and hasattr(isl, "expand"):
+                isl.expand("focus")
+
+        focus_btn = IconButton(G.TIMER, 22, 11, "为此待办开始专注")
+        focus_btn.setEnabled(not done)
+        focus_btn.clicked.connect(_start_focus)
+
         pin = IconButton(G.PIN, 22, 11, "置顶 / 取消置顶")
         pin.set_active(bool(it.get("pinned")))
         pin.clicked.connect(lambda: self.ctx.todo.pin(item_id))
@@ -124,7 +140,7 @@ class TodoPage(Page):
         rm.clicked.connect(lambda: self.ctx.todo.remove(item_id))
 
         row = Card(radius=14)
-        body = hbox(chk, (vbox(lbl, due_lbl, spacing=1), 1), pin, rm, spacing=6, margins=(8, 6, 6, 6))
+        body = hbox(chk, (vbox(lbl, due_lbl, spacing=1), 1), focus_btn, pin, rm, spacing=6, margins=(8, 6, 6, 6))
         row.setLayout(body)
         return row
 

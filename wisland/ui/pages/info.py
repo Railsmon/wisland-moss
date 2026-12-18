@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -115,6 +116,8 @@ class StocksPage(Page):
         self.status = Label("", 11.5, level=3, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.add_btn = IconButton(G.ADD, 28, 12, "添加自选（代码 / 名称 / 拼音）")
         self.add_btn.clicked.connect(self._start_add)
+        refresh = IconButton(G.REFRESH, 28, 12, "刷新行情")
+        refresh.clicked.connect(lambda: self.ctx.stocks.refresh())
         self.add_edit = LineEdit("代码 / 名称 / 拼音，回车搜索")
         self.add_edit.setFixedWidth(220)
         self.add_edit.setFixedHeight(30)
@@ -140,7 +143,7 @@ class StocksPage(Page):
         lay.addStretch(1)
         self.err = Label("", 12, level=2, align=Qt.AlignmentFlag.AlignCenter)
         self.err.hide()
-        self.setLayout(vbox(hbox(self.seg, None, self.add_edit, self.status, self.add_btn, spacing=6),
+        self.setLayout(vbox(hbox(self.seg, None, self.add_edit, self.status, refresh, self.add_btn, spacing=6),
                             self.detail, self.err, (sc, 1), spacing=8))
 
     def _market(self, i):
@@ -165,13 +168,24 @@ class StocksPage(Page):
         self.status.hide()
         self.add_edit.clear()
         self.add_edit.show()
-        self.want_focus()
-        self.add_edit.setFocus()
+        self._add_guard_until = time.monotonic() + 0.6
+
+        def _focus_edit():
+            if not self.add_edit.isVisible():
+                return
+            self.want_focus()
+            self.add_edit.setFocus()
+
+        # 灵动岛是 WS_EX_NOACTIVATE 的 Tool 窗口，request_focus 解除该标志后窗口激活是异步的；
+        # 立刻 setFocus 会被随后到达的激活事件抢走，触发 FocusOut 把输入框当场收起。
+        QtCore.QTimer.singleShot(0, _focus_edit)
+        QtCore.QTimer.singleShot(90, _focus_edit)
 
     def _end_add(self):
         self.add_edit.hide()
         self.add_btn.show()
         self.status.show()
+        self._add_guard_until = 0.0
         if self.island is not None:
             self.island.release_focus()
 
@@ -217,7 +231,9 @@ class StocksPage(Page):
         if obj is self.add_edit and ev.type() == QtCore.QEvent.Type.KeyPress and ev.key() == Qt.Key.Key_Escape:
             self._end_add()
             return True
-        if obj is self.add_edit and ev.type() == QtCore.QEvent.Type.FocusOut and not self.add_edit.text().strip():
+        if (obj is self.add_edit and ev.type() == QtCore.QEvent.Type.FocusOut
+                and not self.add_edit.text().strip()
+                and time.monotonic() >= getattr(self, "_add_guard_until", 0.0)):
             self._end_add()
         return False
 
@@ -460,13 +476,6 @@ class WeatherPage(Page):
         self.chip_row.setContentsMargins(0, 0, 0, 0)
         self.add_btn = IconButton(G.ADD, 28, 12, "添加城市")
         self.add_btn.clicked.connect(self._start_add)
-        self.add_edit = LineEdit("城市名")
-        self.add_edit.setFixedWidth(220)
-        self.add_edit.setFixedHeight(30)
-        self.add_edit.hide()
-        self.add_edit.focus_wanted.connect(self.want_focus)
-        self.add_edit.returnPressed.connect(self._do_add)
-        self.add_edit.installEventFilter(self)
         refresh = IconButton(G.REFRESH, 28, 12, "刷新")
         refresh.clicked.connect(lambda: ctx.weather.refresh())
         head = QtWidgets.QHBoxLayout()
@@ -474,9 +483,10 @@ class WeatherPage(Page):
         head.setContentsMargins(0, 0, 0, 0)
         head.addLayout(self.chip_row)
         head.addWidget(self.add_btn)
-        head.addWidget(self.add_edit)
         head.addStretch(1)
         self.msg = Label("", 11.5, level=3)
+        self._msg_timer = QtCore.QTimer(self, singleShot=True, interval=4500)
+        self._msg_timer.timeout.connect(lambda: (self.msg.setText(""), self.msg.setToolTip("")))
         head.addWidget(self.msg)
         head.addWidget(refresh)
 
@@ -495,7 +505,51 @@ class WeatherPage(Page):
         self.body.setLayout(vbox(hbox((left, 1), self.daily, spacing=16), self.facts, self.hourly, spacing=6))
         self.err = Label("", 13, level=2, align=Qt.AlignmentFlag.AlignCenter, wrap=True)
         self.err.hide()
-        self.setLayout(vbox(head, (self.body, 1), self.err, spacing=8))
+
+        # 添加城市：直接占用岛内天气页的正文区域（不弹独立窗口），点 + 立即出现面板；
+        # 输入框外还带常用城市快捷按钮，即使窗口焦点没抢到也能一键添加。
+        self._add_busy = False
+        self._pending_add_name = None
+        self.add_panel = Card(radius=16)
+        self.add_edit = LineEdit("例如：长沙、Tokyo、New York")
+        self.add_edit.setFixedHeight(38)
+        self.add_edit.focus_wanted.connect(self.want_focus)
+        self.add_edit.returnPressed.connect(self._do_add)
+        self.add_edit.installEventFilter(self)
+        self.add_ok = PillButton("添加", G.CHECK, height=34, primary=True)
+        self.add_ok.clicked.connect(self._do_add)
+        self.add_cancel = PillButton("取消", height=34)
+        self.add_cancel.clicked.connect(self._end_add)
+        self.add_status = Label("", 12, level=2, wrap=True)
+        self.add_status.setFixedHeight(38)
+        self.quick_btns: list[PillButton] = []
+        quick = ["北京", "上海", "广州", "深圳", "长沙", "成都", "东京", "首尔", "伦敦", "纽约"]
+        grid = QtWidgets.QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
+        for j, name in enumerate(quick):
+            b = PillButton(name, height=28)
+            b.clicked.connect(lambda _=False, n=name: self._quick_add(n))
+            grid.addWidget(b, j // 5, j % 5)
+            self.quick_btns.append(b)
+        for c in range(5):
+            grid.setColumnStretch(c, 1)
+        title = Label("添加城市", 14, W.DemiBold)
+        hint = Label("输入城市名后按回车，或直接点常用城市", 11.5, level=3)
+        self.add_panel.setLayout(vbox(
+            hbox(title, None, self.add_cancel, spacing=8),
+            hint,
+            hbox(self.add_edit, self.add_ok, spacing=8),
+            Label("常用城市", 11.5, level=3),
+            grid,
+            self.add_status,
+            None,
+            spacing=8, margins=(16, 14, 16, 12),
+        ))
+        self.add_panel.hide()
+
+        self.setLayout(vbox(head, (self.body, 1), (self.add_panel, 1), self.err, spacing=8))
         ctx.weather.cities_updated.connect(self.set_cities)
         ctx.weather.city_added.connect(self._added)
 
@@ -524,8 +578,19 @@ class WeatherPage(Page):
         for c, d in zip(self.chips, data):
             c.default = c.idx == 0
             c.set_info(f"{round(d['temp'])}°" if d.get("temp") is not None else "--°", weather_glyph(d.get("icon")))
-        self.sel = min(self.sel, max(0, len(data) - 1))
+        pending = getattr(self, "_pending_select", None)
+        if pending and pending in names:
+            self.sel = names.index(pending)
+            self._pending_select = None
+        else:
+            self.sel = min(self.sel, max(0, len(data) - 1))
         self.select(self.sel)
+        toast = getattr(self, "_pending_toast", None)
+        if toast:
+            self._pending_toast = None
+            self.msg.setToolTip(toast)
+            self.msg.setText(toast)
+            self._msg_timer.start()
 
     def select(self, i: int):
         self.sel = i
@@ -591,70 +656,112 @@ class WeatherPage(Page):
         self.ctx.weather.remove_city(i)
 
     def _start_add(self):
-        self.add_btn.hide()
+        if self.add_panel.isVisible():
+            self._focus_add()
+            return
+        self._add_busy = False
         self.add_edit.clear()
-        self.add_edit.show()
-        self.want_focus()
-        self.add_edit.setFocus()
-        # 点到输入框以外的任何地方就取消（灵动岛内外都算）
-        import ctypes
-        u32 = ctypes.WinDLL("user32")
-        st = {"armed": False}
-        if getattr(self, "_add_watch", None) is None:
-            self._add_watch = QtCore.QTimer(self, interval=25)
+        self._set_add_enabled(True)
+        self._set_add_status("", None)
+        self._msg_timer.stop()
+        self.msg.setText("")
+        self.body.hide()
+        self.err.hide()
+        self.add_panel.show()
+        if self.island is not None:
+            self.island.request_focus()
+        # 灵动岛是 WS_EX_NOACTIVATE 的 Tool 窗口，解除该标志后系统激活是异步的：
+        # 多补几次聚焦，避免紧接着到达的激活事件把输入框焦点抢走。
+        QtCore.QTimer.singleShot(0, self._focus_add)
+        QtCore.QTimer.singleShot(70, self._focus_add)
+        QtCore.QTimer.singleShot(160, self._focus_add)
 
-        def tick():
-            if not self.add_edit.isVisible():
-                self._add_watch.stop()
-                return
-            down = any(u32.GetAsyncKeyState(k) & 0x8000 for k in (0x01, 0x02))
-            if not st["armed"]:
-                st["armed"] = not down
-                return
-            if down:
-                r = QtCore.QRect(self.add_edit.mapToGlobal(QtCore.QPoint(0, 0)), self.add_edit.size())
-                if not r.contains(QtGui.QCursor.pos()):
-                    self._end_add()
-        try:
-            self._add_watch.timeout.disconnect()
-        except (RuntimeError, TypeError):
-            pass
-        self._add_watch.timeout.connect(tick)
-        self._add_watch.start()
+    def _focus_add(self):
+        if not self.add_panel.isVisible() or self._add_busy:
+            return
+        if self.island is not None:
+            self.island.request_focus()
+        self.add_edit.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _set_add_enabled(self, on: bool):
+        self.add_edit.setEnabled(on)
+        self.add_ok.setEnabled(on)
+        for b in self.quick_btns:
+            b.setEnabled(on)
+
+    def _set_add_status(self, text: str, color):
+        self.add_status.setText(text or "")
+        self.add_status.set_color(color)
+
+    def _quick_add(self, name: str):
+        if self._add_busy:
+            return
+        self.add_edit.setText(name)
+        self._do_add()
 
     def _end_add(self):
-        self.add_edit.hide()
-        self.add_btn.show()
-        if getattr(self, "_add_watch", None) is not None:
-            self._add_watch.stop()
+        self.add_panel.hide()
+        self._add_busy = False
+        self._set_add_enabled(True)
+        if self.data:
+            self.err.hide()
+            self.body.show()
         if self.island is not None:
             self.island.release_focus()
 
     def _do_add(self):
+        if self._add_busy:
+            return
         q = self.add_edit.text().strip()
-        if q:
-            self.msg.setText(f"正在查找 {q}…")
-            self.ctx.weather.add_city(q)
-        self._end_add()
+        if not q:
+            self._set_add_status("请输入城市名", theme.down())
+            self.add_edit.setFocus()
+            return
+        self._add_busy = True
+        self._pending_add_name = q
+        self._set_add_enabled(False)
+        self._set_add_status(f"正在查找 {q}…", None)
+        self.ctx.weather.add_city(q)
 
     def _added(self, ok: bool, text: str):
+        self._add_busy = False
+        self._set_add_enabled(True)
+        self.msg.setToolTip(text)
         self.msg.setText(text)
+        self._msg_timer.start()
         if ok:
-            self.sel = len(self.data)       # 新城市在末尾，刷新后选中它
-        QtCore.QTimer.singleShot(4000, lambda: self.msg.setText(""))
+            self._pending_select = self._pending_add_name
+            self._pending_toast = text
+            self.sel = max(0, len(self.data) - 1)
+            self.add_panel.hide()
+            self._set_add_status("", None)
+            if self.data:
+                self.err.hide()
+                self.body.show()
+            if self.island is not None:
+                self.island.release_focus()
+            return
+        if self.add_panel.isVisible():
+            self._set_add_status(text or "添加失败，请检查城市名或网络后重试", theme.down())
+            self.add_edit.selectAll()
+            self._focus_add()
 
     def eventFilter(self, obj, ev):
-        if obj is self.add_edit and ev.type() == QtCore.QEvent.Type.KeyPress and ev.key() == Qt.Key.Key_Escape:
+        if (obj is self.add_edit and ev.type() == QtCore.QEvent.Type.KeyPress
+                and ev.key() == Qt.Key.Key_Escape):
             self._end_add()
             return True
-        if obj is self.add_edit and ev.type() == QtCore.QEvent.Type.FocusOut and not self.add_edit.text().strip():
-            self._end_add()
         return False
 
     def on_show(self):
         super().on_show()
         if self.data:
             self.select(self.sel)
+
+    def on_hide(self):
+        super().on_hide()
+        if self.add_panel.isVisible():
+            self._end_add()
 
 
 class Facts(QtWidgets.QWidget, Themed):

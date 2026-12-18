@@ -233,6 +233,8 @@ class StockService(QtCore.QObject):
         if self._busy or not self._running:
             return
         self._busy = True
+        from ..core import netstate
+        netstate.mark("stocks", netstate.LOADING)
         run_bg(self._fetch, self.watchlist(), on_done=self._on_data, on_error=self._on_err)
 
     def _fetch(self, codes: list[str]) -> dict:
@@ -257,6 +259,8 @@ class StockService(QtCore.QObject):
             return
         self._fail_count = 0
         self.last = data
+        from ..core import netstate
+        netstate.mark("stocks", netstate.OK)
         try:
             self.updated.emit(data)
             self._check_alerts(data)
@@ -273,6 +277,9 @@ class StockService(QtCore.QObject):
         msg = "网络连接失败" if isinstance(e, _net.TransportError) else f"行情获取失败：{str(e)[:80]}"
         self.last = {"markets": self.last.get("markets", {}), "status": {}, "time": time.time(),
                      "ok": False, "error": msg}
+        from ..core import netstate
+        netstate.mark("stocks", netstate.STALE if self.last.get("markets") and any(self.last["markets"].values())
+                      else netstate.classify(e), msg)
         self.updated.emit(self.last)
         self._schedule()
 

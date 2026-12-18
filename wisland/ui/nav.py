@@ -43,6 +43,8 @@ class NavBar(QtWidgets.QWidget):
         self.badges: dict[str, int] = {}
         self.edit_mode = False         # 右键开启的“调整栏位顺序”模式
         self._drag_from = -1
+        self._press_i = -1
+        self._long_reorder = False
         self._pos_x: dict[str, Spring] = {}      # 重排时：key -> x 偏移弹簧，丝滑过渡
         self.set_items(items, items[0][0])
         self._press_pos: QtCore.QPoint | None = None
@@ -240,9 +242,13 @@ class NavBar(QtWidgets.QWidget):
             return
         self._set_hover(self._hit(e.position()))
         if self._press_pos is not None and (e.position().toPoint() - self._press_pos).manhattanLength() > 4:
-            # 在空白处按住并移动 -> 立即拖动灵动岛
-            self._press_pos = None
-            self.drag_requested.emit(QtGui.QCursor.pos())
+            self._lp.stop()
+            if self._press_i < 0:
+                # 空白处按住并移动 -> 立即拖动灵动岛；图标上的轻微移动不抢手势
+                self._press_pos = None
+                self.drag_requested.emit(QtGui.QCursor.pos())
+            else:
+                self._press_pos = None
 
     def leaveEvent(self, e):
         self._set_hover(-1)
@@ -257,21 +263,27 @@ class NavBar(QtWidgets.QWidget):
                 self._drag_from = i
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
+        self._press_i = i
+        self._press_pos = e.position().toPoint()
+        self._lp.start()
         if i >= 0:
             self.set_current(self.items[i][0], emit=True)
-            self._press_pos = None
-        else:
-            self._press_pos = e.position().toPoint()
 
     def mouseReleaseEvent(self, e):
         self._lp.stop()
         self._press_pos = None
+        self._press_i = -1
         if self.edit_mode:
+            was_long_press = self._long_reorder
             if self._drag_from >= 0:
                 self._drag_from = -1
-                self.setCursor(Qt.CursorShape.OpenHandCursor)
                 self.order_changed.emit([k for k, _, _ in self.items])
-            return
+            if was_long_press:
+                # 左键长按进入的排序：松手即退出，避免普通点击后一直停在虚线编辑态
+                self.set_edit_mode(False)
+            else:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self._long_reorder = False
 
     def contextMenuEvent(self, e):
         from .pages.system import styled_menu
@@ -285,7 +297,19 @@ class NavBar(QtWidgets.QWidget):
         self.edit_mode = bool(on)
         self._drag_from = -1
         self._press_pos = None
+        self._press_i = -1
+        self._long_reorder = False
+        self._lp.stop()
         self.setCursor(Qt.CursorShape.OpenHandCursor if on else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def _start_icon_reorder(self, index: int):
+        if index < 0 or index >= len(self.items) or self.items[index][0] == "home":
+            return
+        self.set_edit_mode(True)
+        self._long_reorder = True
+        self._drag_from = index
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
         self.update()
 
     def _swap(self, a: int, b: int):
@@ -300,6 +324,16 @@ class NavBar(QtWidgets.QWidget):
         self._kick()
 
     def _long_press(self):
+        i = self._press_i
+        if i >= 0:
+            # 主页固定不可排序；长按主页仍可拖动整个灵动岛
+            if i < len(self.items) and self.items[i][0] != "home":
+                self._start_icon_reorder(i)
+            else:
+                self._press_i = -1
+                self._press_pos = None
+                self.drag_requested.emit(QtGui.QCursor.pos())
+            return
         if self._press_pos is not None:
             self._press_pos = None
             self.drag_requested.emit(QtGui.QCursor.pos())
