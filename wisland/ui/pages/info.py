@@ -34,9 +34,15 @@ class StockList(QtWidgets.QWidget, Themed):
         self.rows: list[dict] = []
         self.sel = None
         self.hover = -1
+        self.empty_text = "自选为空，点右上角 + 添加"
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._hook_theme()
+
+    def set_empty_text(self, text: str):
+        self.empty_text = text
+        if not self.rows:
+            self.update()
 
     def set_rows(self, rows):
         self.rows = rows
@@ -69,7 +75,7 @@ class StockList(QtWidgets.QWidget, Themed):
         if not self.rows:
             p.setFont(ui_font(12))
             p.setPen(theme.text3())
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "自选为空，点右上角 + 添加")
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.empty_text)
             return
         w = self.width()
         for i, s in enumerate(self.rows):
@@ -110,21 +116,32 @@ class StocksPage(Page):
         super().__init__(ctx)
         self.data: dict = {}
         self.market = "a"
+        self._search_active = False
+        self._search_seq = 0
+        self._add_guard_until = 0.0
         self.seg = Segmented([n for _, n in MARKETS])
         self.seg.setFixedWidth(180)
         self.seg.changed.connect(self._market)
         self.status = Label("", 11.5, level=3, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.add_btn = IconButton(G.ADD, 28, 12, "添加自选（代码 / 名称 / 拼音）")
+        self.add_btn = IconButton(G.ADD, 28, 12, "搜索并添加自选（代码 / 名称 / 拼音）")
         self.add_btn.clicked.connect(self._start_add)
-        refresh = IconButton(G.REFRESH, 28, 12, "刷新行情")
-        refresh.clicked.connect(lambda: self.ctx.stocks.refresh())
-        self.add_edit = LineEdit("代码 / 名称 / 拼音，回车搜索")
-        self.add_edit.setFixedWidth(220)
+        self.refresh_btn = IconButton(G.REFRESH, 28, 12, "刷新行情")
+        self.refresh_btn.clicked.connect(lambda: self.ctx.stocks.refresh())
+        self.add_edit = LineEdit("搜索网络股票：代码 / 名称 / 拼音")
+        self.add_edit.setFixedWidth(280)
         self.add_edit.setFixedHeight(30)
         self.add_edit.hide()
         self.add_edit.focus_wanted.connect(self.want_focus)
-        self.add_edit.returnPressed.connect(self._do_search)
+        self.add_edit.returnPressed.connect(self._do_search_now)
+        self.add_edit.textChanged.connect(self._on_search_text)
         self.add_edit.installEventFilter(self)
+        self.cancel_btn = IconButton(G.CLOSE, 28, 12, "退出搜索")
+        self.cancel_btn.clicked.connect(self._end_add)
+        self.cancel_btn.hide()
+        self._search_timer = QtCore.QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(350)
+        self._search_timer.timeout.connect(self._do_search)
         # 分时卡片
         self.detail = Card(radius=16)
         self.d_name = Label("", 13, W.DemiBold)
@@ -136,15 +153,15 @@ class StocksPage(Page):
         self.list = StockList()
         self.list.picked.connect(self._pick)
         self.list.menu_requested.connect(self._row_menu)
-        sc = ScrollArea()
-        lay = QtWidgets.QVBoxLayout(sc.inner)
+        self.sc = ScrollArea()
+        lay = QtWidgets.QVBoxLayout(self.sc.inner)
         lay.setContentsMargins(0, 0, 4, 0)
         lay.addWidget(self.list)
         lay.addStretch(1)
         self.err = Label("", 12, level=2, align=Qt.AlignmentFlag.AlignCenter)
         self.err.hide()
-        self.setLayout(vbox(hbox(self.seg, None, self.add_edit, self.status, refresh, self.add_btn, spacing=6),
-                            self.detail, self.err, (sc, 1), spacing=8))
+        self.setLayout(vbox(hbox(self.seg, None, self.add_edit, self.cancel_btn, self.status, self.refresh_btn, self.add_btn, spacing=6),
+                            self.detail, self.err, (self.sc, 1), spacing=8))
 
     def _market(self, i):
         self.market = MARKETS[i][0]
@@ -153,6 +170,11 @@ class StocksPage(Page):
         self._render()
 
     def _pick(self, s):
+        if self._search_active:
+            code = s.get("code", "")
+            self._end_add()
+            self._add(code)
+            return
         self.d_name.setText(s.get("name") or s.get("code"))
         pct = s.get("pct")
         self.d_price.setText(f"{s.get('price') or '--'}   {pct:+.2f}%" if pct is not None else "--")
@@ -162,62 +184,116 @@ class StocksPage(Page):
         prev = s.get("prev_close")
         self.ctx.stocks.minute(code, lambda pts, prev=prev: self._minute(code, pts, prev))
 
-    # ---------- 添加 / 删除自选 ----------
-    def _start_add(self):
-        self.add_btn.hide()
-        self.status.hide()
-        self.add_edit.clear()
-        self.add_edit.show()
-        self._add_guard_until = time.monotonic() + 0.6
+    # ---------- 岛内搜索 / 添加自选 ----------
+    def _focus_search(self):
+        if not self._search_active or not self.add_edit.isVisible():
+            return
+        self.want_focus()
+        self.add_edit.setFocus()
 
-        def _focus_edit():
-            if not self.add_edit.isVisible():
-                return
-            self.want_focus()
-            self.add_edit.setFocus()
+    def _start_add(self):
+        if self._search_active:
+            self._focus_search()
+            return
+        self._search_active = True
+        self._search_seq += 1
+        self.detail.hide()
+        self.seg.hide()
+        self.status.hide()
+        self.refresh_btn.hide()
+        self.add_btn.hide()
+        self.add_edit.blockSignals(True)
+        self.add_edit.clear()
+        self.add_edit.blockSignals(False)
+        self.add_edit.show()
+        self.cancel_btn.show()
+        self.list.sel = None
+        self.list.set_empty_text("输入代码、名称或拼音，搜索网络股票")
+        self.list.set_rows([])
+        self._add_guard_until = time.monotonic() + 0.6
 
         # 灵动岛是 WS_EX_NOACTIVATE 的 Tool 窗口，request_focus 解除该标志后窗口激活是异步的；
         # 立刻 setFocus 会被随后到达的激活事件抢走，触发 FocusOut 把输入框当场收起。
-        QtCore.QTimer.singleShot(0, _focus_edit)
-        QtCore.QTimer.singleShot(90, _focus_edit)
+        QtCore.QTimer.singleShot(0, self._focus_search)
+        QtCore.QTimer.singleShot(90, self._focus_search)
 
     def _end_add(self):
+        self._search_timer.stop()
+        self._search_seq += 1
+        self._search_active = False
         self.add_edit.hide()
-        self.add_btn.show()
+        self.cancel_btn.hide()
+        self.seg.show()
         self.status.show()
+        self.refresh_btn.show()
+        self.add_btn.show()
+        self.list.set_empty_text("自选为空，点右上角 + 添加")
         self._add_guard_until = 0.0
+        self._render()
         if self.island is not None:
             self.island.release_focus()
 
+    def _on_search_text(self, text):
+        if not self._search_active:
+            return
+        self._search_timer.stop()
+        q = (text or "").strip()
+        if not q:
+            self._search_seq += 1
+            self.list.set_empty_text("输入代码、名称或拼音，搜索网络股票")
+            self.list.set_rows([])
+            return
+        self._search_timer.start()
+
+    def _do_search_now(self):
+        self._search_timer.stop()
+        self._do_search()
+
     def _do_search(self):
+        if not self._search_active:
+            return
         q = self.add_edit.text().strip()
         if not q:
-            self._end_add()
             return
-        self.ctx.stocks.search(q, self._results)
+        self._search_seq += 1
+        seq = self._search_seq
+        self.list.set_empty_text("正在搜索网络股票…")
+        self.list.set_rows([])
+        self.ctx.stocks.search(q, lambda items, seq=seq: self._results(seq, items))
 
-    def _results(self, items):
-        from .system import styled_menu
-        self._end_add()
-        m = styled_menu(self)
-        if not items:
-            m.addAction("没有找到匹配的股票").setEnabled(False)
-        for it in items[:10]:
-            a = m.addAction(f"{it['name']}    {it['code']}")
-            a.triggered.connect(lambda _=False, c=it["code"]: self._add(c))
-        if self.island:
-            self.island.locks.add("menu")
-            m.aboutToHide.connect(lambda: self.island.locks.discard("menu"))
-        m.popup(QtGui.QCursor.pos())
+    def _results(self, seq, items):
+        if not self._search_active or seq != self._search_seq:
+            return
+        rows = []
+        seen = set()
+        for it in items or []:
+            code = str(it.get("code") or "").strip()
+            if not code or code.lower() in seen:
+                continue
+            seen.add(code.lower())
+            rows.append({"code": code, "name": it.get("name") or code, "price": None, "pct": None})
+            if len(rows) >= 20:
+                break
+        if not rows:
+            self.list.set_empty_text("没有找到匹配的股票")
+            self.list.set_rows([])
+            return
+        self.list.set_empty_text("没有找到匹配的股票")
+        self.list.set_rows(rows)
+        self.sc.verticalScrollBar().setValue(0)
 
     def _add(self, code):
         from ...services.stocks import market_of
+        if not code:
+            return
         self.ctx.stocks.add(code)
         i = [k for k, _ in MARKETS].index(market_of(code))
         self.seg.set_index(i)
         self._market(i)
 
     def _row_menu(self, row):
+        if self._search_active:
+            return
         from .system import styled_menu
         m = styled_menu(self)
         m.addAction(f"从自选删除 {row.get('name') or row.get('code')}").triggered.connect(
@@ -246,10 +322,12 @@ class StocksPage(Page):
 
     def set_data(self, d: dict):
         self.data = d
-        if self.active:
+        if self.active and not self._search_active:
             self._render()
 
     def _render(self):
+        if self._search_active:
+            return
         d = self.data or {}
         rows = (d.get("markets") or {}).get(self.market) or []
         st = (d.get("status") or {}).get(self.market, "")
@@ -266,6 +344,11 @@ class StocksPage(Page):
     def on_show(self):
         super().on_show()
         self._render()
+
+    def on_hide(self):
+        super().on_hide()
+        if self._search_active:
+            self._end_add()
 
 
 # ======================================================================== 天气

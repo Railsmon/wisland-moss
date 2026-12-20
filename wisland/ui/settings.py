@@ -568,7 +568,7 @@ class IslandPreviewBanner(QtWidgets.QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(92)
+        self.setFixedHeight(58)
 
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
@@ -633,10 +633,6 @@ class IslandPreviewBanner(QtWidgets.QWidget):
             p.setPen(theme.sem("danger"))
             p.drawText(QtCore.QRectF(x + 17, pr.y(), 42, pr.height()), Qt.AlignmentFlag.AlignVCenter, "25:00")
 
-        p.setFont(ui_font(11))
-        p.setPen(QtGui.QColor(P.text3))
-        p.drawText(QtCore.QRectF(r.x(), pr.bottom() + 8, r.width(), 22), Qt.AlignmentFlag.AlignCenter,
-                   "上方胶囊实时预览收起态显示的组件；左右停靠时将自动转为竖向紧凑排列")
 
 
 class SettingsWindow(QtWidgets.QWidget):
@@ -966,9 +962,9 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("启动与常规"))
         lay.addWidget(_build_card([
-            _setting_row("开机自启", sw_auto, "登录 Windows 时自动静默启动灵动moss"),
-            _setting_row("全屏时隐藏", sw_fs, "全屏游戏或播放全屏视频时自动隐藏灵动岛，健康提醒仍保留"),
-            _setting_row("在截图和录屏中隐藏", sw_cap, "开启后截图和录屏工具将跳过灵动岛窗口"),
+            _setting_row("开机自启", sw_auto),
+            _setting_row("全屏时隐藏", sw_fs),
+            _setting_row("在截图和录屏中隐藏", sw_cap),
         ]))
 
         hk_t = self._line_input(cfg.get("hotkeys.toggle", "Ctrl+Alt+I"), "如 Ctrl+Alt+I", width=160)
@@ -1423,13 +1419,13 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("样式与交互"))
         lay.addWidget(_build_card([
-            _setting_row("皮肤", seg_theme, "经典 / 奶油 / 毛玻璃浅深 / 悬浮云等配色，跟随背景自动为默认"),
-            _setting_row("玻璃透明度", glass_wrap, "对所有皮肤生效：0% 完全透明（不画底色、毛玻璃和边框，只保留内容），越高越不透明"),
-            _setting_row("设置界面外观", seg_ui, "设置窗口单独用浅色或深色；默认跟随上方皮肤"),
-            _setting_row("展开方式", seg_mode, "长关状态下双击灵动岛或由本界面切换恢复"),
-            _setting_row("收起时显示极简细边", sw_strip, "仅在贴边保留 4 像素细条，悬停即展开"),
-            _setting_row("可穿透模式", sw_pt, "鼠标可穿透收起态灵动岛，仅保留右键菜单"),
-            _setting_row("功能提示", sw_hint, "悬停图标、拖动、滚轮切页等操作时浮出说明；关掉后完全安静"),
+            _setting_row("皮肤", seg_theme),
+            _setting_row("玻璃透明度", glass_wrap),
+            _setting_row("设置界面外观", seg_ui),
+            _setting_row("展开方式", seg_mode),
+            _setting_row("收起时显示极简细边", sw_strip),
+            _setting_row("可穿透模式", sw_pt),
+            _setting_row("功能提示", sw_hint),
         ]))
 
         # ---- 自定义皮肤：基调 / 主色（可渐变）（选中「皮肤 → 自定义」时生效）----
@@ -1505,14 +1501,14 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("自定义皮肤"))
         lay.addWidget(_build_card([
-            _setting_row("基调", seg_base, "深色底更像悬浮玻璃，浅色底更透亮；改任意一项会自动切到「皮肤 → 自定义」"),
+            _setting_row("基调", seg_base),
             _setting_row("主色", color_wrap, "当前项底块、强调图标、开关与滑块都跟随这个颜色"),
-            _setting_row("主色渐变", sw_grad, "开启后主色到结束色线性过渡（结束色留空时按主色自动派生）"),
+            _setting_row("主色渐变", sw_grad),
         ]))
         lay.addWidget(_section_label("岛体外观"))
         lay.addWidget(_build_card([
-            _setting_row("形状", seg_shape, "胶囊圆润悬浮；刘海更方、贴近屏幕顶边"),
-            _setting_row("岛体大小", size_wrap, "只影响收起时岛体大小，放大后文字与图标依旧清晰"),
+            _setting_row("形状", seg_shape),
+            _setting_row("岛体大小", size_wrap),
         ]))
 
         # ---- 图标与样式：大小 / 底块 / 逐页换符号 ----
@@ -1548,9 +1544,9 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("图标与样式"))
         lay.addWidget(_build_card([
-            _setting_row("图标大小", icon_wrap, "导航栏图标整体缩放，80%–130%"),
-            _setting_row("图标底块", seg_icon_style, "给非当前项的图标垫一层浅底，圆形或药丸形"),
-            _setting_row("自定义图标", btn_glyph, "每个页面都能单独换：内置 20 个符号，或用自己的图片当图标"),
+            _setting_row("图标大小", icon_wrap),
+            _setting_row("图标底块", seg_icon_style),
+            _setting_row("自定义图标", btn_glyph),
         ]))
         lay.addWidget(_section_label("动画与采样"))
         lay.addWidget(_build_card([
@@ -1645,12 +1641,12 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("收起态轮换与优先级"))
         lay.addWidget(_build_card([
-            _setting_row("自动轮播", sw_cycle_auto, "关闭后固定展示默认内容；滚轮仍可手动切换"),
-            _setting_row("表情 / 信息轮换间隔", st_cycle, "0 = 不自动轮换；滚轮仍可手动切换视图"),
-            _setting_row("默认展示内容", seg_default, "停止轮播或临时通知结束后可回到这里选择的内容"),
-            _setting_row("总是显示表情", sw_always_pet, "收起态固定显示小形象，不再切回时间与天气"),
-            _setting_row("总是显示信息", sw_always_info, "收起态固定显示时间、天气与设备电量"),
-            _setting_row("通知临时覆盖", sw_notice, "关闭后普通消息只记录不抢占收起态；音量等操作反馈不受影响"),
+            _setting_row("自动轮播", sw_cycle_auto),
+            _setting_row("表情 / 信息轮换间隔", st_cycle),
+            _setting_row("默认展示内容", seg_default),
+            _setting_row("总是显示表情", sw_always_pet),
+            _setting_row("总是显示信息", sw_always_info),
+            _setting_row("通知临时覆盖", sw_notice),
             _setting_row("临时覆盖结束后", seg_restore),
         ]))
         prio_card = _card_frame()
@@ -1718,8 +1714,8 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_build_card([
             _setting_row("显示屏", cb_screen),
-            _setting_row("停靠边", seg_edge, "左侧 / 右侧停靠时收起态自动竖向收缩在屏幕两边"),
-            _setting_row("沿边位置", pos_wrap, "也可直接按住收起胶囊或展开导航栏拖放到屏幕任意边"),
+            _setting_row("停靠边", seg_edge),
+            _setting_row("沿边位置", pos_wrap),
         ]))
         return box
 
@@ -1749,12 +1745,12 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("收起态常驻组件"))
         lay.addWidget(_build_card([
-            island_opt("时间", "island.show_time", True, "关闭后仍可在展开顶栏查看"),
-            island_opt("天气", "island.show_weather", True, "显示天气图标与温度"),
-            island_opt("无线设备电量", "island.show_wireless", True, "收起时显示蓝牙耳机、鼠标等电量（耳机优先占位）"),
-            island_opt("电脑电量", "island.show_pc_battery", True, "显示笔记本电池电量，台式机自动隐藏"),
-            island_opt("番茄钟计时", "island.show_pomodoro", True, "番茄钟运行或暂停时在收起态显示剩余时间"),
-            island_opt("性能", "island.show_perf", False, "收起态显示 CPU 与内存占用（性能页实时采集）"),
+            island_opt("时间", "island.show_time", True),
+            island_opt("天气", "island.show_weather", True),
+            island_opt("无线设备电量", "island.show_wireless", True),
+            island_opt("电脑电量", "island.show_pc_battery", True),
+            island_opt("番茄钟计时", "island.show_pomodoro", True),
+            island_opt("性能", "island.show_perf", False),
         ]))
 
         order_holder = QtWidgets.QWidget()
@@ -1896,9 +1892,9 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("开启与窗口层级"))
         lay.addWidget(_build_card([
-            _setting_row("启用桌面 Dock 栏", sw_dock, "支持直接将软件/文件夹拖入 Dock 添加，或把图标拖出 Dock 删除"),
-            _setting_row("窗口层级", seg_z, "「普通不置顶」会被正常应用窗口自然遮挡，不会始终盖在最前面"),
-            _setting_row("靠近边缘自动隐藏", sw_autohide, "鼠标离开后隐藏，贴近屏幕停靠边自动呼出"),
+            _setting_row("启用桌面 Dock 栏", sw_dock),
+            _setting_row("窗口层级", seg_z),
+            _setting_row("靠近边缘自动隐藏", sw_autohide),
             _setting_row("停靠位置", seg_dedge),
             _setting_row("沿边位置", off_wrap),
             _setting_row("距屏幕边缘间距", st_margin),
@@ -1944,9 +1940,9 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("背景样式与透明度"))
         lay.addWidget(_build_card([
-            _setting_row("背景样式", seg_bg, "选择毛玻璃、纯色、紧贴胶囊、Nexus 3D 底托或完全无底板"),
-            _setting_row("背景透明度", op_wrap, "0% 为完全透明（只保留图标与倒影），100% 为不透明底板"),
-            _setting_row("背景圆角", st_rad, "胶囊样式会自动使用全圆角"),
+            _setting_row("背景样式", seg_bg),
+            _setting_row("背景透明度", op_wrap),
+            _setting_row("背景圆角", st_rad),
             _setting_row("显示底板边框高光", sw_border),
         ]))
 
@@ -1992,7 +1988,7 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(_build_card([
             _setting_row("图标大小", st_dsize),
             _setting_row("图标间距", st_dgap),
-            _setting_row("悬停放大倍数", zoom_wrap, "鼠标经过时周边图标波浪推开与放大倍率，1.0× 为关闭放大"),
+            _setting_row("悬停放大倍数", zoom_wrap),
             _setting_row("图标镜像倒影", sw_refl),
             _setting_row("悬停名称气泡", sw_lbl),
             _setting_row("已运行应用指示点", sw_dot),
@@ -2030,12 +2026,12 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("Dock 图标与系统快捷方式"))
         lay.addWidget(_build_card([
-            dock_item_opt("start", "开始菜单", "从 Dock 拖出可隐藏，也可在此重新开启"),
+            dock_item_opt("start", "开始菜单"),
             dock_item_opt("recycle", "回收站"),
             dock_item_opt("explorer", "资源管理器"),
             dock_item_opt("control", "控制面板"),
-            _setting_row("显示快速启动应用", sw_apps, "开启后与「快速启动」双向同步，拖入 Dock 也会同步添加到快速启动"),
-            _setting_row("快速启动列表", btn_manage, "提示：也可直接把图标拖出 Dock 栏外侧以删除"),
+            _setting_row("显示快速启动应用", sw_apps),
+            _setting_row("快速启动列表", btn_manage),
         ]))
 
         btn_dock_export = self._btn("导出布局")
@@ -2054,9 +2050,7 @@ class SettingsWindow(QtWidgets.QWidget):
         dal.addStretch(1)
         lay.addWidget(_section_label("Dock 布局备份与分享"))
         lay.addWidget(_build_card([
-            _setting_row("导入 / 导出 / 恢复", dock_act,
-                         "导出包含停靠边、图标大小间距、背景圆角透明度、悬停放大、倒影标签、运行标识和项目顺序。"
-                         "默认不包含本地应用绝对路径；无效文件不会破坏当前配置；导入前会自动备份，可一键恢复。"),
+            _setting_row("导入 / 导出 / 恢复", dock_act),
         ]))
         return box
 
@@ -2337,12 +2331,12 @@ class SettingsWindow(QtWidgets.QWidget):
         sw_f_link = ToggleSwitch(bool(cfg.get("focus.link_todo", True)))
         sw_f_link.toggled.connect(lambda on: (cfg.set("focus.link_todo", on), self.ctx.focus._emit()))
         lay.addWidget(_build_card([
-            _setting_row("专注模式", btn_open_focus, "在灵动岛上直接开始 / 暂停番茄倒计时"),
+            _setting_row("专注模式", btn_open_focus),
             _setting_row("专注时长", st_focus),
-            _setting_row("休息时长", st_break, "调整后从下一阶段开始生效"),
+            _setting_row("休息时长", st_break),
             _setting_row("阶段结束提示音", sw_sound),
-            _setting_row("专注期间自动免打扰", sw_f_dnd, "开启后专注期间只有重要的专注/健康提醒，普通消息不弹窗；专注结束自动恢复"),
-            _setting_row("待办与专注联动", sw_f_link, "可从待办直接开始专注，专注结束后标记关联待办完成"),
+            _setting_row("专注期间自动免打扰", sw_f_dnd),
+            _setting_row("待办与专注联动", sw_f_link),
         ]))
 
         lay.addWidget(_section_label("时长预设（最多 6 组）"))
@@ -2393,14 +2387,14 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("健康提醒"))
         lay.addWidget(_build_card([
-            _setting_row("喝水提醒", sw_water, "确认喝水后重新计时，达到每日目标后自动停止"),
+            _setting_row("喝水提醒", sw_water),
             _setting_row("提醒间隔", st_w_iv),
             _setting_row("每次记录", st_w_cup),
             _setting_row("每日目标", st_w_goal),
-            _setting_row("久坐提醒", sw_sit, "确认起身活动后重新计时"),
+            _setting_row("久坐提醒", sw_sit),
             _setting_row("久坐时长", st_sit),
             _setting_row("提醒时段", rng_w),
-            _setting_row("午休不提醒", sw_lunch, "午休时间内喝水与久坐都不弹提醒；专注计时中亦不打扰"),
+            _setting_row("午休不提醒", sw_lunch),
             _setting_row("午休时间", lunch_w),
         ]))
         return box
@@ -2547,7 +2541,7 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("当前设备"))
         lay.addWidget(_build_card([
-            _setting_row("设备电量扫描", btn_scan, "通过 Windows PnP / 蓝牙电量属性读取；蓝牙耳机由系统上报，USB 接收器耳机通常没有标准电量"),
+            _setting_row("设备电量扫描", btn_scan),
             dev_list_wrap,
         ]))
         lay.addWidget(_section_label("电量提醒与轮询"))
@@ -2555,11 +2549,6 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("低电量弹窗提醒", sw_low),
             _setting_row("低电量阈值", st_low),
             _setting_row("检测间隔", st_iv),
-        ]))
-        lay.addWidget(_section_label("收起态展示"))
-        lay.addWidget(_build_card([
-            _setting_row("耳机优先占位", sw_first, "有蓝牙耳机时排在前面，避免被键鼠挤出收起态"),
-            _setting_row("电量位数量", st_cnt, "收起态最多同时显示几个设备的电量（1–3，含蓝牙设备）"),
         ]))
         return box
 
@@ -2591,13 +2580,11 @@ class SettingsWindow(QtWidgets.QWidget):
         sw_enabled = make_sw("camera.enabled", True)
         sw_compact = make_sw("camera.show_in_compact", True)
         sw_notify = make_sw("camera.notify_on_start", True)
-        sw_appname = make_sw("camera.show_app_name", True)
         lay.addWidget(_section_label("摄像头使用提醒"))
         lay.addWidget(_build_card([
-            _setting_row("摄像头使用提醒总开关", sw_enabled, "关闭后不再提醒、收起态不显示标识，但检测状态仍继续更新"),
+            _setting_row("摄像头使用提醒总开关", sw_enabled),
             _setting_row("收起态显示摄像头活动", sw_compact, "使用期间持续显示标识，直到确认摄像头停止使用"),
-            _setting_row("开始使用时弹出通知", sw_notify, "只在开始使用时提醒一次，停止使用不重复打扰"),
-            _setting_row("显示使用摄像头的应用名", sw_appname, "仅在 Windows 系统记录可靠提供应用身份时展示，否则显示通用状态"),
+            _setting_row("开始使用时弹出通知", sw_notify),
         ]))
 
         lbl_state = QtWidgets.QLabel("")
@@ -2614,7 +2601,7 @@ class SettingsWindow(QtWidgets.QWidget):
         lbl_cap.setStyleSheet(f"color:{P.text3};background:transparent")
         btn_now = self._btn("立即检测")
 
-        status_rows = [lbl_state, lbl_check, lbl_cap]
+        status_rows = [lbl_state]
         status_wrap = QtWidgets.QWidget()
         status_wrap.setStyleSheet("background:transparent")
         sl = QtWidgets.QVBoxLayout(status_wrap)
@@ -2639,8 +2626,7 @@ class SettingsWindow(QtWidgets.QWidget):
             else:
                 d = {}
             st = d.get("state")
-            show_app = bool(cfg.get("camera.show_app_name", True))
-            lbl_state.setText("当前状态：" + state_text(d, with_app=show_app))
+            lbl_state.setText("当前状态：" + state_text(d, with_app=False))
             if st == STATE_IN_USE:
                 lbl_state.setStyleSheet(f"color:{P.danger};background:transparent")
             elif st == "unused":
@@ -2715,11 +2701,6 @@ class SettingsWindow(QtWidgets.QWidget):
                 rows.append(_setting_row(name, sw))
             lay.addWidget(_build_card(rows))
 
-        tip = QtWidgets.QLabel("关掉的项不再显示，性能页高度会跟着缩；CPU / 内存 / 显卡各自合并成一块。")
-        tip.setWordWrap(True)
-        tip.setFont(ui_font(11.5))
-        tip.setStyleSheet(f"color:{P.text3};background:transparent;padding:2px 4px")
-        lay.addWidget(tip)
         lay.addStretch(1)
         return box
 
@@ -2760,10 +2741,9 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("媒体与歌词"))
         lay.addWidget(_build_card([
-            _setting_row("播放时自动切到音乐视图", sw_auto, "暂停 8 秒后自动切回原视图"),
-            _setting_row("收起态显示滚动歌词", sw_lyr, "优先网易云同步歌词，未匹配时回退 LRCLIB"),
-            _setting_row("歌词显示模式", seg_lyr, "网易云歌词含翻译时可切换仅原文、双语或仅翻译"),
-            _setting_row("读取网易云本地日志", sw_ne, "获取歌名、进度与网易云歌曲 ID"),
+            _setting_row("播放时自动切到音乐视图", sw_auto),
+            _setting_row("收起态显示滚动歌词", sw_lyr),
+            _setting_row("歌词显示模式", seg_lyr),
         ]))
 
         def path_picker(key: str, placeholder: str):
@@ -2832,31 +2812,19 @@ class SettingsWindow(QtWidgets.QWidget):
                     notify.set_muted(k, bool(on))
             sw_m.toggled.connect(_toggle_mute)
             mute_wraps.append((app_name, sw_m))
-        lbl_hist = QtWidgets.QLabel("")
-        lbl_hist.setFont(ui_font(12))
-        lbl_hist.setStyleSheet(f"color:{P.text2};background:transparent")
         btn_clear_hist = self._btn("清理通知历史")
         hist_wrap = QtWidgets.QWidget()
         hwl = QtWidgets.QHBoxLayout(hist_wrap)
         hwl.setContentsMargins(0, 0, 0, 0)
         hwl.setSpacing(8)
-        hwl.addWidget(lbl_hist)
         hwl.addWidget(btn_clear_hist)
         hwl.addStretch(1)
-
-        def _refresh_hist():
-            n = len(getattr(notify, "history", []) or []) if notify is not None else 0
-            lbl_hist.setText(f"已记录 {n} 条（同一事件按来源应用 + 事件标识 + 时间窗口去重）")
 
         def _clear_hist():
             if notify is not None and hasattr(notify, "clear_history"):
                 notify.clear_history()
-                _refresh_hist()
 
         btn_clear_hist.clicked.connect(_clear_hist)
-        if notify is not None and hasattr(notify, "history_changed"):
-            notify.history_changed.connect(lambda *_: _refresh_hist())
-        _refresh_hist()
 
         lay.addWidget(_section_label("消息与邮件快捷打开路径"))
         lay.addWidget(_build_card([
@@ -3266,7 +3234,7 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("边框粗细", ov_ow, "0 = 不描边；一般 2–4 px 最清晰"),
             _setting_row("同时显示日语原文", sw_ov_jp, "关闭后只显示中文译文"),
             _setting_row("字幕智能折行（排版）", sw_ov_smart,
-                         "开启后按句末标点、逗号与日语语法边界断句/折行，长句均衡分行，不再从词中间硬切；关闭则按宽度逐字硬折。注意：这里只影响悬浮字幕显示排版，句子级断句/翻译提交在上方「实时字幕智能断句」开关"),
+                         "开启后按句末标点、逗号与日语语法边界断句/折行，长句均衡分行，不再从词中间硬切；关闭则按宽度逐字硬折。"),
             _setting_row("锁定位置（鼠标穿透）", sw_ov_lock,
                          "开启后鼠标点击会穿过悬浮字幕，不再挡住下方视频操作；要关闭请回到这里。位置可直接拖动悬浮字幕调整并自动记住"),
             _setting_row("悬浮字幕位置", btn_ov_reset, "默认在屏幕底部居中；拖动后位置自动保存，也可在悬浮字幕上右键 →「重新居中」"),
@@ -3397,7 +3365,7 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("天气"))
         lay.addWidget(_build_card([
-            _setting_row("默认城市", ed_city, "可在天气页右上角添加多个城市"),
+            _setting_row("默认城市", ed_city),
             _setting_row("OpenWeather Key", ed_owm),
             _setting_row("天气刷新间隔", st_w_iv),
         ]))
@@ -3407,10 +3375,13 @@ class SettingsWindow(QtWidgets.QWidget):
         st_pct = Stepper(int(float(cfg.get("stocks.pct_alert") or 3)), 1, 20, 1, "%")
         st_pct.changed.connect(lambda v: cfg.set("stocks.pct_alert", float(v)))
 
+        sw_stk_alert = ToggleSwitch(bool(cfg.get("stocks.alert_enabled", True)))
+        sw_stk_alert.toggled.connect(lambda on: cfg.set("stocks.alert_enabled", on))
         lay.addWidget(_section_label("自选股"))
         lay.addWidget(_build_card([
+            _setting_row("自选股票提醒", sw_stk_alert),
             _setting_row("交易时段行情间隔", st_stk_iv),
-            _setting_row("涨跌幅提醒步长", st_pct, "盘中涨跌每跨越此幅度弹出一次灵动岛提醒"),
+            _setting_row("涨跌幅提醒步长", st_pct),
         ]))
         return box
 
@@ -3438,14 +3409,14 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("待办事项"))
         lay.addWidget(_build_card([
-            _setting_row("打开待办", btn_open_todo, "在灵动岛上新增、完成、置顶与删除待办事项"),
-            _setting_row("到期提醒", sw_todo, "待办设置到期时间后，提前在灵动岛弹出提醒"),
+            _setting_row("打开待办", btn_open_todo),
+            _setting_row("到期提醒", sw_todo),
             _setting_row("提前提醒", st_todo),
         ]))
         lay.addWidget(_section_label("日程"))
         lay.addWidget(_build_card([
-            _setting_row("打开日程", btn_open_sch, "月历视图管理日程，支持导入 .ics 日历文件"),
-            _setting_row("日程提醒", sw_sch, "日程开始前提前在灵动岛弹出提醒"),
+            _setting_row("打开日程", btn_open_sch),
+            _setting_row("日程提醒", sw_sch),
             _setting_row("提前提醒", st_sch),
         ]))
         return box
@@ -3494,10 +3465,6 @@ class SettingsWindow(QtWidgets.QWidget):
                     it.widget().deleteLater()
             provs = list(cfg.get("usage.providers") or [])
             if not provs:
-                empty = QtWidgets.QLabel("暂未添加自定义 API 供应商，点击右上角「+ 添加」接入 GPT / Gemini / 千问 / 中转站")
-                empty.setFont(ui_font(11.5))
-                empty.setStyleSheet(f"color:{P.text2}")
-                prov_lay.addWidget(empty)
                 return
             rows = []
             for idx, pv in enumerate(provs):
@@ -3558,8 +3525,8 @@ class SettingsWindow(QtWidgets.QWidget):
 
         lay.addWidget(_section_label("额度监控与预警"))
         lay.addWidget(_build_card([
-            _setting_row("AI 额度面板", btn_open, "在灵动岛「用量」页分别展示各模型额度"),
-            _setting_row("Codex 额度", sw_codex, "读取本机 Codex CLI / 桌面端会话与剩余额度"),
+            _setting_row("AI 额度面板", btn_open),
+            _setting_row("Codex 额度", sw_codex),
             _setting_row("DeepSeek 额度", sw_ds, "统计翻译与实时字幕消耗并查询账户余额"),
             _setting_row("DeepSeek API Key", ed_ds, "支持余额查询与 AI 翻译"),
             _setting_row("低余额预警", sw_alert, "余额低于设定阈值时标记预警"),
@@ -3625,10 +3592,7 @@ class SettingsWindow(QtWidgets.QWidget):
         al.addWidget(lbl_time)
         al.addStretch(1)
 
-        lay.addWidget(_build_card([_setting_row(
-            "运行状态总览", act,
-            "检查灵动岛、Dock、后台服务、实时字幕模型、网络与翻译、天气、无线扫描、数据文件和线程。"
-            "诊断信息不会包含 API Key、账号密码或邮件验证码。")]))
+        lay.addWidget(_build_card([_setting_row("运行状态总览", act)]))
         lay.addWidget(view)
         refresh()
         return box
@@ -3872,8 +3836,8 @@ class SettingsWindow(QtWidgets.QWidget):
         btn_check.clicked.connect(_do_check)
         lay.addWidget(_build_card([
             _setting_row("灵动moss (Wisland)", act, REPO_URL),
-            _setting_row("启动时自动检测更新", sw_auto_upd, "开启后每次启动自动在后台检查新版本并在灵动岛提醒"),
-            _setting_row("版本状态", lbl_status, "自动检测 Railsmon/wisland-moss；下载会校验 SHA256，安装前先退出本程序"),
+            _setting_row("启动时自动检测更新", sw_auto_upd),
+            _setting_row("版本状态", lbl_status),
         ]))
         lay.addWidget(dl_card)
         return box

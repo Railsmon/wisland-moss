@@ -7,18 +7,38 @@ import sys
 import threading
 import time
 import traceback
+import json
 import winreg
 from types import SimpleNamespace
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .core import bg
-from .core.config import CONFIG_PATH, DATA_DIR, ROOT, cfg, expand
+from .core.config import CONFIG_PATH, DATA_DIR, ROOT, cfg, expand, diff_sections
+from .core.lifecycle import (LifecycleManager, ResourceRegistry,
+                             STOP_FIRST, STOP_NORMAL, STOP_LAST)
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+# 单实例互斥体和 IPC 管道必须全局唯一且一一对应（不随安装目录/版本变化），
+# 否则同一台电脑上复制一份目录或换一个安装路径就能同时跑两个实例、同时写同一份数据。
+INSTANCE_ID = "WislandMoss_SingleInstance_v1"
+MUTEX_NAME = "Local\\" + INSTANCE_ID
 SINGLE_KEY = "wisland-moss-single-ipc"
+IPC_COMMANDS = ("settings", "toggle", "quit")
+IPC_PROTO = 1               # IPC 消息协议版本：字段结构变更时 +1，版本不符会明确拒绝而不是静默执行
 _SINGLE_SERVER = None       # QLocalServer 必须保活，否则被 GC 后 IPC 就断了
-_SINGLE_MUTEX = None        # Windows 命名互斥体：同一安装目录只允许一个实例
+_SINGLE_MUTEX = None        # Windows 命名互斥体：全局只允许一个实例
+_QUIT_CLEANED = threading.Event()   # 退出清理跑完后置位：watchdog 靠它决定何时可以强退
+
+
+def _live_pipe_sig() -> str | None:
+    """实时字幕“流水线参数”签名：不含 live.overlay（悬浮字幕样式可热改，不应弹“需重开字幕”提示）。"""
+    try:
+        data = cfg.get("live") or {}
+        core = {k: v for k, v in data.items() if k != "overlay"} if isinstance(data, dict) else data
+        return json.dumps(core, sort_keys=True, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 class Actions(QtCore.QObject):
@@ -129,79 +149,218 @@ def set_autostart(on: bool):
                 pass
 
 
-def _lock_owner_alive() -> bool:
-    """锁文件里的进程是否真的还活着。
 
-    品牌启动器改名后（pythonw.exe → 灵动moss.exe），Qt 会因为「锁内记录的进程名」与
-    实际进程名不一致而永远判定锁有效；这里自己按 PID + 进程名判断，崩溃/被结束后能自动清理。
+
+def _ipc_request(cmd: str, rid: str = "") -> bytes:
+    """客户端请求：一行 JSON（版本 + 命令 + 请求号）。旧客户端发的纯文本命令服务端仍兼容。"""
+    return (json.dumps({"v": IPC_PROTO, "cmd": cmd, "id": rid}, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _ipc_reply(ok: bool, rid: str = "", reason: str = "", legacy: bool = False) -> bytes:
+    """服务端应答。legacy=True 时回旧版纯文本 OK/ERR，保证旧客户端还能用。"""
+    if legacy:
+        return b"OK" if ok else b"ERR"
+    payload = {"v": IPC_PROTO, "ok": bool(ok), "id": rid}
+    if reason:
+        payload["reason"] = reason
+    return (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _ipc_parse(payload: bytes) -> dict:
+    """解析请求，返回 {cmd, id, proto, legacy, bad}；解析不出来时 cmd 为空。"""
+    text = payload.decode("utf-8", "ignore").strip()
+    if not text:
+        return {"cmd": "", "id": "", "proto": 0, "legacy": True, "bad": False}
+    first = text.splitlines()[0].strip()
+    if not first.startswith("{"):
+        return {"cmd": first.lower(), "id": "", "proto": 0, "legacy": True, "bad": False}
+    try:
+        obj = json.loads(first)
+    except ValueError:
+        return {"cmd": "", "id": "", "proto": 0, "legacy": False, "bad": True}
+    if not isinstance(obj, dict):
+        return {"cmd": "", "id": "", "proto": 0, "legacy": False, "bad": True}
+    try:
+        proto = int(obj.get("v") or 0)
+    except (TypeError, ValueError):
+        proto = 0
+    return {"cmd": str(obj.get("cmd") or "").strip().lower(),
+            "id": str(obj.get("id") or ""),
+            "proto": proto, "legacy": False, "bad": False}
+
+
+def _ipc_verdict(reply: bytes) -> str:
+    """把应答判定成 "ok" / "err" / "unknown"，结构化 JSON 与旧版 OK/ERR 都认。"""
+    for line in reply.decode("utf-8", "ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("ok"), bool):
+                return "ok" if obj["ok"] else "err"
+            continue
+        if line == "OK":
+            return "ok"
+        if line == "ERR":
+            return "err"
+    return "unknown"
+
+
+def _ipc_decide(req: dict) -> tuple[bool, str, str]:
+    """根据解析结果决定是否执行，返回 (ok, reason, cmd)。与传输层解耦，便于单测。"""
+    cmd = req.get("cmd") or ""
+    if req.get("bad"):
+        return False, "请求格式无法解析", cmd
+    if not req.get("legacy") and int(req.get("proto") or 0) != IPC_PROTO:
+        return False, f"协议版本不一致（本机 {IPC_PROTO}，对端 {req.get('proto')}），请重启一次再试", cmd
+    if cmd not in IPC_COMMANDS:
+        return False, "未知命令", cmd
+    return True, "", cmd
+
+
+def _send_to_running(cmd: str = "settings", key: str | None = None,
+                     connect_ms: int = 500) -> bool:
+    """把请求转交给已在运行的实例（再点一次桌面图标 = 让它打开设置，而不是静默退出）。
+
+    协议：客户端发一行 JSON（v/cmd/id），服务端处理完回一行 JSON（v/ok/id[/reason]）。
+    只有收到 ok=True 才算送达；版本不符、命令未知、超时都算失败，交给调用方决定是否提示。
+    旧实例只会回纯文本 OK/ERR，这里同样识别，避免新旧版本混跑时完全失联。
     """
     try:
-        raw = (DATA_DIR / "wisland.lock").read_text(encoding="utf-8", errors="ignore")
-        pid = int(raw.splitlines()[0].strip())
-    except (OSError, ValueError, IndexError):
-        return False
-    try:
-        import psutil
-        if not psutil.pid_exists(pid):
+        from PySide6.QtNetwork import QLocalSocket
+        rid = f"{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        payload = _ipc_request(cmd, rid)
+        s = QLocalSocket()
+        s.connectToServer(key or SINGLE_KEY)
+        if not s.waitForConnected(connect_ms):
             return False
-        name = (psutil.Process(pid).name() or "").lower()
-        return "灵动moss" in name or "python" in name
+        if s.write(payload) != len(payload):
+            s.abort()
+            return False
+        s.flush()
+        if s.bytesToWrite() > 0:
+            s.waitForBytesWritten(connect_ms)
+        if s.bytesToWrite() > 0:
+            s.abort()
+            return False
+        reply = b""
+        deadline = time.monotonic() + max(0.4, connect_ms / 1000.0 * 2)
+        while time.monotonic() < deadline:          # 等 ACK（服务端不读就不会有回复）
+            left_ms = int(max(20, (deadline - time.monotonic()) * 1000))
+            if s.waitForReadyRead(min(200, left_ms)):
+                reply += bytes(s.readAll())
+                if _ipc_verdict(reply) != "unknown":
+                    break
+        s.abort()
+        verdict = _ipc_verdict(reply)
+        if verdict == "ok":
+            return True
+        if verdict == "err":
+            print(f"[single-instance] 旧实例拒绝了命令 {cmd!r}：{reply.decode('utf-8', 'ignore').strip()}",
+                  flush=True)
+            return False
+        return False
     except Exception:  # noqa: BLE001
         return False
 
 
-def _send_to_running(cmd: str = "settings") -> bool:
-    """把请求转交给已在运行的实例（再点一次桌面图标 = 让它打开设置，而不是静默退出）。"""
+def _notify_already_running() -> None:
+    msg = ("灵动moss 已经在运行，但旧实例没有响应。\n\n"
+           "为避免重复启动导致配置/数据被两个进程同时写入，本次不再启动新实例。\n"
+           "请在任务管理器中结束旧的 灵动moss（或 灵动moss.exe）进程后再试。")
+    print("[single-instance] " + msg.replace("\n", " "), flush=True)
+    if os.environ.get("WISLAND_NO_DIALOG"):
+        return
     try:
-        from PySide6.QtNetwork import QLocalSocket
-        s = QLocalSocket()
-        s.connectToServer(SINGLE_KEY)
-        if not s.waitForConnected(500):
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, msg, "灵动moss", 0x30)  # MB_ICONWARNING
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _pipe_exists(name: str) -> bool:
+    """探测已有实例的命名管道（互斥体不可用时的兜底判重）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                  wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        k.CreateFileW.restype = ctypes.c_void_p
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        INVALID = ctypes.c_void_p(-1).value
+        h = k.CreateFileW("\\\\.\\pipe\\" + name, 0x40000000, 3, None, 3, 0, None)
+        if h in (None, INVALID):
             return False
-        s.write(cmd.encode("utf-8"))
-        s.flush()
-        s.waitForBytesWritten(500)
-        s.waitForDisconnected(300)
-        s.abort()
+        k.CloseHandle(h)
         return True
     except Exception:  # noqa: BLE001
         return False
 
 
-def _acquire_instance_mutex() -> bool:
-    """同一安装目录只允许一个进程；重复启动直接转交给已有实例，不再新开第二个岛。"""
+def _acquire_instance_mutex(name: str | None = None) -> bool:
+    """全局单实例：重复启动只通知已有实例；旧实例无响应时明确提示并退出，绝不并行起第二个 GUI。"""
     global _SINGLE_MUTEX
     if os.name != "nt":
         return True
-    try:
-        import ctypes
-        import hashlib
-        name = "Local\\WislandMoss_" + hashlib.sha1(str(ROOT).lower().encode("utf-8")).hexdigest()[:16]
-        k = ctypes.WinDLL("kernel32", use_last_error=True)
-        k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
-        k.CreateMutexW.restype = ctypes.c_void_p
-        k.CloseHandle.argtypes = [ctypes.c_void_p]
-        h = k.CreateMutexW(None, False, name)
-        if not h:
+    import ctypes
+    if _SINGLE_MUTEX:
+        return True
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    k.CreateMutexW.restype = ctypes.c_void_p
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    k.CloseHandle.restype = ctypes.c_bool
+    err = 0
+    for attempt in range(3):                       # 偶发的创建失败先重试，别急着放行
+        try:
+            ctypes.set_last_error(0)
+            h = k.CreateMutexW(None, False, name or MUTEX_NAME)
+            err = ctypes.get_last_error()
+        except Exception as e:  # noqa: BLE001
+            h, err = None, 0
+            print(f"[single-instance] 互斥体调用异常：{type(e).__name__}（第 {attempt + 1} 次）", flush=True)
+        if h:
+            if err == 183:      # ERROR_ALREADY_EXISTS
+                k.CloseHandle(h)
+                return False
+            _SINGLE_MUTEX = h
             return True
-        if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
-            k.CloseHandle(h)
-            return False
-        _SINGLE_MUTEX = h
-        return True
-    except Exception:                           # noqa: BLE001
-        return True
+        time.sleep(0.1)
+    # 互斥体实在不可用：改问已有实例的命名管道，能连上就说明已经有一个在跑（宁可不开，也不并行双实例）
+    print(f"[single-instance] 创建互斥体失败（错误码 {err}），改用管道探测判重", flush=True)
+    if _pipe_exists(SINGLE_KEY):
+        return False
+    return True
+
+
+def _release_instance_mutex() -> None:
+    global _SINGLE_MUTEX
+    try:
+        if _SINGLE_MUTEX and os.name == "nt":
+            import ctypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.CloseHandle.argtypes = [ctypes.c_void_p]
+            k.CloseHandle(_SINGLE_MUTEX)
+    except Exception:  # noqa: BLE001
+        pass
+    _SINGLE_MUTEX = None
 
 
 def main():
     if not _acquire_instance_mutex():
-        # 已有实例：优先让它打开设置；若旧实例无响应，继续启动一个新实例，避免开始菜单点了没反应
+        # 已有实例：优先让它打开设置；旧实例无响应也绝不并行再起一个实例
         for _ in range(4):
             if _send_to_running("settings"):
-                print("灵动moss 已在运行，已通知它打开设置")
+                print("灵动moss 已在运行，已通知它打开设置", flush=True)
                 return 0
             time.sleep(0.35)
-        print("灵动moss 旧实例无响应，重新启动")
+        _notify_already_running()
+        return 2
     QtCore.QCoreApplication.setAttribute(QtCore.Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
     app = QtWidgets.QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -232,6 +391,7 @@ def main():
     from .services.camera_monitor import CameraMonitorService, ui_app_name as _cam_app
     from .ui.island import Island
     from .ui.dock import DockBar
+    from .ui.subtitle_overlay import SubtitleOverlay
     from .ui.pages.base import LazyPage
     from .ui.theme import KIND_COLORS, THEME_NAMES, G, apply_mode, theme
 
@@ -263,8 +423,51 @@ def main():
         ctx.perf.watching = 1        # 收起态要显示性能：按 1 秒采样
     from .live.service import LiveService
     ctx.live = LiveService()
+    ctx._live_cfg_sig = _live_pipe_sig()
     from .learn.service import LearnService
     ctx.learn = LearnService()
+
+    # ---------------- 服务生命周期（A1）----------------
+    # 一处登记：启动顺序 = 登记顺序，停机顺序 = stop_rank 升序（同级后登记的先进），
+    # 每项单独计时、异常隔离、整体受预算约束。新增服务只在下面加一行，不要再改两处循环。
+    life = LifecycleManager()
+    RES = ResourceRegistry()                    # 大对象统一释放（A4）：Pipeline / 封面线程 / 背景采样
+    ctx.life = life
+    ctx.resources = RES
+    LIFE_SPEC = (
+        # 名字          对象               关心的配置段                          停机优先级  停机预算
+        ("media",      ctx.media,         ("media", "island"),                  STOP_NORMAL, 3.0),
+        ("audio",      ctx.audio,         ("island",),                          STOP_FIRST,  1.5),
+        ("brightness", ctx.brightness,    ("brightness",),                      STOP_FIRST,  1.5),
+        ("radio",      ctx.radio,         ("island",),                          STOP_FIRST,  1.5),
+        ("windows",    ctx.windows,       ("apps",),                            STOP_FIRST,  1.5),
+        ("notify",     ctx.notify,        ("notify",),                          STOP_FIRST,  2.0),
+        ("weather",    ctx.weather,       ("weather",),                         STOP_FIRST,  1.5),
+        ("clash",      ctx.clash,         ("clash",),                           STOP_FIRST,  1.5),
+        ("translate",  ctx.translate,     ("translate",),                       STOP_NORMAL, 1.0),
+        ("lyrics",     ctx.lyrics,        ("media",),                           STOP_NORMAL, 1.0),
+        ("clipboard",  ctx.clipboard,     ("clipboard",),                       STOP_NORMAL, 1.0),
+        ("mailcheck",  ctx.mailcheck,     ("mail",),                            STOP_FIRST,  1.5),
+        ("learn",      ctx.learn,         ("learn",),                           STOP_LAST,   1.5),
+        ("wireless",   ctx.wireless,      ("wireless",),                        STOP_FIRST,  1.5),
+        ("focus",      ctx.focus,         ("focus", "health"),                  STOP_LAST,   1.5),
+        ("perf",       ctx.perf,          ("island",),                          STOP_FIRST,  1.5),
+        ("todo",       ctx.todo,          ("todo",),                            STOP_LAST,   1.0),
+        ("schedule",   ctx.schedule,      ("schedule",),                        STOP_LAST,   1.0),
+        ("camera",     ctx.camera,        ("camera",),                          STOP_FIRST,  1.5),
+    )
+    for _n, _o, _secs, _rank, _budget in LIFE_SPEC:
+        life.register(_n, _o, sections=_secs, stop_rank=_rank, timeout=_budget)
+    # 实时字幕按需启动，不参与开机启动；但必须参与停机（要等音频线程与模型释放）
+    life.register("live", ctx.live, sections=("live",), stop_rank=STOP_FIRST, timeout=6.0,
+                  start=None, stop=lambda: ctx.live.shutdown())
+    # 股票页可能被隐藏，启动/停止由 apply_pages 控制；重载时只在运行中刷新
+    life.register("stocks", ctx.stocks, sections=("stocks",), stop_rank=STOP_NORMAL, timeout=1.0,
+                  start=None,
+                  reload=lambda: ctx.stocks.refresh() if getattr(ctx.stocks, "_running", False) else None)
+    ctx.live.bind_resources(RES)
+    ctx.media.bind_resources(RES)
+    applied = {"v": cfg.version(), "snap": cfg.snapshot()[1]}   # 上一次实际生效的配置快照（reload 对比用）
     ctx.actions = Actions(ctx)
     ctx.notify.opener = lambda path: ctx.windows.open_or_focus(path)
     ctx.notify.windows = ctx.windows          # 点消息卡片时用来定位并激活聊天窗口
@@ -399,6 +602,12 @@ def main():
     island = Island(pages, peak_fn=peak)
     ctx.island = island
     compact = island.compact
+    # 置顶悬浮字幕：实时字幕翻译时把当前一句挂到所有窗口最前面（见 ui/subtitle_overlay.py）
+    ctx.overlay = SubtitleOverlay(ctx)
+    overlay = ctx.overlay
+    # 背景采样线程也纳入统一资源表：退出时不用再记得单独停它
+    RES.register("island.backdrop", lambda: island.backdrop.stop(), priority=10,
+                 desc="毛玻璃背景采样")
 
     # ---------------- 媒体 ----------------
     media_st = {"key": None, "lyr": None, "prev_view": None, "playing": False}
@@ -560,26 +769,45 @@ def main():
 
     # ---------------- 实时字幕：收起态显示最新一句 ----------------
     # 收起态两行显示：上面日语、下面中文；有人说话时优先显示，安静几秒后回到原视图（不打断音乐）
-    sub_st = {"sid": None}
+    sub_st = {"sid": None, "moved": False}
 
     def on_partial(jp):
         if jp:
-            compact.set_sub(jp=jp)
+            # 上一句已经有结果了，又来新的草稿 = 下一句已经开始说：清掉上一句的旧译文，
+            # 并告诉 on_zh「旧句的最终译文如果迟到，不要再盖到新句子上」。
+            if sub_st["sid"] is not None and not sub_st["moved"]:
+                sub_st["moved"] = True
+                compact.set_sub(jp=jp, zh="")
+                overlay.set_jp(jp, clear_zh=True)
+            else:
+                compact.set_sub(jp=jp)
+                overlay.set_jp(jp)
             island._kick()
 
     def on_segment(sid, jp):
         if sid != sub_st["sid"]:
             sub_st["sid"] = sid
+        sub_st["moved"] = False
         compact.set_sub(jp=jp)
+        overlay.set_jp(jp)
         island._kick()
 
     def on_zh(sid, zh):
-        if zh:
-            compact.set_sub(zh=zh)
-            island._kick()
+        if not zh:
+            return
+        # 实时草稿译文 sid 形如 "L数字"；整句译文 sid 是句子的 8 位 id
+        if isinstance(sid, str) and not sid.startswith("L"):
+            if sub_st["sid"] and sid != sub_st["sid"]:
+                return      # 不是当前句子的最终译文（迟到的旧句），丢弃
+            if sub_st["moved"]:
+                return      # 新的一句已经开始说了，旧句最终译文迟到，别覆盖当前字幕
+        compact.set_sub(zh=zh)
+        overlay.set_zh(zh)
+        island._kick()
 
     def on_running(on):
         compact.set_sub_running(on)
+        overlay.set_running(on)
         if P["home"].inner is not None and hasattr(P["home"].inner, "a_live"):
             P["home"].inner.a_live.set_on(on, None, "聆听中" if on else "实时字幕")
         island._kick()
@@ -625,8 +853,7 @@ def main():
         was_in_use = camera_st["in_use"]
         enabled = bool(cfg.get("camera.enabled", True))
         show_compact = bool(cfg.get("camera.show_in_compact", True))
-        show_app = bool(cfg.get("camera.show_app_name", True))
-        app_name = _cam_app(d) if show_app else ""
+        app_name = ""  # 不显示占用摄像头的应用名
         # 收起态：正在使用（或使用后状态未知）时持续显示；检测不可用在设置/主页/诊断说明，不常驻打扰
         on = in_use or (state == "unknown" and was_in_use)
         if on and not enabled:
@@ -711,6 +938,20 @@ def main():
             island.toggle("clip")
     island.hotkey.connect(on_hotkey)
 
+    def on_hotkeys_failed(failures):
+        if not failures:
+            return
+        first = failures[0]
+        more = f" 等 {len(failures)} 个" if len(failures) > 1 else ""
+        island.activity({
+            "glyph": G.GEAR,
+            "color": theme.sem("warn"),
+            "title": f"热键 {first['spec']} {first['reason']}{more}",
+            "sub": "请在 设置 → 通用 → 全局快捷键 中更换组合键",
+        }, 5.5)
+
+    island.hotkeys_failed.connect(on_hotkeys_failed)
+
     # ---------------- 菜单 / 托盘 ----------------
     def apply_pages():
         island.refresh_pages()
@@ -732,17 +973,48 @@ def main():
             island.refresh_pages()
 
     def reload_cfg():
+        # A2：拿上一次“实际生效”的快照做对比。不能拿 load() 前那一刻比——设置页通常先 cfg.set()
+        # 再 reload，那种情况下前后快照相同，会导致改了设置却什么都不刷新。
+        prev_snap = dict(applied["snap"]) if applied["snap"] is not None else None
+        old_live = getattr(ctx, "_live_cfg_sig", None)
         cfg.load()
+        ver, snap = cfg.snapshot()
+        changed = diff_sections(prev_snap, snap) if prev_snap is not None else {"island"}
+        applied["v"], applied["snap"] = ver, snap
         apply_pages()
         apply_mode(cfg.get("island.theme", "auto"))
+        island.set_glass_enabled(bool(cfg.get("island.glass_enabled", True)), save=False)
         island.register_hotkeys()
         if P["launch"].inner is not None:
             P["launch"].inner.build_launcher()
         ctx.dock.rebuild()
-        ctx.focus.reload_durations()
-        ctx.weather.refresh()
-        ctx.wireless.refresh()
-        island.activity({"glyph": G.CHECK, "title": "配置已重新加载"}, 1.8)
+        # 只通知真正变了的那几段对应的服务重读；没变的服务保持原样，不打断正在跑的任务
+        life.reload(changed)
+        if changed & {"focus", "health"}:
+            try:
+                ctx.focus.reload_durations()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+        # 悬浮字幕样式热改：live.overlay 不参与“流水线参数”签名，改字号/字体/颜色不会触发需重开字幕的提示
+        try:
+            overlay.apply_cfg()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        live_sig = _live_pipe_sig()
+        live_changed = old_live is not None and live_sig != old_live
+        ctx._live_cfg_sig = live_sig
+        if live_changed and getattr(ctx.live, "running", False):
+            # 音频设备/采样、VAD、模型线程数等参数只在流水线启动时读取，运行中不能热替换
+            island.activity({"glyph": G.GEAR, "color": theme.sem("warn"),
+                             "title": "实时字幕设置已修改",
+                             "sub": "当前字幕继续使用旧设置；停止后重新开启生效"}, 5.5)
+        elif not changed:
+            island.activity({"glyph": G.CHECK, "title": "配置没有变化"}, 1.5)
+        elif live_changed:
+            island.activity({"glyph": G.CHECK, "title": "配置已重新加载", "sub": "实时字幕新设置将在下次开启时生效"}, 1.8)
+        else:
+            island.activity({"glyph": G.CHECK, "title": "配置已重新加载",
+                             "sub": f"更新了 {len(changed)} 组设置"}, 1.8)
 
     settings_win = {"w": None}
 
@@ -754,8 +1026,9 @@ def main():
             p.parent.mkdir(parents=True, exist_ok=True)
             if p.exists() and p.stat().st_size > 200_000:   # 只留最近一段，别无限长
                 p.write_text("", encoding="utf-8")
+            from .core.redact import redact
             with open(p, "a", encoding="utf-8") as f:
-                f.write(f"{datetime.datetime.now():%m-%d %H:%M:%S} {msg}\n")
+                f.write(f"{datetime.datetime.now():%m-%d %H:%M:%S} {redact(str(msg))}\n")
         except Exception:                       # noqa: BLE001
             pass
 
@@ -926,10 +1199,25 @@ def main():
             pass
 
         def _watchdog():
-            time.sleep(2.0)
+            # 6 秒硬退会抢在串行清理（保存配置 / 关服务 / 释放互斥体）中间，导致配置半截写盘。
+            # 改成：等清理完成的信号；超时才强制退出，并在退出前把还在跑的线程栈写进日志便于排查。
+            if _QUIT_CLEANED.wait(12.0):
+                time.sleep(0.2)
+                os._exit(0)
             try:
+                import sys as _sys
+                lines = [time.strftime("%m-%d %H:%M:%S") + " 退出超时，强制结束进程\n"]
+                frames = _sys._current_frames()
+                for th in threading.enumerate():
+                    if th.name == "wisland-quit-watchdog":
+                        continue
+                    fr = frames.get(th.ident)
+                    if fr is None:
+                        continue
+                    lines.append(f"--- 线程 {th.name} (daemon={th.daemon}) ---\n")
+                    lines.extend(traceback.format_stack(fr)[-6:])
                 with open(DATA_DIR / "settings_debug.log", "a", encoding="utf-8") as f:
-                    f.write(time.strftime("%m-%d %H:%M:%S") + " 退出超时，强制结束进程\n")
+                    f.write("".join(lines) + "\n")
             except Exception:                     # noqa: BLE001
                 pass
             os._exit(0)
@@ -946,30 +1234,111 @@ def main():
         global _SINGLE_SERVER
         QLocalServer.removeServer(SINGLE_KEY)
         _SINGLE_SERVER = QLocalServer()
-        if _SINGLE_SERVER.listen(SINGLE_KEY):
-            def _on_ipc():
-                while _SINGLE_SERVER.hasPendingConnections():
-                    c = _SINGLE_SERVER.nextPendingConnection()
+        _ipc_conns: dict = {}                       # socket -> 状态（缓冲 / 是否已处理）
+
+        def _ipc_handle(c, state):
+            """命令真正执行；执行完回一个结构化 ACK，让发起方知道确实被处理了。
+
+            请求：{"v":1,"cmd":"settings","id":"..."}；应答：{"v":1,"ok":true,"id":"..."}。
+            旧客户端发纯文本命令，仍按旧格式回 OK/ERR；版本不符或命令未知会带回原因。
+            """
+            if state.get("done"):
+                return
+            state["done"] = True
+            raw = bytes(state.get("buf") or b"")
+            req = _ipc_parse(raw)
+            cmd, rid, legacy = req["cmd"], req["id"], req["legacy"]
+            _slog(f"IPC 收到: {raw[:120]!r} -> cmd={cmd!r} proto={req['proto']} legacy={legacy}")
+            ok, reason, cmd = _ipc_decide(req)
+            try:
+                c.write(_ipc_reply(ok, rid, reason, legacy=legacy))
+                c.flush()
+            except Exception:                       # noqa: BLE001
+                pass
+            if not ok:
+                _slog(f"IPC 拒绝：{reason or '未知命令'}")
+                QtCore.QTimer.singleShot(120, lambda c=c: _ipc_close(c))
+                return
+            if cmd == "settings":
+                open_settings("general")
+            elif cmd == "toggle":
+                island.toggle()
+            elif cmd == "quit":
+                QtCore.QTimer.singleShot(0, quit_app)
+            QtCore.QTimer.singleShot(120, lambda c=c: _ipc_close(c))
+
+        def _ipc_close(c):
+            try:
+                c.disconnectFromServer()
+            except Exception:                       # noqa: BLE001
+                pass
+            _ipc_conns.pop(c, None)
+            try:
+                c.deleteLater()                     # 否则连接会一直挂在 server 下累积
+            except Exception:                       # noqa: BLE001
+                pass
+
+        def _on_ipc():
+            """非阻塞接收：用 readyRead 驱动，主线程不再同步等待客户端数据，避免界面卡顿。"""
+            while _SINGLE_SERVER.hasPendingConnections():
+                c = _SINGLE_SERVER.nextPendingConnection()
+                if c is None:
+                    return
+                state = {"buf": b"", "done": False}
+                _ipc_conns[c] = state
+
+                def _read(c=c, state=state):
                     try:
-                        c.waitForReadyRead(400)
-                        msg = bytes(c.readAll()).decode("utf-8", "ignore").strip()
+                        data = bytes(c.readAll())
                     except Exception:               # noqa: BLE001
-                        msg = ""
-                    try:
-                        c.disconnectFromServer()
-                    except Exception:               # noqa: BLE001
-                        pass
-                    _slog(f"IPC 收到: {msg!r}")
-                    if "settings" in msg:
-                        open_settings("general")
-                    elif "toggle" in msg:
-                        island.toggle()
-                    elif "quit" in msg:
-                        QtCore.QTimer.singleShot(0, quit_app)
+                        data = b""
+                    if data:
+                        state["buf"] += data
+                        buf = state["buf"].strip()
+                        # JSON 请求可能被拆成几段到达：没收完整就等下一次 readyRead / 600ms 兜底
+                        if buf.startswith(b"{") and b"\n" not in state["buf"] and not buf.endswith(b"}"):
+                            return
+                        _ipc_handle(c, state)       # 收齐一次命令即可执行
+                    elif state.get("done"):
+                        _ipc_close(c)
+
+                c.readyRead.connect(_read)
+                c.disconnected.connect(lambda c=c: _ipc_close(c))
+                # 兜底：客户端只发不收 / 迟到的数据，600ms 后按已收到的内容处理
+                QtCore.QTimer.singleShot(600, lambda c=c, state=state: _ipc_handle(c, state))
+                if c.bytesAvailable():
+                    _read()
+
+        listen_ok = False
+        for _attempt in range(3):
+            try:
+                QLocalServer.removeServer(SINGLE_KEY)
+                _SINGLE_SERVER = QLocalServer()
+                if _SINGLE_SERVER.listen(SINGLE_KEY):
+                    listen_ok = True
+                    break
+                _slog(f"单实例 IPC 监听失败（第 {_attempt + 1} 次）：" + _SINGLE_SERVER.errorString())
+                _SINGLE_SERVER.close()
+            except Exception as _ie:                    # noqa: BLE001
+                _slog(f"单实例 IPC 监听异常（第 {_attempt + 1} 次）：{_ie!r}")
+            time.sleep(0.15)
+        if listen_ok:
             _SINGLE_SERVER.newConnection.connect(_on_ipc)
             _slog("单实例 IPC 已就绪")
         else:
-            _slog("单实例 IPC 监听失败：" + _SINGLE_SERVER.errorString())
+            # 监听失败不能只写日志：用户会以为"再点一次图标"能唤起本实例，实际会走到"旧实例无响应"
+            err = ""
+            try:
+                err = _SINGLE_SERVER.errorString()
+            except Exception:                           # noqa: BLE001
+                pass
+            _slog("单实例 IPC 最终不可用：" + (err or "未知原因"))
+            try:
+                island.activity({"glyph": G.GEAR, "color": theme.sem("warn"),
+                                 "title": "单实例通信未建立",
+                                 "sub": "再次启动可能提示旧实例无响应，建议重启一次"}, 8.0)
+            except Exception:                           # noqa: BLE001
+                pass
     except Exception as _e:                         # noqa: BLE001
         _slog(f"单实例 IPC 初始化失败：{_e!r}")
 
@@ -1047,6 +1416,8 @@ def main():
     # ---------------- 独立 Dock 栏（Nexus 风格快速启动） ----------------
     ctx.dock = DockBar(ctx)
     ctx.dock.settings_requested.connect(lambda: open_settings("dock"))
+    # 悬浮字幕右键菜单 →「字幕字体与颜色…」直接打开 翻译与代理 设置页
+    overlay.settings_requested.connect(lambda: open_settings("trans_net"))
     if ctx.dock._enabled():
         ctx.dock.show()
         ctx.dock.apply_window_mode()
@@ -1154,15 +1525,36 @@ def main():
     cycle_timer.start()
 
     # ---------------- 全屏时隐藏 ----------------
+    # 之前是 1s 轮询直接 set_fullscreen_hidden(判断结果)：Alt+Tab 切换器、任务视图、开始菜单这些
+    # 瞬间铺满屏幕的系统界面被当成全屏应用，切一次窗口岛就藏一下又冒出来（在浏览器和桌面之间交接时尤其明显）。
+    # 现在：① system.foreground_is_fullscreen 里排除过渡界面 / 工具窗口 / 外壳进程；
+    #      ② 这里再做去抖：全屏要连续保持 FS_CONFIRM_S 才隐藏，退出全屏也要确认一小会儿才显示。
+    FS_CONFIRM_S = 0.25
+    fs_probe = {"full": None, "since": 0.0}
+
     def check_fullscreen():
         if not cfg.get("island.hide_fullscreen", True):
-            island.set_fullscreen_hidden(False)
+            fs_probe["full"] = None
+            if getattr(island, "_fs_hidden", False):
+                island.set_fullscreen_hidden(False)
             return
         try:
-            island.set_fullscreen_hidden(ctx.windows.foreground_is_fullscreen(int(island.winId())))
+            full = bool(ctx.windows.foreground_is_fullscreen(int(island.winId())))
         except Exception:  # noqa: BLE001
-            pass
-    fs_timer = QtCore.QTimer(app, interval=1000, timeout=check_fullscreen)
+            return
+        now = time.monotonic()
+        if fs_probe["full"] is None or full != fs_probe["full"]:
+            fs_probe["full"] = full
+            fs_probe["since"] = now
+            return
+        if now - fs_probe["since"] < FS_CONFIRM_S:
+            return
+        hidden = bool(getattr(island, "_fs_hidden", False))
+        if full and not hidden:
+            island.set_fullscreen_hidden(True)
+        elif not full and hidden:
+            island.set_fullscreen_hidden(False)
+    fs_timer = QtCore.QTimer(app, interval=120, timeout=check_fullscreen)
 
     # ---------------- 低频 GC：不再周期性强制裁剪 Working Set ----------------
     # 以前每 20 秒 SetProcessWorkingSetSize(-1,-1)+gc.collect()，会把活跃页面反复换出再换入，
@@ -1192,7 +1584,7 @@ def main():
                     "title": f"发现新版本 {res.get('latest', '')}",
                     "sub": "前往 设置 → 关于与更新 下载",
                 }, 6.0)
-        bg.run_bg(check_github_update, on_done=_on_upd, on_error=lambda _e: None)
+        bg.run_bg(check_github_update, on_done=_on_upd, on_error=lambda _e: None, kind="net")
 
     QtCore.QTimer.singleShot(5000, _auto_check_update)
 
@@ -1210,43 +1602,71 @@ def main():
     # 首次启动轻量引导：只在全新配置（ui.onboarded=False）时出现，老配置升级自动跳过
     QtCore.QTimer.singleShot(700, _maybe_onboard)
     island.show()
-    for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify,
-              ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn,
-              ctx.wireless, ctx.focus, ctx.perf, ctx.todo, ctx.schedule, ctx.camera):
-        try:
-            if hasattr(s, "start"):
-                s.start()
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
+    # 统一启动：顺序、计时、失败隔离都在 LifecycleManager 里，单个服务报错不再中断其余服务
+    life.start_all()
     if "stock" in island.nav.keys():
-        ctx.stocks.start()
+        ctx.stocks.start()          # 股票页可隐藏，由 apply_pages 控制启停，不进 start_all
     fs_timer.start()
 
     def shutdown():
-        try:
-            cfg.save()
-        except Exception:                         # noqa: BLE001
-            pass
+        app._wisland_shutting_down = True
+        t_begin = time.monotonic()
         try:
             if _SINGLE_SERVER is not None:
                 _SINGLE_SERVER.close()
         except Exception:                         # noqa: BLE001
             pass
         try:
-            if hasattr(ctx.live, "shutdown"):
-                ctx.live.shutdown()
-            else:
-                ctx.live.stop(wait=True)
+            cfg.save()
+        except Exception:                         # noqa: BLE001
+            traceback.print_exc()
+        # 先停后台任务池（拒绝新任务/取消排队任务）——服务停止时不能再派新活
+        try:
+            bg.shutdown(wait=False)
         except Exception:  # noqa: BLE001
             pass
-        for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.notify, ctx.stocks,
-                  ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn,
-                  ctx.wireless, ctx.focus, ctx.perf, ctx.todo, ctx.schedule, ctx.camera):
-            try:
-                s.stop()
-            except Exception:  # noqa: BLE001
-                pass
-        cfg.save()
-        ctx.dock.close()
+        # 统一停机：固定顺序（数据源先停、状态落盘最后）、逐项计时、整体 7 秒预算。
+        # 某个服务卡住只会记录并跳过剩余项，不会再把整个退出拖进 watchdog 的强杀路径。
+        try:
+            life.stop_all(budget=7.0)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        # 大对象兜底释放（A4）：正常路径下服务自己已经注销，这里只捡漏
+        try:
+            left = RES.keys()
+            if left:
+                _slog("退出时仍有未释放的大对象：" + "、".join(left))
+            RES.release_all(budget=4.0)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        try:
+            cfg.save()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        try:
+            ctx.dock.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            overlay.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            island.unregister_hotkeys()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            bg.wait_idle(1.5)                    # 给仍在写的后台任务一点收尾时间
+        except Exception:  # noqa: BLE001
+            pass
+        _release_instance_mutex()
+        try:
+            done = [r for r in life.last_stop_report if not r.get("skipped")]
+            skipped = [r["name"] for r in life.last_stop_report if r.get("skipped")]
+            _slog(f"退出收尾总耗时 {(time.monotonic() - t_begin) * 1000:.0f}ms，停止 {len(done)} 项"
+                  + (f"，超预算跳过：{'、'.join(skipped)}" if skipped else ""))
+        except Exception:                         # noqa: BLE001
+            pass
+        _QUIT_CLEANED.set()                      # 清理完成：watchdog 可以立刻退出进程了
     app.aboutToQuit.connect(shutdown)
     return app.exec()

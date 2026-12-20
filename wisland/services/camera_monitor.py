@@ -82,25 +82,6 @@ def _app_label_from_package(family: str) -> str:
     return (name or fam)[:48]
 
 
-def _fallback_camera_processes() -> list[tuple[int, str, str]]:
-    """兼容层：部分 Windows 系统上 ConsentStore 时间戳不更新，改为检查系统相机进程是否在运行。"""
-    out: list[tuple[int, str, str]] = []
-    if os.name != "nt":
-        return out
-    try:
-        import psutil
-        for p in psutil.process_iter(["name", "create_time"]):
-            try:
-                name = str(p.info.get("name") or "").lower()
-                if name in ("windowscamera.exe", "windowscamera"):
-                    out.append((int(p.info.get("create_time") or 0), "Windows 相机", "process:WindowsCamera.exe"))
-            except Exception:  # noqa: BLE001
-                continue
-    except Exception:  # noqa: BLE001
-        pass
-    return out
-
-
 def _is_currently_using(start: int, stop: int) -> bool:
     """Windows 隐私记录语义：Start>0 且（Stop 不存在/为 0 或 Stop 早于 Start）= 正在使用。"""
     try:
@@ -126,6 +107,22 @@ def _read_times(key) -> tuple[int, int]:
     except OSError:
         stop = 0
     return start, stop
+
+
+def _enum_keys(root) -> list[str]:
+    """枚举子键。只有 ERROR_NO_MORE_ITEMS 才代表枚举结束，其它错误必须往上抛，
+    否则一次权限错误会被当成「没有记录」，进而误报「摄像头未使用」。"""
+    out: list[str] = []
+    i = 0
+    while True:
+        try:
+            out.append(winreg.EnumKey(root, i))
+        except OSError as e:
+            if getattr(e, "winerror", None) == 259:      # ERROR_NO_MORE_ITEMS
+                break
+            raise
+        i += 1
+    return out
 
 
 def read_consent_store() -> dict:
@@ -160,23 +157,11 @@ def read_consent_store() -> dict:
     errors = 0
     try:
         with root:
-            i = 0
-            while True:
-                try:
-                    name = winreg.EnumKey(root, i)
-                except OSError:
-                    break
-                i += 1
+            for name in _enum_keys(root):
                 if name == _NONPACKAGED:
                     try:
                         with winreg.OpenKey(root, _NONPACKAGED, 0, winreg.KEY_READ) as np_root:
-                            j = 0
-                            while True:
-                                try:
-                                    sub = winreg.EnumKey(np_root, j)
-                                except OSError:
-                                    break
-                                j += 1
+                            for sub in _enum_keys(np_root):
                                 entries += 1
                                 try:
                                     with winreg.OpenKey(np_root, sub, 0, winreg.KEY_READ) as sk:
@@ -223,14 +208,8 @@ def read_consent_store() -> dict:
         # 有记录无法读取时不能断言「未使用」
         base.update(state=STATE_UNKNOWN, reason="部分摄像头使用记录读取失败，无法确认是否未使用")
         return base
-    # ConsentStore 未记录本次使用（Windows 相机等应用实际打开时时间戳可能不更新）时的进程兜底
-    fb = _fallback_camera_processes()
-    if fb:
-        fb.sort(key=lambda x: x[0], reverse=True)
-        st, label, app_id = fb[0]
-        base.update(state=STATE_IN_USE, app_name=label, app_id=app_id, active_count=len(fb),
-                    reason="系统相机进程正在运行")
-        return base
+    # 不再根据相机应用进程是否运行来推断摄像头正在使用（进程存在不等于打开摄像头，会误报）；
+    # 只信 Windows 隐私使用记录，读取失败时返回“未知”而不是“未使用”。
     base.update(state=STATE_UNUSED, reason="", active_count=0)
     return base
 
@@ -279,7 +258,8 @@ def _watch_registry(dirty_cb, stop_event: threading.Event) -> bool:
                     if rc != 0:
                         return False
                     arr = (ctypes.c_void_p * 2)(ev, stop_handle)
-                    r = k32.WaitForMultipleObjects(2, arr, False, 1000)
+                    # 200ms 粒度：stop_event 只在这里被观察，等待太久会让 stop() 白等近 1 秒
+                    r = k32.WaitForMultipleObjects(2, arr, False, 200)
                     if r == 0:                 # 有变更
                         dirty_cb("registry")
                     elif r == 0xFFFFFFFF:
@@ -302,6 +282,7 @@ class CameraMonitorService(QtCore.QObject):
 
     changed = QtCore.Signal(dict)
     _dirty = QtCore.Signal(str)
+    _mode = QtCore.Signal(str)          # 工作线程只发信号，快照统一在主线程改
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -322,24 +303,30 @@ class CameraMonitorService(QtCore.QObject):
         self._safety_t = QtCore.QTimer(self)
         self._safety_t.timeout.connect(lambda: self._read_and_apply("safety"))
         self._dirty.connect(self._on_dirty, QtCore.Qt.ConnectionType.QueuedConnection)
+        self._mode.connect(self._on_mode, QtCore.Qt.ConnectionType.QueuedConnection)
         self._pending_stop = False
+        self._read_busy = False
+        self._gen = 0
+        self._pending_read: tuple[str, bool, bool] | None = None
+        self._watch_started = False
 
     # ---------- 生命周期 ----------
     def start(self):
         if self._running:
             return
         self._running = True
+        self._gen += 1
+        self._read_busy = False
+        self._pending_read = None
+        self._watch_started = False
         self._read_and_apply("initial", force_emit=True)
-        if self._snapshot.get("supported"):
-            self._start_watch()
-            self._safety_t.start(_SAFETY_POLL_MS)
-            # 兜底轮询：ConsentStore 时间戳不更新时也能及时通过进程兼容检测刷新
-            self._poll_t.start(800)
-        else:
-            # 即使暂不支持，也低频复查（驱动 / 系统更新后可能出现记录）
-            self._safety_t.start(60_000)
+        # 暂不支持的平台低频复查；首次读到支持后会在 _apply_raw 里自动开启通知+轮询
+        self._safety_t.start(60_000)
 
     def _start_watch(self):
+        if self._watch_started:
+            return
+        self._watch_started = True
         self._stop_ev = threading.Event()
         ev = self._stop_ev
 
@@ -351,10 +338,10 @@ class CameraMonitorService(QtCore.QObject):
                 ok = False
             if not ev.is_set():
                 if ok:
-                    self._snapshot["watch_mode"] = "注册表变更通知"
+                    self._mode.emit("注册表变更通知")
                 else:
                     # 通知不可用：退回 1.5s 轻量轮询
-                    self._snapshot["watch_mode"] = "轮询（1.5 秒）"
+                    self._mode.emit("轮询（1.5 秒）")
                     self._dirty.emit("fallback")
 
         self._snapshot["watch_mode"] = "注册表变更通知"
@@ -365,6 +352,10 @@ class CameraMonitorService(QtCore.QObject):
         if not self._running:
             return
         self._running = False
+        self._gen += 1
+        self._read_busy = False
+        self._pending_read = None
+        self._watch_started = False
         self._confirm_t.stop()
         self._safety_t.stop()
         self._poll_t.stop()
@@ -373,6 +364,13 @@ class CameraMonitorService(QtCore.QObject):
         self._thread = None
         if th is not None and th.is_alive():
             th.join(timeout=1.2)
+
+    def _on_mode(self, text: str):
+        """主线程：记录监听方式（工作线程不能直接改快照）。"""
+        if not self._running:
+            return
+        if self._snapshot.get("watch_mode") != text:
+            self._snapshot["watch_mode"] = text
 
     def _on_dirty(self, src):
         if not self._running:
@@ -388,14 +386,44 @@ class CameraMonitorService(QtCore.QObject):
 
     # ---------- 检测 ----------
     def _read_and_apply(self, source: str = "poll", force_emit: bool = False, confirming: bool = False):
-        try:
-            raw = read_consent_store()
-        except Exception as e:  # noqa: BLE001
+        """异步读取摄像头使用记录（在工作线程读注册表），结果回主线程校验代次后再应用。"""
+        if not self._running:
+            return
+        if self._read_busy:
+            # 已有读取在执行：记住最新一次请求，结束后补读一次（合并重入，不堆积任务）
+            self._pending_read = (source, force_emit, confirming)
+            return
+        self._read_busy = True
+        gen = self._gen
+        from ..core.bg import run_bg
+        run_bg(read_consent_store,
+               on_done=lambda raw: self._finish_read(gen, source, force_emit, confirming, raw, None),
+               on_error=lambda e: self._finish_read(gen, source, force_emit, confirming, None, e),
+               kind="io")
+
+    def _finish_read(self, gen, source, force_emit, confirming, raw, err):
+        if not self._running or gen != self._gen:
+            return
+        self._read_busy = False
+        if raw is None:
             raw = {
                 "state": STATE_UNKNOWN, "supported": self._snapshot.get("supported", False),
                 "app_name": "", "app_id": "", "active_count": 0,
-                "reason": f"检测异常：{e}", "last_check": time.time(), "backend": BACKEND,
+                "reason": f"检测异常：{err}", "last_check": time.time(), "backend": BACKEND,
             }
+        self._apply_raw(raw, source, force_emit, confirming)
+        pending, self._pending_read = self._pending_read, None
+        if pending is not None and self._running:
+            self._read_and_apply(*pending)
+
+    def _apply_raw(self, raw: dict, source: str = "poll", force_emit: bool = False, confirming: bool = False):
+        if not self._running:
+            return
+        if raw.get("supported") and not self._watch_started:
+            self._start_watch()
+            self._safety_t.start(_SAFETY_POLL_MS)
+            # 定时刷新：注册表通知之外的低频兜底（每次读取都在后台线程执行）
+            self._poll_t.start(800)
         new_state = raw.get("state")
         old = self._snapshot
         old_state = old.get("state")
@@ -458,10 +486,8 @@ class CameraMonitorService(QtCore.QObject):
 
 
 def ui_app_name(d: dict) -> str:
-    """按用户设置返回可展示的应用名（只在系统可靠提供且开关开启时返回）。"""
-    if not bool(cfg.get("camera.show_app_name", True)):
-        return ""
-    return str((d or {}).get("app_name") or "").strip()
+    """不显示占用摄像头的应用名（该选项已移除并固定关闭）。"""
+    return ""
 
 
 def state_text(d: dict, with_app: bool = True) -> str:

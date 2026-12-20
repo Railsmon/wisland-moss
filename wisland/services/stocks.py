@@ -212,7 +212,7 @@ class StockService(QtCore.QObject):
             r = _net.get(SEARCH_URL, params={"v": 2, "q": query, "t": "all"}, timeout=6.0, trust_env=False)
             r.raise_for_status()
             return parse_search(r.text)
-        run_bg(work, on_done=cb, on_error=lambda e: cb([]))
+        run_bg(work, on_done=cb, on_error=lambda e: cb([]), kind="net")
 
     # ---------- polling ----------
     def _schedule(self):
@@ -235,7 +235,7 @@ class StockService(QtCore.QObject):
         self._busy = True
         from ..core import netstate
         netstate.mark("stocks", netstate.LOADING)
-        run_bg(self._fetch, self.watchlist(), on_done=self._on_data, on_error=self._on_err)
+        run_bg(self._fetch, self.watchlist(), on_done=self._on_data, on_error=self._on_err, kind="net")
 
     def _fetch(self, codes: list[str]) -> dict:
         quotes: dict[str, dict] = {}
@@ -308,7 +308,7 @@ class StockService(QtCore.QObject):
                     except ValueError:
                         pass
             return pts
-        run_bg(work, on_done=cb, on_error=lambda e: cb([]))
+        run_bg(work, on_done=cb, on_error=lambda e: cb([]), kind="net")
 
     # ---------- alerts ----------
     def _load_alerts(self) -> dict:
@@ -329,6 +329,8 @@ class StockService(QtCore.QObject):
             pass
 
     def _check_alerts(self, data: dict):
+        if not bool(cfg.get("stocks.alert_enabled", True)):
+            return
         try:
             step = float(cfg.get("stocks.pct_alert") or 0)
         except (TypeError, ValueError):

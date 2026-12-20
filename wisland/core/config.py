@@ -97,7 +97,7 @@ DEFAULTS: dict = {
         "enabled": True,             # 摄像头使用提醒总开关（关闭仍会继续更新检测状态）
         "show_in_compact": True,     # 收起态持续显示摄像头活动标识
         "notify_on_start": True,     # 开始使用时弹出一次通知
-        "show_app_name": True,       # 系统可靠提供应用身份时显示应用名
+        "show_app_name": False,      # 已停用：不显示占用摄像头的应用名
     },
     "notify": {
         "dnd": False,               # 免打扰：只记录不弹出提醒
@@ -143,6 +143,7 @@ DEFAULTS: dict = {
         # 自选（腾讯财经代码：sh/sz/bj + 6 位，hk + 5 位，us + 代码）；也可在股票页点 + 搜索添加、右键删除
         "watchlist": ["sh000001", "sz399001", "sz399006", "hk00700", "usAAPL", "usNVDA", "usQQQ"],
         "interval": 5,
+        "alert_enabled": True,       # 自选股票提醒总开关
         "pct_alert": 3.0,            # 涨跌幅绝对值超过它时提醒（每只每天每个方向一次）
         "alerts": {},                # {"sh688256": {"above": 1500, "below": 1200}}
     },

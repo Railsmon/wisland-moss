@@ -5,7 +5,6 @@ from __future__ import annotations
 TABS = {
     "general": {
         "category": "basic", "title": "通用", "order": 10,
-        "desc": "启动、全屏与截图隐藏、全局快捷键和配置备份。日常选项都在这里。",
         "sections": [],
         "tips": {
             "hide_fullscreen": "全屏游戏或视频时自动隐藏灵动岛，健康提醒仍有效。",
@@ -25,7 +24,6 @@ TABS = {
     },
     "position": {
         "category": "basic", "title": "位置", "order": 30,
-        "desc": "选择显示器、停靠边和沿边位置。多屏幕坐标会按屏幕名称记住。",
         "sections": [],
         "tips": {
             "screen_name": "多显示器时优先按显示器名称定位，避免插拔屏幕后跑到副屏。",
@@ -39,7 +37,6 @@ TABS = {
     },
     "dock": {
         "category": "basic", "title": "Dock 栏", "order": 50,
-        "desc": "桌面 Dock 的层级、自动隐藏、图标大小和布局导入导出。",
         "sections": ["dock"],
         "tips": {
             "z_mode": "普通不置顶：被其他窗口自然遮挡；贴近桌面：位于普通窗口下方；始终置顶：总在最前。",
@@ -49,7 +46,6 @@ TABS = {
     },
     "focus": {
         "category": "basic", "title": "专注与健康", "order": 60,
-        "desc": "番茄钟预设、专注免打扰、喝水与久坐提醒。",
         "sections": ["focus", "health"],
         "tips": {
             "dnd": "专注期间暂时屏蔽通知弹出，结束后自动恢复。",
@@ -57,7 +53,6 @@ TABS = {
     },
     "media_msg": {
         "category": "basic", "title": "消息与通知", "order": 70,
-        "desc": "网易云日志读取、歌词来源，以及 QQ / 微信 / 邮件通知渠道和免打扰。",
         "sections": ["media", "notify"],
         "tips": {
             "netease_log": "读取网易云本地日志获得进度；不接入系统媒体控件的版本也能显示。",
@@ -65,7 +60,6 @@ TABS = {
     },
     "camera": {
         "category": "basic", "title": "摄像头提醒", "order": 75,
-        "desc": "摄像头开始使用时提醒并显示活动标识；只读取 Windows 使用记录，不采集画面。",
         "sections": ["camera"],
         "tips": {
             "notify_on_start": "仅在摄像头开始使用时提醒一次，停止使用不会重复打扰。",
@@ -74,7 +68,6 @@ TABS = {
     },
     "info": {
         "category": "basic", "title": "天气与股票", "order": 80,
-        "desc": "天气城市、刷新间隔、OpenWeather Key 与股票自选。",
         "sections": ["weather", "stocks"],
         "tips": {
             "api_key": "留空会用免费的 Open-Meteo；填 OpenWeather Key 后改用 OpenWeather。",
@@ -82,13 +75,11 @@ TABS = {
     },
     "todo_schedule": {
         "category": "basic", "title": "待办与日程", "order": 90,
-        "desc": "待办到期提醒、日程提醒和关联行为。",
         "sections": ["todo", "schedule"],
         "tips": {"lead_min": "提前多少分钟开始提醒。"},
     },
     "wireless": {
         "category": "advanced", "title": "无线设备", "order": 110,
-        "desc": "蓝牙耳机 / 键鼠电量扫描、别名与低电量阈值。",
         "sections": ["wireless"],
         "tips": {"interval_s": "扫描越频繁越耗电；一般 15 秒左右即可。"},
     },
@@ -110,19 +101,16 @@ TABS = {
     },
     "ai_usage": {
         "category": "advanced", "title": "AI 额度", "order": 140,
-        "desc": "用量统计和额度面板入口。",
         "sections": ["usage"],
         "tips": {},
     },
     "diagnostics": {
         "category": "dev", "title": "功能诊断", "order": 200,
-        "desc": "查看主窗口、Dock、后台服务、网络、翻译、天气、扫描和关键数据文件状态；复制诊断信息不会包含密钥。",
         "sections": [],
         "tips": {},
     },
     "about": {
         "category": "dev", "title": "关于与更新", "order": 210,
-        "desc": "版本、更新源、日志与重置入口。",
         "sections": ["updates"],
         "tips": {},
     },
