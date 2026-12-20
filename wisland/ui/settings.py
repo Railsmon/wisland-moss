@@ -920,6 +920,24 @@ class SettingsWindow(QtWidgets.QWidget):
                 f"background:{P.nav_on if on else 'transparent'};color:{P.text1 if on else P.nav_text}}}"
                 f"QPushButton:hover{{background:{P.nav_on if on else P.nav_hover}}}"
             )
+        # 设置窗口首次打开 / 切页会带来一批 Qt 与系统窗口组件的工作集页面，
+        # 等布局绘制稳定后统一裁剪一次，避免打开设置后内存占用看似翻倍。
+        self._schedule_trim()
+
+    def _schedule_trim(self, collect: bool = False, delay: int = 220):
+        self._trim_collect = bool(collect) or bool(getattr(self, "_trim_collect", False))
+        timer = getattr(self, "_trim_timer", None)
+        if timer is None:
+            timer = QtCore.QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._run_trim)
+            self._trim_timer = timer
+        timer.start(delay)
+
+    def _run_trim(self):
+        collect = bool(getattr(self, "_trim_collect", False))
+        self._trim_collect = False
+        trim_working_set(collect=collect)
 
     def _line_input(self, value: str, placeholder: str = "", password: bool = False, width: int = 240) -> QtWidgets.QLineEdit:
         ed = QtWidgets.QLineEdit(str(value or ""))
@@ -1413,7 +1431,13 @@ class SettingsWindow(QtWidgets.QWidget):
         def _glass_changed(v: int):
             glass_lbl.setText(f"{round(v / 255 * 100)}%")
             cfg.set("skin.glass_alpha", int(v))
-            theme.set_glass_alpha(int(v))
+            # set_glass_alpha 会同步发出 theme.changed；拖动过程中若重建设置窗口，
+            # 当前滑块会被销毁导致拖不动，这里只让灵动岛/其它控件刷新，抑制本窗口重建。
+            self._suppress_rebuild = True
+            try:
+                theme.set_glass_alpha(int(v))
+            finally:
+                self._suppress_rebuild = False
 
         glass_slider.valueChanged.connect(_glass_changed)
 
@@ -1572,74 +1596,7 @@ class SettingsWindow(QtWidgets.QWidget):
                                str(cfg.get("island.compact_restore", "previous") or "previous"))
         seg_restore.changed.connect(lambda v: cfg.set("island.compact_restore", v))
 
-        prio_names = [("notification", "临时通知"), ("subtitle", "实时字幕"), ("media", "媒体播放"),
-                      ("focus", "专注计时"), ("idle", "常驻信息")]
-        prio_map = dict(prio_names)
-        prio_box = QtWidgets.QWidget()
-        prio_lay = QtWidgets.QVBoxLayout(prio_box)
-        prio_lay.setContentsMargins(16, 8, 16, 8)
-        prio_lay.setSpacing(4)
-
-        def _prio_list() -> list[str]:
-            raw = cfg.get("island.compact_priority")
-            keys = [p for p, _ in prio_names]
-            cur = [p for p in (raw if isinstance(raw, list) else []) if p in keys]
-            return cur + [p for p in keys if p not in cur]
-
-        def _move_prio(index: int, delta: int):
-            cur = _prio_list()
-            j = index + delta
-            if not (0 <= index < len(cur) and 0 <= j < len(cur)):
-                return
-            cur[index], cur[j] = cur[j], cur[index]
-            cfg.set("island.compact_priority", cur)
-            self.ctx.island.compact._kick() if hasattr(self.ctx.island.compact, "_kick") else self.ctx.island._kick()
-            _render_prio()
-
-        def _render_prio():
-            while prio_lay.count():
-                it = prio_lay.takeAt(0)
-                w = it.widget()
-                if w is not None:
-                    w.setParent(None)
-                    w.deleteLater()
-            cur = _prio_list()
-            for i, p in enumerate(cur):
-                row = QtWidgets.QWidget()
-                row.setStyleSheet("background:transparent")
-                rl = QtWidgets.QHBoxLayout(row)
-                rl.setContentsMargins(0, 0, 0, 0)
-                rl.setSpacing(6)
-                num = QtWidgets.QLabel(f"{i + 1}.")
-                num.setFont(ui_font(12, W.Medium, num=True))
-                num.setStyleSheet(f"color:{P.text3};background:transparent")
-                lbl = QtWidgets.QLabel(prio_map[p])
-                lbl.setFont(ui_font(12.5, W.Medium))
-                lbl.setStyleSheet(f"color:{P.text1};background:transparent")
-                rl.addWidget(num)
-                rl.addWidget(lbl)
-                rl.addStretch(1)
-                up = self._btn("↑")
-                down = self._btn("↓")
-                ord_qss = (f"QPushButton{{background:{P.seg_bg};color:{P.text1};border:1px solid {P.border};"
-                           f"border-radius:8px;padding:0}}"
-                           f"QPushButton:hover{{background:{P.hover}}}"
-                           f"QPushButton:disabled{{background:{P.seg_bg};color:{P.text3};border:1px solid {P.border}}}")
-                up.setFixedSize(32, 30)
-                down.setFixedSize(32, 30)
-                up.setStyleSheet(ord_qss)
-                down.setStyleSheet(ord_qss)
-                up.setEnabled(i > 0)
-                down.setEnabled(i < len(cur) - 1)
-                up.clicked.connect(lambda _=False, idx=i: _move_prio(idx, -1))
-                down.clicked.connect(lambda _=False, idx=i: _move_prio(idx, 1))
-                rl.addWidget(up)
-                rl.addWidget(down)
-                prio_lay.addWidget(row)
-
-        _render_prio()
-
-        lay.addWidget(_section_label("收起态轮换与优先级"))
+        lay.addWidget(_section_label("收起态轮换"))
         lay.addWidget(_build_card([
             _setting_row("自动轮播", sw_cycle_auto),
             _setting_row("表情 / 信息轮换间隔", st_cycle),
@@ -1649,16 +1606,6 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("通知临时覆盖", sw_notice),
             _setting_row("临时覆盖结束后", seg_restore),
         ]))
-        prio_card = _card_frame()
-        pcl = QtWidgets.QVBoxLayout(prio_card)
-        pcl.setContentsMargins(0, 6, 0, 6)
-        pcl.setSpacing(0)
-        hint = QtWidgets.QLabel("下面越靠前优先级越高（用 ↑ ↓ 调整，自动保存）")
-        hint.setFont(ui_font(11.5))
-        hint.setStyleSheet(f"color:{P.text2};background:transparent;padding:4px 16px")
-        pcl.addWidget(hint)
-        pcl.addWidget(prio_box)
-        lay.addWidget(prio_card)
         return box
 
     # ---------------- 位置（参考图三） ----------------

@@ -823,15 +823,21 @@ class Island(QtWidgets.QWidget):
             if self.expanded:
                 self._defer_show(self.pages[i])
         if self.expanded:
-            # 切页时高度直接对齐目标页：以前这里用 300ms 弹簧，每一次切页都要逐帧重建
-            # 整窗轮廓 / 遮罩 / 毛玻璃并重拍背景，高页面之间来回切会明显掉帧。宽度本来就
-            # 不变，高度一步到位只需要一次重绘，切页也更跟手。
             w, h = self.target_size()
-            changed = abs(self.sh.x - h) > 0.5 or abs(self.sh.v) > 0.5
+            size_changed = (abs(self.sw.x - w) > 0.5 or abs(self.sh.x - h) > 0.5
+                            or abs(self.sh.target - h) > 0.5)
             self.sw.snap(w)
-            self.sh.snap(h)
-            if changed:
+            if abs(self.sh.x - h) <= 0.5:
+                self.sh.snap(h)
+            else:
+                # 切换不同高度的页面时，外壳高度用短促柔和的无回弹阻尼过渡，
+                # 短页面 → 长页面像抽屉一样平滑展开，避免整块面板瞬间跳高。
+                self.sh.to(h, 420, 0.96)
+            if size_changed:
                 self._paint_dirty = True
+                # 新页面先按最终高度完成布局，再随外壳高度用遮罩渐进露出，
+                # 避免首帧在旧高度里被挤压一次再跳到新高度。
+                self._update_geometry(repaint=True)
         self._kick()
 
     def _defer_show(self, pg):
