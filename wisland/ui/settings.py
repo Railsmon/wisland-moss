@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import copy
 import os
+import time
+import traceback
 from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.bg import run_bg, ui
 from ..core.config import CONFIG_PATH, DATA_DIR, DEFAULTS, cfg
-from .settings_meta import CATEGORY_LABELS, TABS, TIPS_BY_KEYWORD
+from .anim import Spring
+from .settings_meta import TABS, TIPS_BY_KEYWORD
 from ..core.mem import trim_working_set
 from .compact import draw_battery_ring, draw_tomato
 from .theme import (THEME_NAMES, UI_FONT, G, W, apply_mode, auto_second, icon_font,
                     settings_palette, theme, ui_font)
-from .widgets import IconButton, PillButton
+from .widgets import IconButton, PillButton, fmt_bytes
 
 Qt = QtCore.Qt
 
@@ -33,6 +36,197 @@ class _Pal:
 
 
 P = _Pal()
+
+
+class _DownloadSignals(QtCore.QObject):
+    """后台下载线程 → 主线程的进度通道（跨线程 emit 会自动排队）。"""
+
+    progress = QtCore.Signal(int, int, float)     # 已下载字节 / 总字节（0=未知）/ 速度
+    finished = QtCore.Signal(str)                 # 本地文件路径
+    failed = QtCore.Signal(str, bool)             # 错误文本 / 是否为"用户取消"
+
+
+def _mix(color: QtGui.QColor, other: QtGui.QColor, t: float) -> QtGui.QColor:
+    t = max(0.0, min(1.0, t))
+    return QtGui.QColor(
+        round(color.red() + (other.red() - color.red()) * t),
+        round(color.green() + (other.green() - color.green()) * t),
+        round(color.blue() + (other.blue() - color.blue()) * t),
+        round(color.alpha() + (other.alpha() - color.alpha()) * t))
+
+
+class _DownloadBar(QtWidgets.QWidget):
+    """下载进度条（自绘，跟随设置中心色板，圆角与卡片一致）。
+
+    - 已知总量：Spring 平滑推进，右上角显示「27% · 3.2 MB/s」
+    - 总量未知：不确定态，亮条左右扫动
+    - 完成：整条转成功色并显示「已完成 · 校验通过」
+    """
+
+    H = 46
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(self.H)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+        self._name = ""
+        self._meta = ""
+        self._target = 0.0
+        self._v = Spring(0.0, 420, 0.86, 0.002)
+        self._unknown = True          # 总量未知 / 不显示百分比
+        self._phase = 0.0
+        self._state = "idle"          # idle / run / done / fail
+        self._t = QtCore.QTimer(self, interval=16, timeout=self._tick)
+        self._last = time.perf_counter()
+
+    # ---------- 状态 ----------
+    def start(self, name: str):
+        self._name = name
+        self._meta = "正在连接…"
+        self._target = 0.0
+        self._unknown = True
+        self._phase = 0.0
+        self._state = "run"
+        self._v.snap(0.0)
+        self._kick()
+
+    def set_progress(self, received: int, total: int, speed: float):
+        if total and total > 0:
+            self._unknown = False
+            self._target = max(0.0, min(1.0, received / total))
+            self._v.to(self._target)
+            self._meta = f"{int(round(self._target * 100))}%   ·   {fmt_bytes(speed, True)}"
+            self.setToolTip(f"已下载 {fmt_bytes(received)} / {fmt_bytes(total)}")
+        else:
+            self._unknown = True
+            self._meta = f"{fmt_bytes(speed, True)}   ·   {fmt_bytes(received)}"
+            self.setToolTip(f"已下载 {fmt_bytes(received)}")
+        if self._state != "run":
+            self._state = "run"
+            self._kick()
+        self.update()
+
+    def finish(self, ok: bool = True, text: str = ""):
+        self._state = "done" if ok else "fail"
+        self._unknown = False
+        if ok:
+            self._target = 1.0
+            self._v.to(1.0)
+            self._meta = "已完成   ·   校验通过"
+        else:
+            self._meta = text or "已停止"
+        self._kick()
+        self.update()
+
+    def reset(self):
+        self._t.stop()
+        self._name = ""
+        self._meta = ""
+        self._target = 0.0
+        self._v.snap(0.0)
+        self._phase = 0.0
+        self._unknown = True
+        self._state = "idle"
+        self.update()
+
+    # ---------- 动画 ----------
+    def _kick(self):
+        if not self._t.isActive():
+            self._last = time.perf_counter()
+            self._t.start()
+
+    def _tick(self):
+        now = time.perf_counter()
+        dt = min(0.05, now - self._last)
+        self._last = now
+        self._v.step(dt)
+        if self._unknown or self._state == "run":
+            self._phase = (self._phase + dt * 0.55) % 1.0
+        self.update()
+        if self._v.rest and not self._unknown and self._state != "run":
+            self._t.stop()
+
+    # ---------- 绘制 ----------
+    def paintEvent(self, _e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing)
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 1:
+            return
+
+        # 顶部一行：文件名（左）+ 百分比/速度（右）
+        meta = self._meta
+        mf = ui_font(11.5, W.Medium, num=True)
+        p.setFont(mf)
+        mwid = QtGui.QFontMetrics(mf).horizontalAdvance(meta) + 4
+        if self._state == "done":
+            mc = QtGui.QColor(P.ok)
+        elif self._state == "fail":
+            mc = QtGui.QColor(P.text3)
+        else:
+            mc = QtGui.QColor(P.text2)
+        p.setPen(mc)
+        p.drawText(QtCore.QRectF(w - mwid - 1, 0, mwid, 18),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, meta)
+
+        nf = ui_font(12.5, W.DemiBold)
+        p.setFont(nf)
+        p.setPen(QtGui.QColor(P.text1))
+        nwid = max(24.0, w - mwid - 14)
+        name = QtGui.QFontMetrics(nf).elidedText(self._name or "更新包",
+                                                Qt.TextElideMode.ElideMiddle, int(nwid))
+        p.drawText(QtCore.QRectF(0, 0, nwid, 18),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, name)
+
+        # 轨道 + 填充
+        bh = 6.0
+        tr = QtCore.QRectF(0, h - bh - 6, w, bh)
+        rad = bh / 2
+        track = QtGui.QPainterPath()
+        track.addRoundedRect(tr, rad, rad)
+        p.fillPath(track, QtGui.QColor(P.seg_bg))
+
+        v = max(0.0, min(1.0, self._v.x))
+        if self._state == "done":
+            v = 1.0
+        accent = QtGui.QColor(P.ok if self._state == "done" else P.accent)
+        grad = QtGui.QLinearGradient(tr.left(), 0, tr.right(), 0)
+        grad.setColorAt(0.0, accent)
+        grad.setColorAt(1.0, _mix(accent, QtGui.QColor("#ffffff"), 0.22))
+
+        p.save()
+        p.setClipPath(track)
+        if self._unknown and self._state == "run":
+            # 不确定态：30% 宽的亮条往返扫动
+            seg = w * 0.30
+            span = w + seg
+            x = self._phase * span - seg
+            fr = QtCore.QRectF(x, tr.y(), seg, bh)
+            fade = QtGui.QLinearGradient(fr.left(), 0, fr.right(), 0)
+            c0 = QtGui.QColor(accent)
+            c0.setAlpha(0)
+            c1 = QtGui.QColor(accent)
+            c1.setAlpha(235)
+            fade.setColorAt(0.0, c0)
+            fade.setColorAt(0.5, c1)
+            fade.setColorAt(1.0, c0)
+            p.fillRect(fr, fade)
+        elif v > 0.0005:
+            fw = max(bh, w * v)
+            p.fillRect(QtCore.QRectF(0, tr.y(), fw, bh), grad)
+            if self._state == "run" and v < 0.999:
+                # 前沿一点高光，让推进有"流动感"
+                p.fillRect(QtCore.QRectF(max(0.0, fw - 14), tr.y(), 14, bh),
+                           QtGui.QColor(255, 255, 255, 38))
+        p.restore()
+
+        if self._state == "run" and not self._unknown:
+            # 轨道内极淡的百分比刻度感：仅在条够宽时画一个 1px 的顶部内描边
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 26), 1))
+            p.drawLine(QtCore.QPointF(tr.left() + rad, tr.top() + 0.5),
+                       QtCore.QPointF(tr.right() - rad, tr.top() + 0.5))
 
 
 def _card_frame() -> QtWidgets.QFrame:
@@ -396,10 +590,15 @@ class IslandPreviewBanner(QtWidgets.QWidget):
             48 if items[3][1] else 0) + (62 if items[4][1] else 0)
         pill_w = max(140.0, min(r.width() - 32, pill_w))
         pr = QtCore.QRectF((r.width() - pill_w) / 2, 12, pill_w, 34)
-        # 胶囊用灵动岛当前主题的玻璃底，和真实收起态保持一致
-        p.setBrush(theme.tint_brush(pr))
-        p.setPen(QtGui.QPen(theme.rim_top(), 1))
-        p.drawRoundedRect(pr, 17, 17)
+        # 胶囊用灵动岛当前主题的玻璃底，和真实收起态保持一致；透明度 0% 时不画底与边框
+        ga = max(0.0, min(1.0, float(theme.glass_alpha())))
+        if ga > 0.002:
+            p.save()
+            p.setOpacity(ga)
+            p.setBrush(theme.tint_brush(pr))
+            p.setPen(QtGui.QPen(theme.rim_top(), 1))
+            p.drawRoundedRect(pr, 17, 17)
+            p.restore()
 
         x = pr.x() + 14
         cy = pr.center().y()
@@ -461,11 +660,7 @@ class SettingsWindow(QtWidgets.QWidget):
         self.resize(940, 640)
         self.setMinimumSize(840, 560)
         self._root: QtWidgets.QHBoxLayout | None = None
-        valid_cats = {k for k, _ in CATEGORY_LABELS}
-        self._category = str(cfg.get("ui.settings_category") or "all")
-        if self._category not in valid_cats:
-            self._category = "all"
-        self._cat_combo: ChevronCombo | None = None
+        self._category = "all"
         self._build_ui()
         # 主题切换（手动或自动跟随背景）后整页重建，色板与灵动岛保持一致
         theme.changed.connect(self._on_theme_changed)
@@ -474,6 +669,39 @@ class SettingsWindow(QtWidgets.QWidget):
         if not self.isVisible() or getattr(self, "_suppress_rebuild", False):
             return
         self._build_ui(self._current_tab())
+
+    # ---------- 生命周期守卫 ----------
+    def _alive(self) -> bool:
+        """窗口是否还活着。WA_DeleteOnClose 之后底层对象已被销毁，回调不能再碰控件。"""
+        try:
+            import shiboken6
+            return bool(shiboken6.isValid(self))
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _ui(self, fn):
+        """主线程回调：窗口已销毁就直接丢弃，避免 RuntimeError 刷屏。"""
+        def run():
+            if not self._alive():
+                return
+            try:
+                fn()
+            except RuntimeError:          # 控件恰好在回调期间被销毁
+                pass
+        ui(run)
+
+    def _bg(self, fn, on_done=None, on_error=None, kind="net"):
+        """后台任务：回调前确认窗口还在（等价 run_bg + 存活检查）。"""
+        def safe_done(res):
+            if self._alive() and on_done is not None:
+                on_done(res)
+
+        def safe_error(e):
+            if self._alive() and on_error is not None:
+                on_error(e)
+
+        return run_bg(fn, on_done=safe_done if on_done else None,
+                      on_error=safe_error if on_error else None, kind=kind)
 
     def _current_tab(self) -> str:
         idx = self.stack.currentIndex()
@@ -531,23 +759,6 @@ class SettingsWindow(QtWidgets.QWidget):
         sb_lay.setContentsMargins(10, 14, 10, 14)
         sb_lay.setSpacing(2)
 
-        cat_lbl = QtWidgets.QLabel("设置分类")
-        cat_lbl.setFont(ui_font(11, W.Medium))
-        cat_lbl.setStyleSheet(f"color:{P.text3};background:transparent;padding:0 4px 2px 4px")
-        cat_lbl.setToolTip("常用设置默认排在前面；高级设置涉及系统行为，诊断页用于排查问题。")
-        sb_lay.addWidget(cat_lbl)
-        self._cat_combo = ChevronCombo()
-        self._cat_combo.setFixedHeight(30)
-        self._cat_combo.setFont(ui_font(12, W.Medium))
-        for key, label in CATEGORY_LABELS:
-            self._cat_combo.addItem(label, key)
-        idx = max(0, self._cat_combo.findData(self._category))
-        self._cat_combo.setCurrentIndex(idx)
-        self._cat_combo.currentIndexChanged.connect(
-            lambda i: self._on_category_changed(self._cat_combo.itemData(i)))
-        sb_lay.addWidget(self._cat_combo)
-        sb_lay.addSpacing(4)
-
         self._nav_btns: dict[str, QtWidgets.QPushButton] = {}
         self.stack = QtWidgets.QStackedWidget()
         self.stack.setStyleSheet(f"background:{P.content}")
@@ -597,7 +808,7 @@ class SettingsWindow(QtWidgets.QWidget):
             "diagnostics": (G.CHECK, self._build_diagnostics),
             "about": (G.GEAR, self._build_about),
         }
-        order_cats = ["basic", "advanced", "dev"] if self._category == "all" else [self._category]
+        order_cats = ["basic", "advanced", "dev"]
         for cat in order_cats:
             meta_items = sorted(((meta["order"], k) for k, meta in TABS.items()
                                  if meta.get("category") == cat and k in tab_defs), key=lambda x: x[0])
@@ -615,22 +826,7 @@ class SettingsWindow(QtWidgets.QWidget):
         root.addWidget(sidebar)
         root.addWidget(self.stack, 1)
         self._root = root
-        if self._cat_combo is not None:
-            self._cat_combo.blockSignals(True)
-            self._cat_combo.setCurrentIndex(max(0, self._cat_combo.findData(self._category)))
-            self._cat_combo.blockSignals(False)
         self.select_tab(focus if focus in self._tab_index else "general")
-
-    def _on_category_changed(self, key):
-        self._category = key if key in {k for k, _ in CATEGORY_LABELS} else "all"
-        cfg.set("ui.settings_category", self._category)
-        cur = self._current_tab() or "general"
-        cur_cat = TABS.get(cur, {}).get("category", "basic")
-        if self._category not in ("all", cur_cat):
-            cur = next((k for k, m in sorted(TABS.items(), key=lambda kv: kv[1]["order"])
-                        if m["category"] == self._category), "general")
-        self._cat_combo = None
-        self._build_ui(cur)
 
     def _apply_tooltips(self, page: QtWidgets.QWidget):
         for lbl in page.findChildren(QtWidgets.QLabel):
@@ -818,8 +1014,23 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(_build_card([_setting_row("配置与数据文件", act_row, "支持导出为 JSON 备份或在新电脑导入同步")]))
         return box
 
+    @staticmethod
+    def _config_has_secrets(data: dict) -> bool:
+        try:
+            if str((data.get("translate") or {}).get("api_key") or "").strip():
+                return True
+            if str((data.get("weather") or {}).get("api_key") or "").strip():
+                return True
+            for acct in (data.get("mail") or {}).get("imap") or []:
+                if isinstance(acct, dict) and str(acct.get("password") or "").strip():
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
     def _export_config(self):
         import json
+        import tempfile
         p, _ = QtWidgets.QFileDialog.getSaveFileName(
             self, "导出 灵动moss 配置",
             os.path.join(os.path.expanduser("~"), "Desktop", "灵动moss-config.json"),
@@ -827,32 +1038,85 @@ class SettingsWindow(QtWidgets.QWidget):
         )
         if not p:
             return
-        cfg.save()
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(cfg.data, f, ensure_ascii=False, indent=2)
-        QtWidgets.QMessageBox.information(self, "导出成功", f"配置已导出至：\n{p}")
+        try:
+            cfg.save()
+            if self._config_has_secrets(cfg.data):
+                r = QtWidgets.QMessageBox.question(
+                    self, "导出包含敏感信息",
+                    "当前配置包含翻译/天气 API Key 或邮箱密码等敏感信息。\n"
+                    "导出的 JSON 文件会以明文保存这些内容，请妥善保管，不要发给他人。\n\n是否继续导出？")
+                if r != QtWidgets.QMessageBox.StandardButton.Yes:
+                    return
+            # 写同目录临时文件后原子替换，失败不留下半截文件
+            out_dir = os.path.dirname(os.path.abspath(p)) or "."
+            fd, tmp = tempfile.mkstemp(prefix=".wisland-export-", suffix=".tmp", dir=out_dir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                    json.dump(cfg.data, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, p)
+            finally:
+                try:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+                except OSError:
+                    pass
+            QtWidgets.QMessageBox.information(self, "导出成功", f"配置已导出至：\n{p}")
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "导出失败", f"无法导出配置：\n{e}")
 
     def _import_config(self):
         import json
+        from ..core.config import ConfigValidationError, validate_and_merge
         p, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "导入 灵动moss 配置", "", "JSON 配置文件 (*.json)",
         )
         if not p:
             return
         try:
-            with open(p, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
-                raise ValueError("配置文件格式无效（根节点不是 JSON 对象）")
-            cfg.data = data
-            cfg.save()
-            if "reload_cfg" in self.cb:
-                self.cb["reload_cfg"]()
-            if getattr(self.ctx, "dock", None) is not None:
-                self.ctx.dock.rebuild()
-            QtWidgets.QMessageBox.information(self, "导入成功", "配置已导入并立即生效。")
+            try:
+                with open(p, "r", encoding="utf-8-sig") as f:
+                    raw = json.load(f)
+            except json.JSONDecodeError as je:
+                raise ValueError(f"JSON 语法错误（第 {je.lineno} 行第 {je.colno} 列）：{je.msg}") from None
+            except OSError as oe:
+                raise ValueError(f"无法读取文件：{oe}") from None
+            merged = validate_and_merge(raw)
+            # 兼容旧版导出文件：缺少 ui.onboarded 时沿用当前状态，避免导入后重新弹出引导
+            ui_raw = raw.get("ui")
+            if not isinstance(ui_raw, dict) or "onboarded" not in ui_raw:
+                merged.setdefault("ui", {})["onboarded"] = bool(cfg.get("ui.onboarded", True))
+            # 先备份当前配置；备份失败则不覆盖当前配置
+            backup_path = cfg.backup("import")
+            cfg.apply_validated(merged)
+            refresh_err = ""
+            try:
+                if "reload_cfg" in self.cb:
+                    self.cb["reload_cfg"]()
+                if getattr(self.ctx, "dock", None) is not None:
+                    self.ctx.dock.rebuild()
+            except Exception as re_err:  # noqa: BLE001
+                refresh_err = f"{type(re_err).__name__}: {re_err}"
+                traceback.print_exc()
+            if refresh_err:
+                QtWidgets.QMessageBox.warning(
+                    self, "导入成功（部分刷新失败）",
+                    f"配置已保存并备份，但通知运行中的服务时出错：\n{refresh_err}\n\n"
+                    "请重启 灵动moss 确保全部设置生效。\n"
+                    f"导入前配置备份：\n{backup_path}")
+            else:
+                QtWidgets.QMessageBox.information(
+                    self, "导入成功", f"配置已导入并立即生效。\n导入前配置已备份至：\n{backup_path}")
+        except ConfigValidationError as ve:
+            errs = list(ve.errors or [])
+            shown = "\n".join(f"• {e}" for e in errs[:8])
+            more = f"\n…另有 {len(errs) - 8} 项" if len(errs) > 8 else ""
+            QtWidgets.QMessageBox.warning(
+                self, "导入失败", f"配置文件校验未通过，当前配置保持不变：\n\n{shown}{more}")
         except Exception as e:
-            QtWidgets.QMessageBox.warning(self, "导入失败", f"无法导入配置：\n{e}")
+            QtWidgets.QMessageBox.warning(
+                self, "导入失败", f"无法导入配置，当前配置保持不变：\n{e}")
 
     # ---------------- 外观 ----------------
     @staticmethod
@@ -1038,23 +1302,49 @@ class SettingsWindow(QtWidgets.QWidget):
         sw_pt = ToggleSwitch(self.ctx.island.passthrough())
         sw_pt.toggled.connect(self.ctx.island.set_passthrough)
 
-        st_hover = Stepper(int(cfg.get("island.hover_expand_ms", 120)), 0, 1200, 40, "ms")
-        st_hover.changed.connect(lambda v: cfg.set("island.hover_expand_ms", v))
-        st_collapse = Stepper(int(cfg.get("island.collapse_delay_ms") or 320), 80, 1500, 40, "ms")
-        st_collapse.changed.connect(lambda v: cfg.set("island.collapse_delay_ms", v))
-        st_blur = Stepper(int(cfg.get("island.blur_fps") or 8), 2, 30, 2, "fps")
-        st_blur.changed.connect(lambda v: cfg.set("island.blur_fps", v))
-        st_fps_idle = Stepper(int(cfg.get("island.fps_idle") or 24), 10, 60, 2, "fps")
-        st_fps_media = Stepper(int(cfg.get("island.fps_media") or 30), 10, 120, 5, "fps")
-        st_fps_active = Stepper(int(cfg.get("island.fps_active") or 60), 30, 120, 5, "fps")
+        def _cfg_int(key: str, default: int) -> int:
+            try:
+                v = cfg.get(key)
+                return default if v is None else int(v)
+            except Exception:  # noqa: BLE001
+                return default
+
+        sw_hover_delay = ToggleSwitch(_cfg_int("island.hover_expand_ms", 200) > 0)
+
+        def _on_hover_delay(on: bool):
+            if on:
+                if _cfg_int("island.hover_expand_ms", 0) <= 0:
+                    cfg.set("island.hover_expand_ms", 200)
+            else:
+                cfg.set("island.hover_expand_ms", 0)
+
+        sw_hover_delay.toggled.connect(_on_hover_delay)
+
+        sw_collapse_delay = ToggleSwitch(_cfg_int("island.collapse_delay_ms", 320) > 0)
+
+        def _on_collapse_delay(on: bool):
+            if on:
+                if _cfg_int("island.collapse_delay_ms", 0) <= 0:
+                    cfg.set("island.collapse_delay_ms", 240)
+            else:
+                cfg.set("island.collapse_delay_ms", 0)
+
+        sw_collapse_delay.toggled.connect(_on_collapse_delay)
+        sw_glass_dyn = ToggleSwitch(bool(cfg.get("island.glass_dynamic", True)))
+        sw_glass_dyn.toggled.connect(self.ctx.island.set_glass_dynamic)
+        sw_glass = ToggleSwitch(bool(cfg.get("island.glass_enabled", True)))
+        sw_glass.toggled.connect(self.ctx.island.set_glass_enabled)
 
         def _set_fps(key: str, v: int):
             cfg.set(key, int(v))
             self.ctx.island.retune_fps()
 
-        st_fps_idle.changed.connect(lambda v: _set_fps("island.fps_idle", v))
-        st_fps_media.changed.connect(lambda v: _set_fps("island.fps_media", v))
-        st_fps_active.changed.connect(lambda v: _set_fps("island.fps_active", v))
+        sw_idle_low = ToggleSwitch(_cfg_int("island.fps_idle", 24) <= 36)
+        sw_idle_low.toggled.connect(lambda on: _set_fps("island.fps_idle", 24 if on else 60))
+        sw_media_low = ToggleSwitch(_cfg_int("island.fps_media", 30) <= 45)
+        sw_media_low.toggled.connect(lambda on: _set_fps("island.fps_media", 30 if on else 60))
+        sw_fps_active = ToggleSwitch(_cfg_int("island.fps_active", 60) >= 50)
+        sw_fps_active.toggled.connect(lambda on: _set_fps("island.fps_active", 60 if on else 30))
         sw_hover = ToggleSwitch(bool(cfg.get("island.hover_anim", True)))
         sw_hover.toggled.connect(lambda on: (cfg.set("island.hover_anim", on), self.ctx.island._kick()))
         sw_hint = ToggleSwitch(bool(cfg.get("island.hints", True)))
@@ -1106,9 +1396,35 @@ class SettingsWindow(QtWidgets.QWidget):
         sl.addWidget(size_lbl)
         sl.addWidget(btn_reset)
 
+        # 玻璃透明度：所有皮肤（自动 / 浅深 / 预设 / 自定义）共用同一套逻辑
+        glass_val = cfg.get("skin.glass_alpha", 255)
+        glass_val = int(glass_val if glass_val is not None else 255)
+        glass_slider = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        glass_slider.setRange(0, 255)
+        glass_slider.setValue(max(0, min(255, glass_val)))
+        glass_slider.setFixedWidth(180)
+        glass_lbl = QtWidgets.QLabel(f"{round(glass_slider.value() / 255 * 100)}%")
+        glass_lbl.setFixedWidth(38)
+        glass_lbl.setFont(ui_font(12.5, W.Medium, num=True))
+        glass_lbl.setStyleSheet(f"color:{P.text1}")
+        glass_wrap = QtWidgets.QWidget()
+        gwl = QtWidgets.QHBoxLayout(glass_wrap)
+        gwl.setContentsMargins(0, 0, 0, 0)
+        gwl.setSpacing(8)
+        gwl.addWidget(glass_slider)
+        gwl.addWidget(glass_lbl)
+
+        def _glass_changed(v: int):
+            glass_lbl.setText(f"{round(v / 255 * 100)}%")
+            cfg.set("skin.glass_alpha", int(v))
+            theme.set_glass_alpha(int(v))
+
+        glass_slider.valueChanged.connect(_glass_changed)
+
         lay.addWidget(_section_label("样式与交互"))
         lay.addWidget(_build_card([
             _setting_row("皮肤", seg_theme, "经典 / 奶油 / 毛玻璃浅深 / 悬浮云等配色，跟随背景自动为默认"),
+            _setting_row("玻璃透明度", glass_wrap, "对所有皮肤生效：0% 完全透明（不画底色、毛玻璃和边框，只保留内容），越高越不透明"),
             _setting_row("设置界面外观", seg_ui, "设置窗口单独用浅色或深色；默认跟随上方皮肤"),
             _setting_row("展开方式", seg_mode, "长关状态下双击灵动岛或由本界面切换恢复"),
             _setting_row("收起时显示极简细边", sw_strip, "仅在贴边保留 4 像素细条，悬停即展开"),
@@ -1116,7 +1432,7 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("功能提示", sw_hint, "悬停图标、拖动、滚轮切页等操作时浮出说明；关掉后完全安静"),
         ]))
 
-        # ---- 自定义皮肤：基调 / 主色（可渐变）/ 玻璃浓度（选中「皮肤 → 自定义」时生效）----
+        # ---- 自定义皮肤：基调 / 主色（可渐变）（选中「皮肤 → 自定义」时生效）----
         custom = cfg.get("skin.custom") or {}
         seg_base = SegGroup([("dark", "深色基调"), ("light", "浅色基调")], custom.get("base", "dark"))
         color_state = {"start": custom.get("accent") or "#3b82f6"}
@@ -1152,27 +1468,11 @@ class SettingsWindow(QtWidgets.QWidget):
         cwl.addWidget(btn_start)
         cwl.addWidget(btn_end)
 
-        alpha_slider = QtWidgets.QSlider(Qt.Orientation.Horizontal)
-        alpha_slider.setRange(0, 235)
-        alpha_slider.setValue(int(custom.get("tint_alpha") or 120))
-        alpha_slider.setFixedWidth(180)
-        alpha_lbl = QtWidgets.QLabel(f"{round(alpha_slider.value() / 255 * 100)}%")
-        alpha_lbl.setFixedWidth(38)
-        alpha_lbl.setFont(ui_font(12.5, W.Medium, num=True))
-        alpha_lbl.setStyleSheet(f"color:{P.text1}")
-        alpha_wrap = QtWidgets.QWidget()
-        awl = QtWidgets.QHBoxLayout(alpha_wrap)
-        awl.setContentsMargins(0, 0, 0, 0)
-        awl.setSpacing(8)
-        awl.addWidget(alpha_slider)
-        awl.addWidget(alpha_lbl)
-
         def _apply_custom():
             cfg.set("skin.custom.base", seg_base.current, save=False)
             cfg.set("skin.custom.accent", color_state["start"], save=False)
             cfg.set("skin.custom.accent2", color_state["end"], save=False)
             cfg.set("skin.custom.gradient", bool(sw_grad.isChecked()), save=False)
-            cfg.set("skin.custom.tint_alpha", int(alpha_slider.value()))
             self._suppress_rebuild = True
             try:
                 if cfg.get("island.theme", "auto") != "custom":
@@ -1189,12 +1489,6 @@ class SettingsWindow(QtWidgets.QWidget):
             _apply_custom()
 
         sw_grad.toggled.connect(_on_grad)
-
-        def _alpha_changed(v: int):
-            alpha_lbl.setText(f"{round(v / 255 * 100)}%")
-            _apply_custom()
-
-        alpha_slider.valueChanged.connect(_alpha_changed)
 
         def _pick_color(which: str):
             cur = color_state[which] or (_auto_end() if which == "end" else "#3b82f6")
@@ -1214,7 +1508,6 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("基调", seg_base, "深色底更像悬浮玻璃，浅色底更透亮；改任意一项会自动切到「皮肤 → 自定义」"),
             _setting_row("主色", color_wrap, "当前项底块、强调图标、开关与滑块都跟随这个颜色"),
             _setting_row("主色渐变", sw_grad, "开启后主色到结束色线性过渡（结束色留空时按主色自动派生）"),
-            _setting_row("玻璃浓度", alpha_wrap, "越高越不透明，越低越能透出身后的画面"),
         ]))
         lay.addWidget(_section_label("岛体外观"))
         lay.addWidget(_build_card([
@@ -1261,13 +1554,14 @@ class SettingsWindow(QtWidgets.QWidget):
         ]))
         lay.addWidget(_section_label("动画与采样"))
         lay.addWidget(_build_card([
+            _setting_row("毛玻璃效果", sw_glass, "开启：实时采集并模糊身后画面，通透美观但更耗资源；关闭：改用轻量半透明底，提高性能"),
             _setting_row("鼠标悬停过渡动画", sw_hover, "鼠标滑到收起态灵动岛上时柔光高亮并轻微放大"),
-            _setting_row("悬停展开延迟", st_hover),
-            _setting_row("移开收起延迟", st_collapse),
-            _setting_row("空闲帧率", st_fps_idle, "收起且无悬停、播放时使用；20–30fps 更省电，默认 24"),
-            _setting_row("播放帧率", st_fps_media, "仅播放音乐 / 字幕 / 提醒时使用，默认 30，比活跃帧率省一半 CPU"),
-            _setting_row("活跃帧率", st_fps_active, "展开、悬停、拖动时的动画上限，默认 60"),
-            _setting_row("毛玻璃采样帧率", st_blur, "适当降低可进一步省电"),
+            _setting_row("悬停延迟展开", sw_hover_delay, "开启后悬停约 0.2 秒再展开；关闭即碰到就展开"),
+            _setting_row("移开延迟收起", sw_collapse_delay, "开启后移开约 0.24 秒再收起；关闭立即收起"),
+            _setting_row("空闲降帧", sw_idle_low, "收起静止时降到 24fps 省电；关闭保持 60fps"),
+            _setting_row("播放降帧", sw_media_low, "音乐 / 字幕 / 提醒时降到 30fps 省一半 CPU；关闭保持 60fps"),
+            _setting_row("高帧率动画", sw_fps_active, "展开、悬停、拖动时的动画上限 60fps；关闭限制为 30fps"),
+            _setting_row("毛玻璃动态刷新", sw_glass_dyn, "实时跟随身后的画面变化；关闭后只在展开 / 切页 / 换形状时采一帧，明显更省电"),
         ]))
         sw_cycle_auto = ToggleSwitch(bool(cfg.get("island.compact_auto_cycle", True)))
         sw_cycle_auto.toggled.connect(lambda on: (cfg.set("island.compact_auto_cycle", on),
@@ -1331,8 +1625,14 @@ class SettingsWindow(QtWidgets.QWidget):
                 rl.addStretch(1)
                 up = self._btn("↑")
                 down = self._btn("↓")
-                up.setFixedWidth(30)
-                down.setFixedWidth(30)
+                ord_qss = (f"QPushButton{{background:{P.seg_bg};color:{P.text1};border:1px solid {P.border};"
+                           f"border-radius:8px;padding:0}}"
+                           f"QPushButton:hover{{background:{P.hover}}}"
+                           f"QPushButton:disabled{{background:{P.seg_bg};color:{P.text3};border:1px solid {P.border}}}")
+                up.setFixedSize(32, 30)
+                down.setFixedSize(32, 30)
+                up.setStyleSheet(ord_qss)
+                down.setStyleSheet(ord_qss)
                 up.setEnabled(i > 0)
                 down.setEnabled(i < len(cur) - 1)
                 up.clicked.connect(lambda _=False, idx=i: _move_prio(idx, -1))
@@ -2662,12 +2962,12 @@ class SettingsWindow(QtWidgets.QWidget):
                     names = list_models(key, base)
                 except Exception as e:   # noqa: BLE001
                     msg = str(e)[:140]
-                    ui(lambda: (btn_model.setEnabled(True), btn_model.setText("抓取"),
+                    self._ui(lambda: (btn_model.setEnabled(True), btn_model.setText("抓取"),
                                 QtWidgets.QMessageBox.warning(self, "抓取失败", msg)))
                     return
-                ui(lambda: _show_models(names))
+                self._ui(lambda: _show_models(names))
 
-            run_bg(work)
+            run_bg(work, kind="net")
 
         btn_model.clicked.connect(_fetch_models)
         wrap_model = QtWidgets.QWidget()
@@ -2776,6 +3076,202 @@ class SettingsWindow(QtWidgets.QWidget):
             _setting_row("模型名称", wrap_model, "点「抓取」读取接口支持的模型，之后可直接下拉选择"),
         ]))
 
+        # ---- 实时字幕：句子级智能断句（独立 SentenceSegmenter 状态机）----
+        seg_cfg = cfg.get("live.segment")
+        if not isinstance(seg_cfg, dict):
+            seg_cfg = {}
+        sw_seg = ToggleSwitch(bool(seg_cfg.get("enabled", True)))
+
+        def _on_seg_enabled(on: bool):
+            cfg.set("live.segment.enabled", bool(on))
+
+        sw_seg.toggled.connect(_on_seg_enabled)
+        lay.addWidget(_section_label("实时字幕智能断句（翻译质量）"))
+        lay.addWidget(_build_card([
+            _setting_row("句子级智能断句", sw_seg,
+                         "开启后把连续 ASR 文本按句末标点、接续词、日语谓语结尾与停顿时长合并成完整句再提交翻译，减少碎片与句子错位；关闭则回退旧行为（每段 VAD 直接作为一句翻译）。修改后需停止并重新开启实时字幕生效"),
+        ]))
+
+        # ---- 实时字幕悬浮窗（置顶字幕）：翻译时把字幕挂在所有窗口最前面，样式可调 ----
+        ov = getattr(self.ctx, "overlay", None)
+        ov_cfg = cfg.get("live.overlay")
+        if not isinstance(ov_cfg, dict):
+            ov_cfg = {}
+        OV_DEF = {"enabled": True, "font_family": "Microsoft YaHei UI", "font_size": 30,
+                  "fill_color": "#FFFFFF", "outline_color": "#000000", "outline_width": 3,
+                  "show_jp": True, "smart_split": True, "click_through": False}
+
+        def _ov_apply(preview: bool = True):
+            if ov is None:
+                return
+            try:
+                if preview:
+                    ov.preview()
+                else:
+                    ov.apply_cfg()
+            except Exception:  # noqa: BLE001
+                pass
+
+        sw_ov = ToggleSwitch(bool(ov_cfg.get("enabled", OV_DEF["enabled"])))
+
+        def _on_ov_enabled(on: bool):
+            cfg.set("live.overlay.enabled", bool(on))
+            _ov_apply(True)
+
+        sw_ov.toggled.connect(_on_ov_enabled)
+
+        ov_font = QtWidgets.QFontComboBox()
+        ov_font.setCurrentFont(QtGui.QFont(str(ov_cfg.get("font_family") or OV_DEF["font_family"])))
+        ov_font.setFixedHeight(30)
+        ov_font.setMinimumWidth(230)
+        ov_font.setStyleSheet(
+            f"QComboBox{{background:{P.seg_bg};color:{P.text1};border:1px solid {P.border};"
+            f"border-radius:8px;padding:0 10px}}"
+            f"QComboBox QAbstractItemView{{background:{P.card};color:{P.text1};"
+            f"selection-background-color:{P.hover};outline:none}}"
+        )
+
+        def _on_ov_font(f: QtGui.QFont):
+            cfg.set("live.overlay.font_family", str(f.family()))
+            _ov_apply(True)
+
+        ov_font.currentFontChanged.connect(_on_ov_font)
+
+        def _ov_int(key: str, lo: int, hi: int) -> int:
+            try:
+                v = int(ov_cfg.get(key, OV_DEF[key]))
+            except (TypeError, ValueError):
+                v = OV_DEF[key]
+            return max(lo, min(hi, v))
+
+        ov_size = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        ov_size.setRange(12, 96)
+        ov_size.setValue(_ov_int("font_size", 12, 96))
+        ov_size.setFixedWidth(180)
+        ov_size_lbl = QtWidgets.QLabel(f"{ov_size.value()} px")
+        ov_size_lbl.setFixedWidth(48)
+        ov_size_lbl.setFont(ui_font(12.5, W.Medium, num=True))
+        ov_size_lbl.setStyleSheet(f"color:{P.text1}")
+        ov_size_wrap = QtWidgets.QWidget()
+        osl = QtWidgets.QHBoxLayout(ov_size_wrap)
+        osl.setContentsMargins(0, 0, 0, 0)
+        osl.setSpacing(8)
+        osl.addWidget(ov_size)
+        osl.addWidget(ov_size_lbl)
+
+        def _on_ov_size(v: int):
+            ov_size_lbl.setText(f"{v} px")
+            cfg.set("live.overlay.font_size", int(v))
+            _ov_apply(True)
+
+        ov_size.valueChanged.connect(_on_ov_size)
+
+        def _ov_color_row(key: str, title: str, fallback: str) -> QtWidgets.QWidget:
+            st = {"v": str(ov_cfg.get(key) or fallback)}
+            chip = QtWidgets.QLabel()
+            chip.setFixedSize(46, 22)
+            btn = self._btn("选择颜色…")
+            wrap = QtWidgets.QWidget()
+            hl = QtWidgets.QHBoxLayout(wrap)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(8)
+
+            def _paint():
+                qc = QtGui.QColor(st["v"])
+                if not qc.isValid():
+                    qc = QtGui.QColor(fallback)
+                    st["v"] = fallback
+                chip.setStyleSheet(
+                    f"background:{st['v']};border-radius:11px;border:1px solid {P.border}")
+
+            def _pick():
+                from .colorpicker import ColorPicker
+                dlg = ColorPicker(self, P, title, st["v"])
+                if dlg.exec():
+                    st["v"] = dlg.color().name()
+                    _paint()
+                    cfg.set(key, st["v"])
+                    _ov_apply(True)
+
+            btn.clicked.connect(_pick)
+            _paint()
+            hl.addWidget(chip)
+            hl.addWidget(btn)
+            hl.addStretch(1)
+            return wrap
+
+        ov_fill_wrap = _ov_color_row("live.overlay.fill_color", "字内颜色", OV_DEF["fill_color"])
+        ov_out_wrap = _ov_color_row("live.overlay.outline_color", "字边框颜色", OV_DEF["outline_color"])
+
+        ov_ow = Stepper(_ov_int("outline_width", 0, 16), 0, 16, 1, "px")
+
+        def _on_ov_ow(v: int):
+            cfg.set("live.overlay.outline_width", int(v))
+            _ov_apply(True)
+
+        ov_ow.changed.connect(_on_ov_ow)
+
+        sw_ov_jp = ToggleSwitch(bool(ov_cfg.get("show_jp", OV_DEF["show_jp"])))
+
+        def _on_ov_jp(on: bool):
+            cfg.set("live.overlay.show_jp", bool(on))
+            _ov_apply(True)
+
+        sw_ov_jp.toggled.connect(_on_ov_jp)
+
+        sw_ov_smart = ToggleSwitch(bool(ov_cfg.get("smart_split", OV_DEF["smart_split"])))
+
+        def _on_ov_smart(on: bool):
+            cfg.set("live.overlay.smart_split", bool(on))
+            _ov_apply(True)
+
+        sw_ov_smart.toggled.connect(_on_ov_smart)
+
+        sw_ov_lock = ToggleSwitch(bool(ov_cfg.get("click_through", OV_DEF["click_through"])))
+
+        def _on_ov_lock(on: bool):
+            cfg.set("live.overlay.click_through", bool(on))
+            if ov is not None:
+                try:
+                    ov.apply_cfg()
+                    if not on:
+                        ov.preview()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        sw_ov_lock.toggled.connect(_on_ov_lock)
+
+        btn_ov_reset = self._btn("恢复默认位置（屏幕底部居中）")
+
+        def _ov_reset():
+            cfg.set("live.overlay.x", -1, save=False)
+            cfg.set("live.overlay.y", -1)
+            if ov is not None:
+                try:
+                    ov.reset_position()
+                    ov.preview()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        btn_ov_reset.clicked.connect(_ov_reset)
+
+        lay.addWidget(_section_label("实时字幕悬浮窗（置顶字幕）"))
+        lay.addWidget(_build_card([
+            _setting_row("翻译时置顶显示字幕", sw_ov,
+                         "开启后实时字幕翻译会额外以悬浮字幕挂在所有窗口最前面（含全屏视频）；关闭则只在灵动岛与翻译页显示"),
+            _setting_row("字体", ov_font, "中文译文与日语原文共用此字体；日语原文自动缩小为 62%"),
+            _setting_row("字号", ov_size_wrap, "中文译文字号（12–96 px）；调整时屏幕上会用示例字幕实时预览"),
+            _setting_row("字内颜色", ov_fill_wrap, "文字内部的填充颜色"),
+            _setting_row("字边框颜色", ov_out_wrap, "文字描边颜色，亮色或花哨画面上更容易看清"),
+            _setting_row("边框粗细", ov_ow, "0 = 不描边；一般 2–4 px 最清晰"),
+            _setting_row("同时显示日语原文", sw_ov_jp, "关闭后只显示中文译文"),
+            _setting_row("字幕智能折行（排版）", sw_ov_smart,
+                         "开启后按句末标点、逗号与日语语法边界断句/折行，长句均衡分行，不再从词中间硬切；关闭则按宽度逐字硬折。注意：这里只影响悬浮字幕显示排版，句子级断句/翻译提交在上方「实时字幕智能断句」开关"),
+            _setting_row("锁定位置（鼠标穿透）", sw_ov_lock,
+                         "开启后鼠标点击会穿过悬浮字幕，不再挡住下方视频操作；要关闭请回到这里。位置可直接拖动悬浮字幕调整并自动记住"),
+            _setting_row("悬浮字幕位置", btn_ov_reset, "默认在屏幕底部居中；拖动后位置自动保存，也可在悬浮字幕上右键 →「重新居中」"),
+        ]))
+
         # ---- Anki：连接状态 / 牌组 / 手工推送，单独成段，不再和翻译设置混在一起 ----
         lbl_anki = QtWidgets.QLabel("")
         lbl_anki.setFont(ui_font(12, W.Medium))
@@ -2824,17 +3320,17 @@ class SettingsWindow(QtWidgets.QWidget):
                     decks = cli.deck_names()
                 except Exception as e:      # noqa: BLE001
                     msg = str(e)[:52]
-                    ui(lambda: (btn_test.setEnabled(True),
+                    self._ui(lambda: (btn_test.setEnabled(True),
                                 _set_state("未连接：" + msg, theme.sem("danger").name())))
                     return
                 has = want in decks
                 tip = f"Anki 已连接 · v{ver} · {len(decks)} 个牌组"
                 if not has:
                     tip += f"（「{want}」尚未创建，推送时自动建）"
-                ui(lambda: (btn_test.setEnabled(True),
+                self._ui(lambda: (btn_test.setEnabled(True),
                             _set_state(tip, theme.sem("ok").name())))
 
-            run_bg(work)
+            run_bg(work, kind="net")
 
         def _push():
             try:
@@ -2852,12 +3348,12 @@ class SettingsWindow(QtWidgets.QWidget):
                     self.ctx.learn.push_cards(ids)
                 except Exception as e:      # noqa: BLE001
                     msg = str(e)[:52]
-                    ui(lambda: (btn_push.setEnabled(True),
+                    self._ui(lambda: (btn_push.setEnabled(True),
                                 _set_state("推送失败：" + msg, theme.sem("danger").name())))
                     return
-                ui(lambda: (btn_push.setEnabled(True), _refresh_counts()))
+                self._ui(lambda: (btn_push.setEnabled(True), _refresh_counts()))
 
-            run_bg(work)
+            run_bg(work, kind="net")
 
         btn_test.clicked.connect(_test_anki)
         btn_push.clicked.connect(_push)
@@ -3140,9 +3636,8 @@ class SettingsWindow(QtWidgets.QWidget):
     # ---------------- 关于与更新 ----------------
     def _build_about(self) -> QtWidgets.QWidget:
         from wisland.core.bg import run_bg
-        from wisland.services.updater import (
-            APP_VERSION, RELEASES_URL, REPO_URL, check_github_update, download_update,
-        )
+        from wisland.services import updater
+        from wisland.services.updater import APP_VERSION, RELEASES_URL, REPO_URL
 
         box = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(box)
@@ -3157,6 +3652,18 @@ class SettingsWindow(QtWidgets.QWidget):
         btn_repo = self._btn("打开 GitHub")
         btn_repo.clicked.connect(lambda: os.startfile(REPO_URL))  # noqa: S606
         btn_uninst = self._btn("卸载软件")
+
+        # 下载进度卡片：默认隐藏，下载时展开；取消按钮与进度条同一行
+        bar = _DownloadBar()
+        btn_cancel = self._btn("取消下载")
+        dl_card = _card_frame()
+        dl_lay = QtWidgets.QHBoxLayout(dl_card)
+        dl_lay.setContentsMargins(16, 10, 14, 10)
+        dl_lay.setSpacing(14)
+        dl_lay.addWidget(bar, 1)
+        dl_lay.addWidget(btn_cancel, 0, Qt.AlignmentFlag.AlignVCenter)
+        dl_card.setVisible(False)
+        dl_sig = _DownloadSignals(self)          # 保活：后台线程只通过它回主线程
 
         def _launch_uninstall():
             from wisland.core.config import ROOT
@@ -3178,16 +3685,151 @@ class SettingsWindow(QtWidgets.QWidget):
         al.addWidget(btn_repo)
         al.addWidget(btn_uninst)
 
-        def _on_dl_done(path: str):
+        dl_state: dict = {"job": None, "path": ""}
+
+        def _reset_ui(keep_text: bool = False):
+            btn_cancel.setEnabled(True)
             btn_check.setEnabled(True)
             btn_check.setText("检查更新")
-            lbl_status.setText(f"已下载更新：{os.path.basename(path)}")
-            if path.lower().endswith(".exe"):
-                os.startfile(path)  # noqa: S606
+            # 完成态先停留一下再收起，让人看到 100% / 校验通过
+            if dl_card.isVisible():
+                QtCore.QTimer.singleShot(1100, lambda: self._alive() and dl_card.setVisible(False))
+            if not keep_text:
+                lbl_status.setText(f"当前版本：v{APP_VERSION}")
+
+        def _on_progress(received: int, total: int, speed: float):
+            if not self._alive():
+                return
+            bar.set_progress(received, total, speed)
+
+        def _install_now(path: str):
+            """真正安装：先退出自己，再由独立进程启动安装器，装完自动重新打开。"""
+            r = QtWidgets.QMessageBox.question(
+                self, "安装更新",
+                "更新包已下载并通过校验。\n\n"
+                "接下来会先退出灵动moss，再启动安装程序；安装完成后自动重新打开。\n现在开始吗？",
+            )
+            if r != QtWidgets.QMessageBox.StandardButton.Yes:
+                lbl_status.setText(f"更新包已保存：{path}")
+                return
+            if not updater.launch_after_exit(path, restart=True):
+                QtWidgets.QMessageBox.warning(self, "无法启动安装",
+                                              "没能启动安装程序，请手动打开：\n" + path)
+                return
+            lbl_status.setText("正在退出并安装…")
+            QtCore.QTimer.singleShot(300, lambda: QtWidgets.QApplication.instance().quit())
+
+        def _install_tree(root: str):
+            """绿色包就地覆盖升级：退出后用新文件覆盖安装目录，保留配置与数据。"""
+            r = QtWidgets.QMessageBox.question(
+                self, "覆盖升级",
+                "这个更新包是免安装的绿色包。\n\n"
+                "接下来会先退出灵动moss，再用新版本文件覆盖当前安装目录"
+                "（config.json、data、models 全部保留），完成后自动重新打开。\n现在开始吗？",
+            )
+            if r != QtWidgets.QMessageBox.StandardButton.Yes:
+                lbl_status.setText(f"更新包已解压到：{root}")
+                return
+            if not updater.launch_after_exit(root, restart=True):
+                QtWidgets.QMessageBox.warning(self, "无法覆盖升级",
+                                              "没能启动升级进程，请手动把目录内容复制到：\n"
+                                              + str(updater.ROOT))
+                return
+            lbl_status.setText("正在退出并覆盖升级…")
+            QtCore.QTimer.singleShot(300, lambda: QtWidgets.QApplication.instance().quit())
+
+        def _offer_install(path: str):
+            if path.lower().endswith(".zip"):
+                lbl_status.setText("正在解压更新包…")
+                try:
+                    folder = updater.extract_zip(path)
+                except Exception as exc:  # noqa: BLE001
+                    lbl_status.setText(f"解压失败：{exc}")
+                    return
+                installer = updater.find_installer(folder)
+                if installer:
+                    lbl_status.setText(f"已解压到 {folder}")
+                    _install_now(installer)
+                    return
+                from ..services.apply_update import find_app_root
+                root = find_app_root(folder)
+                if root:
+                    lbl_status.setText(f"已解压到 {folder}")
+                    _install_tree(root)
+                else:
+                    lbl_status.setText(f"已解压到 {folder}（未找到程序目录，可手动替换）")
+                    os.startfile(folder)  # noqa: S606
+                return
+            _install_now(path)
+
+        def _on_dl_done(path: str):
+            if not self._alive():
+                return
+            dl_state["job"] = None
+            dl_state["path"] = path
+            bar.finish(True)
+            btn_cancel.setVisible(False)          # 完成态不再提供"取消"
+            _reset_ui(keep_text=True)
+            lbl_status.setText(f"下载完成并通过校验：{os.path.basename(path)}")
+            _offer_install(path)
+
+        def _on_dl_failed(msg: str, cancelled: bool):
+            if not self._alive():
+                return
+            dl_state["job"] = None
+            bar.finish(False, "已取消" if cancelled else "下载失败")
+            btn_cancel.setVisible(False)
+            _reset_ui(keep_text=True)
+            if cancelled:
+                lbl_status.setText("已取消下载（已下载部分保留，下次继续）")
             else:
-                os.startfile(os.path.dirname(path))  # noqa: S606
+                lbl_status.setText(f"下载失败：{msg}")
+
+        def _start_download(asset_url: str, asset_name: str, sha: str, size: int):
+            dst = os.path.join(os.path.expanduser("~"), "Downloads", asset_name)
+            sig = dl_sig
+            job = updater.Download(asset_url, dst, expected_sha256=sha, expected_size=size,
+                                   progress=lambda r, t, s: sig.progress.emit(int(r), int(t), float(s)),
+                                   log=lambda m: None)
+            dl_state["job"] = job
+
+            bar.start(asset_name)
+            dl_card.setVisible(True)
+            btn_cancel.setVisible(True)
+            btn_cancel.setEnabled(True)
+            btn_cancel.setText("取消下载")
+            btn_check.setEnabled(False)
+            btn_check.setText("下载中...")
+            lbl_status.setText(f"正在下载 {asset_name}（自动选线路，支持断点续传）…")
+
+            def _work():
+                try:
+                    path = job.run()
+                except updater.DownloadCancelled:
+                    sig.failed.emit("已取消", True)
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    sig.failed.emit(str(exc), False)
+                    return
+                sig.finished.emit(path)
+
+            run_bg(_work, on_error=lambda e: sig.failed.emit(str(e), False), kind="net")
+
+        def _cancel_download():
+            job = dl_state.get("job")
+            if job is not None:
+                job.cancel()
+                btn_cancel.setEnabled(False)
+                lbl_status.setText("正在取消…（已下载部分会保留，下次续传）")
+
+        btn_cancel.clicked.connect(_cancel_download)
+        dl_sig.progress.connect(_on_progress)
+        dl_sig.finished.connect(_on_dl_done)
+        dl_sig.failed.connect(_on_dl_failed)
 
         def _on_done(res: dict):
+            if not self._alive():          # 窗口已关闭：不要再动控件，也不要弹窗
+                return
             btn_check.setEnabled(True)
             btn_check.setText("检查更新")
             if not res.get("ok"):
@@ -3201,22 +3843,12 @@ class SettingsWindow(QtWidgets.QWidget):
                 if asset_url:
                     r = QtWidgets.QMessageBox.question(
                         self, "发现新版本",
-                        f"检测到新版本 {latest}（当前 v{APP_VERSION}）。\n是否立即通过本地代理/国内加速镜像下载更新？",
+                        f"检测到新版本 {latest}（当前 v{APP_VERSION}）。\n是否立即下载更新？"
+                        "（自动选线路，下载完成后校验，再退出安装）",
                     )
                     if r == QtWidgets.QMessageBox.StandardButton.Yes:
-                        dst = os.path.join(os.path.expanduser("~"), "Downloads", asset_name)
-                        btn_check.setEnabled(False)
-                        btn_check.setText("下载中...")
-                        lbl_status.setText(f"正在下载 {asset_name}（自动走代理/国内镜像）...")
-                        run_bg(
-                            lambda: download_update(asset_url, dst),
-                            on_done=_on_dl_done,
-                            on_error=lambda e: (
-                                btn_check.setEnabled(True),
-                                btn_check.setText("检查更新"),
-                                lbl_status.setText(f"下载失败：{e}"),
-                            ),
-                        )
+                        _start_download(asset_url, asset_name,
+                                        res.get("asset_sha256") or "", int(res.get("asset_size") or 0))
                 else:
                     r = QtWidgets.QMessageBox.question(
                         self, "发现新版本",
@@ -3231,8 +3863,8 @@ class SettingsWindow(QtWidgets.QWidget):
             btn_check.setEnabled(False)
             btn_check.setText("检查中...")
             lbl_status.setText("正在连接 GitHub 检查更新...")
-            run_bg(check_github_update, on_done=_on_done,
-                   on_error=lambda e: _on_done({"ok": False, "error": str(e)}))
+            run_bg(updater.check_github_update, on_done=_on_done,
+                   on_error=lambda e: _on_done({"ok": False, "error": str(e)}), kind="net")
 
         sw_auto_upd = ToggleSwitch(bool(cfg.get("updates.auto_check", True)))
         sw_auto_upd.toggled.connect(lambda on: cfg.set("updates.auto_check", on))
@@ -3241,8 +3873,9 @@ class SettingsWindow(QtWidgets.QWidget):
         lay.addWidget(_build_card([
             _setting_row("灵动moss (Wisland)", act, REPO_URL),
             _setting_row("启动时自动检测更新", sw_auto_upd, "开启后每次启动自动在后台检查新版本并在灵动岛提醒"),
-            _setting_row("版本状态", lbl_status, "自动检测 Railsmon/wisland-moss，支持本地 Clash 代理与国内加速镜像下载"),
+            _setting_row("版本状态", lbl_status, "自动检测 Railsmon/wisland-moss；下载会校验 SHA256，安装前先退出本程序"),
         ]))
+        lay.addWidget(dl_card)
         return box
 
     def closeEvent(self, e):

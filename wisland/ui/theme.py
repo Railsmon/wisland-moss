@@ -141,16 +141,16 @@ W = QtGui.QFont.Weight
 PALETTES = {
     "dark": {
         "dark": True, "text": (255, 255, 255), "t2": 0.66, "t3": 0.45,
-        "tint": (28, 28, 34, 120), "card": (255, 255, 255, 26), "hover": (255, 255, 255, 30),
+        "tint": (28, 28, 34, 92), "card": (255, 255, 255, 26), "hover": (255, 255, 255, 30),
         "pill": (255, 255, 255, 52), "track": (255, 255, 255, 34), "fill": (255, 255, 255, 235),
         "on": "#3b82f6", "up": "#ff5a52", "down": "#35c98e",
         "rim1": (255, 255, 255, 60), "rim2": (255, 255, 255, 14), "outline": (0, 0, 0, 70),
         "menu": ("rgba(36,36,40,240)", "white", "rgba(255,255,255,40)"),
     },
-    # 浅色：玻璃底做得更"实"（不透出身后的深色），文字更深，保证股票 / 天气等小字可读
+    # 浅色：降低白色浓度，让模糊后的背景透出来；文字保持深色，主流背景上仍有足够对比度
     "light": {
         "dark": False, "text": (16, 18, 24), "t2": 0.74, "t3": 0.56,
-        "tint": (238, 240, 245, 205), "card": (255, 255, 255, 150), "hover": (0, 0, 0, 14),
+        "tint": (238, 240, 245, 140), "card": (255, 255, 255, 150), "hover": (0, 0, 0, 14),
         "pill": (255, 255, 255, 250), "track": (0, 0, 0, 30), "fill": (255, 255, 255, 255),
         "on": "#2f6fe0", "up": "#d42c25", "down": "#08875a",
         "rim1": (255, 255, 255, 200), "rim2": (255, 255, 255, 60), "outline": (0, 0, 0, 40),
@@ -159,7 +159,7 @@ PALETTES = {
     # 胭脂撞色：墨黑玻璃 + 胭脂粉 FF7CA2 强调色，正文白色
     "rouge": {
         "dark": True, "text": (255, 255, 255), "t2": 0.70, "t3": 0.50,
-        "tint": (0, 0, 0, 205), "card": (255, 255, 255, 24), "hover": (255, 255, 255, 34),
+        "tint": (0, 0, 0, 148), "card": (255, 255, 255, 24), "hover": (255, 255, 255, 34),
         "pill": (255, 124, 162, 235), "pill_fg": "#000000", "track": (255, 255, 255, 36), "fill": "#FF7CA2",
         "on": "#FF7CA2", "on_fg": "#000000", "up": "#FF7CA2", "down": "#5fe0b0",
         "rim1": (255, 124, 162, 170), "rim2": (255, 124, 162, 40), "outline": (0, 0, 0, 140),
@@ -168,7 +168,7 @@ PALETTES = {
     # 晴空渐变：晴空亮蓝 32ABFD → 柔白浅杏 F7EFE1，正文深海军蓝（两端对比度都足够）
     "sky": {
         "dark": False, "text": (12, 32, 56), "t2": 0.78, "t3": 0.60,
-        "tint": (50, 171, 253, 215), "tint2": (247, 239, 225, 230),
+        "tint": (50, 171, 253, 150), "tint2": (247, 239, 225, 172),
         "card": (255, 255, 255, 105), "hover": (255, 255, 255, 120),
         "pill": (255, 255, 255, 190), "track": (12, 32, 56, 34), "fill": (255, 255, 255, 250),
         "on": "#1667c9", "up": "#d42c25", "down": "#06805a",
@@ -208,6 +208,7 @@ class Theme(QtCore.QObject):
         self._custom_accent2 = ""
         self._custom_grad = False
         self._custom_alpha = 120
+        self._glass_alpha = 255
         self._apply(mode if mode in PALETTES else "dark")
 
     # --- 自动切换（带滞回，避免在中间亮度来回跳） ---
@@ -329,6 +330,31 @@ class Theme(QtCore.QObject):
 
     def tint(self) -> QtGui.QColor:
         return self._c("tint")
+
+    def set_glass_alpha(self, alpha: int):
+        """全局玻璃透明度（0..255），对所有皮肤生效：0 = 完全透明，255 = 该皮肤原本的玻璃质感。"""
+        try:
+            a = max(0, min(255, int(alpha)))
+        except Exception:  # noqa: BLE001
+            a = 255
+        if a == getattr(self, "_glass_alpha", 255):
+            return
+        self._glass_alpha = a
+        self.changed.emit()
+
+    def glass_alpha(self) -> float:
+        """玻璃整体不透明度（所有预设与自定义皮肤共用同一逻辑），0 = 完全透明。"""
+        try:
+            return max(0.0, min(1.0, int(getattr(self, "_glass_alpha", 255)) / 255.0))
+        except Exception:  # noqa: BLE001
+            return 1.0
+
+    def glass_solid(self) -> QtGui.QColor:
+        """不采样背景时的轻量半透明底色：仍能透出桌面，但不靠不透明灰块遮挡。"""
+        c = self.tint()
+        floor = 150 if self.dark else 190
+        c.setAlpha(min(235, max(c.alpha(), floor)))
+        return c
 
     def tint_brush(self, rect: QtCore.QRectF) -> QtGui.QBrush:
         """玻璃色调：渐变主题用纵向渐变，其余为纯色。"""
@@ -531,7 +557,12 @@ def sem(name: str, a: float = 1.0) -> QtGui.QColor:
 
 
 def apply_mode(mode: str):
-    """按配置应用皮肤；自定义皮肤要先用用户选的基调 / 主色 / 渐变 / 玻璃浓度生成色板。"""
+    """按配置应用皮肤；所有皮肤共用同一个「玻璃透明度」，自定义皮肤再生成专属色板。"""
+    try:
+        from ..core.config import cfg
+        theme.set_glass_alpha(cfg.get("skin.glass_alpha", 255))
+    except Exception:  # noqa: BLE001
+        pass
     if mode == "custom":
         try:
             from ..core.config import cfg

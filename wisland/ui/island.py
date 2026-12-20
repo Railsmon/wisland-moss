@@ -21,6 +21,7 @@ from ctypes import wintypes
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.config import DATA_DIR, cfg
+from ..core.redact import redact
 from .anim import Spring, clamp, lerp, smooth
 from .captureguard import CaptureGuard, _log
 from .hint import Hint
@@ -38,12 +39,16 @@ def _hlog(msg: str):
         if path.exists() and path.stat().st_size > 200_000:
             path.write_text("", encoding="utf-8")
         with open(path, "a", encoding="utf-8") as f:
-            f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+            f.write(time.strftime("%H:%M:%S ") + redact(str(msg)) + "\n")
     except Exception:  # noqa: BLE001
         pass
 
 Qt = QtCore.Qt
-user32 = ctypes.WinDLL("user32")
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+user32.RegisterHotKey.restype = wintypes.BOOL
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wintypes.BOOL
 
 WIN_W, WIN_H = 900, 680          # 窗口（逻辑像素），需容纳展开尺寸 + 液桥 + 阴影
 EXP_W = 540
@@ -84,6 +89,7 @@ user32.RegisterWindowMessageW.restype = wintypes.UINT
 
 
 def parse_hotkey(s: str) -> tuple[int, int] | None:
+    """解析 'Ctrl+Alt+I' 一类快捷键；含未知按键、重复主键或越界 F 键时返回 None。"""
     parts = [x.strip().lower() for x in (s or "").split("+") if x.strip()]
     if not parts:
         return None
@@ -93,11 +99,20 @@ def parse_hotkey(s: str) -> tuple[int, int] | None:
         if x in MOD:
             mods |= MOD[x]
         elif len(x) == 1 and x.isalnum():
+            if vk:
+                return None
             vk = ord(x.upper())
         elif x.startswith("f") and x[1:].isdigit():
-            vk = 0x70 + int(x[1:]) - 1
+            n = int(x[1:])
+            if vk or not (1 <= n <= 24):
+                return None
+            vk = 0x70 + n - 1
         elif x == "space":
+            if vk:
+                return None
             vk = 0x20
+        else:
+            return None
     return (mods | MOD_NOREPEAT, vk) if vk else None
 
 
@@ -190,6 +205,25 @@ class _Veil(QtWidgets.QWidget):
         p.end()
 
 
+class _FullRepaintFilter(QtCore.QObject):
+    """透明分层窗口必须整窗刷新。
+
+    Windows 对带逐像素透明的分层窗口只提交“脏矩形”时，会把半透明像素和屏幕原有结果再叠一次；
+    子控件（按钮悬停、分段控件、小形象、导航栏等）每调用一次 update()，它自己的矩形就会被重复叠色，
+    很快显出一块比周围更亮的直角矩形底。这里在任意 UpdateRequest 到达灵动岛时把整窗标脏，
+    让 Qt 始终整窗刷新（同一轮事件里的重复请求会被 Qt 合并，不增加正常动画的帧数）。
+    """
+
+    def __init__(self, island):
+        super().__init__(island)
+        self.island = island
+
+    def eventFilter(self, obj, ev):
+        if obj is self.island and ev.type() == QtCore.QEvent.Type.UpdateRequest:
+            self.island.update()
+        return False
+
+
 class _BlankDoubleClick(QtCore.QObject):
     """灵动岛展开后，双击空白区域（不是按钮 / 输入框等控件）也切换 悬停展开 ↔ 长关。"""
 
@@ -272,10 +306,17 @@ class _ContentLongDrag(QtCore.QObject):
 
     def eventFilter(self, obj, ev):
         t = ev.type()
+        isl = self.island
+        if t == QtCore.QEvent.Type.MouseButtonRelease and ev.button() == Qt.MouseButton.LeftButton:
+            # 左键松开落在子控件上时，岛自己的 mouseReleaseEvent 不会再被调用（不少控件会自己消费 release），
+            # 这里兜底清掉岛上残留的按压记录。落在岛本身上则交给 mouseReleaseEvent 正常处理（单击展开要用到 _press）。
+            if obj is not isl and isl._press is not None:
+                isl._press = None
+            if getattr(isl, "nav", None) is not None:
+                isl.nav.reset_press()
         if t == QtCore.QEvent.Type.MouseButtonPress:
             if ev.button() != Qt.MouseButton.LeftButton:
                 return False
-            isl = self.island
             if not (isinstance(obj, QtWidgets.QWidget) and isl.expanded and isl.mode == "anchored"
                     and isl.content.isVisible() and obj.window() is isl):
                 return False
@@ -290,7 +331,9 @@ class _ContentLongDrag(QtCore.QObject):
             return False
         if t == QtCore.QEvent.Type.MouseMove:
             if self._obj is not None and not self._fired:
-                if (QtCore.QPointF(ev.globalPosition()) - self._press).manhattanLength() > self.MOVE_TOL:
+                if not (ev.buttons() & Qt.MouseButton.LeftButton):
+                    self._cancel()          # 左键已松开但松开事件没送到：别等 420ms 再误拖
+                elif (QtCore.QPointF(ev.globalPosition()) - self._press).manhattanLength() > self.MOVE_TOL:
                     self._cancel()
             return False
         if t == QtCore.QEvent.Type.MouseButtonRelease and ev.button() == Qt.MouseButton.LeftButton:
@@ -324,6 +367,7 @@ class _ContentLongDrag(QtCore.QObject):
 class Island(QtWidgets.QWidget):
     expanded_changed = QtCore.Signal(bool)
     hotkey = QtCore.Signal(str)
+    hotkeys_failed = QtCore.Signal(list)      # [{name, spec, reason}]
     flash = QtCore.Signal(int)
     wheel_compact = QtCore.Signal(int)
     menu_requested = QtCore.Signal(QtCore.QPoint)
@@ -350,6 +394,8 @@ class Island(QtWidgets.QWidget):
         self._drop_savebits()
 
         self.backdrop = Backdrop()
+        self._glass_enabled = bool(cfg.get("island.glass_enabled", True))
+        self.backdrop.set_enabled(self._glass_enabled)
         self.compact = CompactView()
         self.pages = pages
         self.page_by_key = {pg.key: pg for pg in pages}
@@ -472,11 +518,17 @@ class Island(QtWidgets.QWidget):
         self._wake_timer = QtCore.QTimer(self)
         self._wake_timer.setSingleShot(True)
         self._wake_timer.timeout.connect(self._on_idle_wake)
+        # 毛玻璃刷新节拍：只负责按当前形态/可见性更新后台采样间隔，实际截屏在 Backdrop 线程
+        self._bd_refresh_timer = QtCore.QTimer(self)
+        self._bd_refresh_timer.setInterval(500)
+        self._bd_refresh_timer.timeout.connect(self._on_bd_refresh)
         self.poll = QtCore.QTimer(self, interval=80, timeout=self._poll_hover)
         self.lp_timer = QtCore.QTimer(self, singleShot=True, interval=420, timeout=self._long_press)
         self._click_timer = QtCore.QTimer(self, singleShot=True, timeout=self._single_click)
         self._dbl_filter = _BlankDoubleClick(self)
         QtWidgets.QApplication.instance().installEventFilter(self._dbl_filter)
+        self._full_filter = _FullRepaintFilter(self)
+        QtWidgets.QApplication.instance().installEventFilter(self._full_filter)
         self._content_drag = _ContentLongDrag(self)
         QtWidgets.QApplication.instance().installEventFilter(self._content_drag)
         self.backdrop.ready.connect(self._on_backdrop)
@@ -1433,21 +1485,90 @@ class Island(QtWidgets.QWidget):
             lay.addWidget(self.nav)
             lay.addWidget(self.stack, 1)
 
+    def glass_enabled(self) -> bool:
+        return bool(getattr(self, "_glass_enabled", True))
+
+    def set_glass_enabled(self, on: bool, save: bool = True):
+        """毛玻璃总开关：开启时实时采样并模糊身后画面（更美观）；关闭时用轻量半透明底（更省性能）。"""
+        on = bool(on)
+        changed = on != self.glass_enabled()
+        self._glass_enabled = on
+        if save:
+            cfg.set("island.glass_enabled", on)
+        self.backdrop.set_enabled(on)
+        if changed:
+            self._bd_dirty = True
+            self._bd_prev = None
+            self._bd_shown = None
+            self._chrome_cur = None
+            self._chrome_prev = None
+            self._chrome_key = None
+            self._chrome_geom_key = None
+            self._paint_dirty = True
+        if on and float(theme.glass_alpha()) > 0.002:
+            self.backdrop.start()
+            if self.isVisible() and not self._fs_hidden and not self._capture_hidden:
+                if not self._bd_refresh_timer.isActive():
+                    self._bd_refresh_timer.start()
+                self._request_backdrop()
+                if changed:
+                    self._kick()
+        else:
+            self._bd_refresh_timer.stop()
+            self.backdrop.pause()
+            self.update()
+
+    def set_glass_dynamic(self, on: bool, save: bool = True):
+        """毛玻璃动态刷新开关：关闭时仅在展开/切页/换形状等布局变化时采样一次。"""
+        on = bool(on)
+        if save:
+            cfg.set("island.glass_dynamic", on)
+        if not on:
+            self._bd_dirty = True
+        if not self.glass_enabled():
+            return
+        self.backdrop.start()
+        if self.isVisible() and not self._fs_hidden and not self._capture_hidden:
+            if not self._bd_refresh_timer.isActive():
+                self._bd_refresh_timer.start()
+            self._request_backdrop()
+        if on:
+            self._kick()
+
+    def _on_bd_refresh(self):
+        """按当前状态刷新采样间隔；不可见或关闭毛玻璃时保持后台线程休眠。"""
+        if not self.glass_enabled() or not self.isVisible() or self._fs_hidden or self._capture_hidden:
+            self.backdrop.pause()
+            return
+        self._request_backdrop()
+
     def _request_backdrop(self):
+        if not self.glass_enabled() or float(theme.glass_alpha()) <= 0.002:
+            self.backdrop.pause()
+            return
+        if not self.isVisible() or self._fs_hidden or self._capture_hidden:
+            self.backdrop.pause()
+            return
         moving = self.mode != "anchored" or not (self.sw.rest and self.sh.rest)
+        pad = 40
         if self.mode == "anchored":
             tw, th = self._size_target()
             strip = self.edge_strip and not self.expanded
             tc = self._center_on_edge(self.edge, self._anchor_along(tw, th), self._anchored_gap(strip), tw, th)
             g = QtCore.QRectF(tc.x() - tw / 2, tc.y() - th / 2, tw, th).toAlignedRect()
             if not self.expanded:
-                # 收起时也预先截取展开尺寸的背景：打开的第一帧就有正确的玻璃，不会闪
-                ew, eh = self.expanded_size()
-                ec = self._center_on_edge(self.edge, self._anchor_along(ew, eh), self._anchored_gap(strip=False), ew, eh)
-                g = g.united(QtCore.QRectF(ec.x() - ew / 2, ec.y() - eh / 2, ew, eh).toAlignedRect())
+                # 只有鼠标已经悬停/预展开时才顺带截取展开尺寸（悬停延迟期间够后台完成，打开第一帧不闪）。
+                # 收起静止时只截取岛体自身的小区域，不再每帧都截 540×大面板，空闲开销大幅下降。
+                prewarm = bool(self._hover_on or self._hover_since is not None
+                               or not self.sw.rest or not self.sh.rest)
+                if prewarm:
+                    ew, eh = self.expanded_size()
+                    ec = self._center_on_edge(self.edge, self._anchor_along(ew, eh), self._anchored_gap(strip=False), ew, eh)
+                    g = g.united(QtCore.QRectF(ec.x() - ew / 2, ec.y() - eh / 2, ew, eh).toAlignedRect())
+                else:
+                    pad = 28
             if not (self.sw.rest and self.sh.rest):
                 g = g.united(self.body.toAlignedRect().translated(self._win_origin))
-            pad = 40                      # 覆盖两侧表面张力圆角
         else:
             g = self.path.boundingRect().toAlignedRect().translated(self._win_origin)
             pad = 90
@@ -1457,28 +1578,43 @@ class Island(QtWidgets.QWidget):
         x1, y1 = -((-(g.right() + 1)) // q) * q, -((-(g.bottom() + 1)) // q) * q
         g = QtCore.QRect(x0, y0, x1 - x0, y1 - y0)
         need = self.path.boundingRect().toAlignedRect().translated(self._win_origin).intersected(self._screen().geometry())
-        g_want = g.intersected(self._screen().geometry())
-        if not self._bd_dirty and self.backdrop.covers(g_want):
-            # 展开 / 收起 / 切页动画所需的背景区域第一帧就一次性截够了（g 已包含目标轮廓
-            # 与当前轮廓），后续帧背景没变化就不再以 40fps 反复截屏 + 临时排除自身。以前
-            # 这里只在 moving=False 时才判断覆盖，动画期间每 25ms 重拍一次，既占用后台线程
-            # 又在部分显卡上造成掉帧。
-            self.backdrop.pause()
-            return
+        # 背景区域已覆盖时也不再永久 pause：按当前模式维持低帧率刷新，
+        # 否则身后的网页/视频变化后毛玻璃仍停在旧画面，观感像一块不透明的死色块。
+        dirty = self._bd_dirty
         self._bd_dirty = False
+        try:
+            dynamic = bool(cfg.get("island.glass_dynamic", True))
+        except Exception:  # noqa: BLE001
+            dynamic = True
+        if not dynamic:
+            # 关闭动态刷新：只在区域未覆盖（展开/切页/换形状）时采一帧，采完后台线程自动休眠
+            if dirty or not self.backdrop.covers(need):
+                self.backdrop.request(self._screen(), g, 60.0, urgent=True, once=True)
+            return
+        # 设置里的“毛玻璃背景刷新帧率”（默认 8）决定展开态帧率；收起态只盖一小块，
+        # 按 0.6 倍折算并夹在 3~6fps，既能跟手又不会长期空转。
+        try:
+            fps = float(cfg.get("island.blur_fps", 8) or 8)
+        except Exception:  # noqa: BLE001
+            fps = 8.0
+        fps = min(30.0, max(1.0, fps))
+        idle_expanded = min(10.0, max(4.0, fps))
+        idle_compact = min(6.0, max(3.0, round(fps * 0.6)))
         if moving:
-            # 参与截屏时降频：模糊底图本来就是柔的，12fps 足够顺，能把排除次数砍掉 3/4
-            interval = 1 / (12 if self.capture_visible() else 40)
+            # 拖动 / 吸附 / 动画期间：模糊底图本来就柔，降频即可跟住观感
+            interval = 1 / (18 if self.capture_visible() else 45)
         else:
-            fps = max(2.0, float(cfg.get("island.blur_fps", 10)))
-            interval = 1 / (fps if self.expanded else min(fps, 2.0))   # 收起静止时身后画面变化不敏感
-            if self.capture_visible():
-                # 参与截图时，每次取背景都要临时把自己排除约 17ms：静止时降低频率，
-                # 让截图 / 录屏几乎总能拍到灵动岛（动画、拖动时仍高频刷新）
-                interval = 1 / (1.5 if self.expanded else 1.0)
+            if self.expanded:
+                # 展开面板大面积盖住内容：背景变化最明显，保持较高刷新率
+                interval = 1 / (idle_expanded if self.capture_visible() else min(14.0, idle_expanded * 1.6))
+            else:
+                # 收起态只覆盖一小块：实测单次采样约 5~11ms，5fps 足够跟手
+                interval = 1 / (idle_compact if self.capture_visible() else min(8.0, idle_compact * 1.6))
         self.backdrop.request(self._screen(), g, interval, urgent=not self.backdrop.covers(need))
 
     def _on_backdrop(self, changed: bool):
+        if not self.glass_enabled():
+            return
         theme.feed_luminance(self.backdrop.luminance)
         if not changed:
             return
@@ -1496,6 +1632,15 @@ class Island(QtWidgets.QWidget):
         self._chrome_geom_key = None
         self._chrome_prev = None
         self._paint_dirty = True
+        if self.glass_enabled() and float(theme.glass_alpha()) > 0.002:
+            if self.isVisible() and not self._fs_hidden and not self._capture_hidden:
+                self.backdrop.start()
+                if not self._bd_refresh_timer.isActive():
+                    self._bd_refresh_timer.start()
+                self._request_backdrop()
+        else:
+            self._bd_refresh_timer.stop()
+            self.backdrop.pause()
         self.update()
 
     # ---------------------------------------------------------------- 静态底缓存
@@ -1512,7 +1657,8 @@ class Island(QtWidgets.QWidget):
                 self._win_origin.x(), self._win_origin.y())
 
     def _chrome_signature(self) -> tuple:
-        return self._chrome_geom() + (id(self.backdrop.state[0]),)
+        return self._chrome_geom() + (id(self.backdrop.state[0]), self.glass_enabled(),
+                                      round(float(theme.glass_alpha()), 3))
 
     def _bake_chrome(self, path: QtGui.QPainterPath):
         """按本帧真实轮廓烘焙「阴影 + 毛玻璃 + 色调 + 光泽 + 轮廓」。
@@ -1532,12 +1678,21 @@ class Island(QtWidgets.QWidget):
         cp.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         cp.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
         cp.translate(-rect.left(), -rect.top())
-        sp = path.translated(0, 1.5)
-        for wdt, a in ((14, 5), (8, 9), (4, 14)):
-            cp.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
+        ga = max(0.0, min(1.0, float(theme.glass_alpha())))
+        if ga > 0.002:
+            sp = path.translated(0, 1.5)
+            cp.save()
+            cp.setOpacity(ga)
+            for wdt, a in ((14, 5), (8, 9), (4, 14)):
+                cp.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
+            cp.restore()
         self._fill_glass(cp, path, crossfade=False)
-        cp.strokePath(path, QtGui.QPen(theme.outline(), 1.6))
-        cp.strokePath(path, QtGui.QPen(self._rim_for(bb), 1.0))
+        if ga > 0.002:
+            cp.save()
+            cp.setOpacity(ga)
+            cp.strokePath(path, QtGui.QPen(theme.outline(), 1.6))
+            cp.strokePath(path, QtGui.QPen(self._rim_for(bb), 1.0))
+            cp.restore()
         cp.end()
         return pm, rect
 
@@ -1582,13 +1737,19 @@ class Island(QtWidgets.QWidget):
 
     def _paint_shadow(self, p: QtGui.QPainter, path: QtGui.QPainterPath):
         """固定阴影缓存：形状静止时复用离屏位图，避免每帧 3 次 strokePath。"""
+        ga = max(0.0, min(1.0, float(theme.glass_alpha())))
+        if ga <= 0.002:
+            return
         # 展开 / 拖动 / 按压时形状每帧都在变，重建位图反而更贵，直接用描边。
         static = (self.sw.rest and self.sh.rest and self.poke.rest and self.hover_anim.rest
                   and not self.drips)
         if not static:
             sp = path.translated(0, 1.5)
+            p.save()
+            p.setOpacity(p.opacity() * ga)
             for wdt, a in ((14, 5), (8, 9), (4, 14)):
                 p.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
+            p.restore()
             return
         # 阴影也按真实轮廓缓存；贴边耳朵与液体颈部同样有阴影，不能只拿圆角矩形糊过去
         src = path
@@ -1608,7 +1769,10 @@ class Island(QtWidgets.QWidget):
             pp.end()
             self._shadow_pm = pm
             self._shadow_key = key
+        p.save()
+        p.setOpacity(p.opacity() * ga)
         p.drawPixmap(QtCore.QPointF(bb.left() - 12, bb.top() - 12), self._shadow_pm)
+        p.restore()
 
     def _tint_for(self, bb: QtCore.QRectF) -> QtGui.QBrush:
         key = (round(bb.left(), 1), round(bb.top(), 1), round(bb.right(), 1),
@@ -1664,8 +1828,13 @@ class Island(QtWidgets.QWidget):
                 self.body.width(), self.body.height()) <= STRIP_DEPTH:
             # 极简细边与主体保持一致：同样用毛玻璃材质，而不是纯色强调色
             self._paint_glass(p, path, crossfade=False)
-            p.strokePath(path, QtGui.QPen(theme.outline(), 1.0))
-            p.strokePath(path, QtGui.QPen(theme.rim_top(), 0.8))
+            ga = max(0.0, min(1.0, float(theme.glass_alpha())))
+            if ga > 0.002:
+                p.save()
+                p.setOpacity(ga)
+                p.strokePath(path, QtGui.QPen(theme.outline(), 1.0))
+                p.strokePath(path, QtGui.QPen(theme.rim_top(), 0.8))
+                p.restore()
             self._bd_prev = None
             return
         # 1) 静态底：能走离屏缓存就只贴图（阴影 / 毛玻璃 / 色调 / 光泽 / 轮廓一次搞定）
@@ -1674,65 +1843,113 @@ class Island(QtWidgets.QWidget):
             self._paint_glass(p, path)
             bb = self.body
             # 4) 轮廓：外侧极淡暗线 + 内侧高光边
-            p.strokePath(path, QtGui.QPen(theme.outline(), 1.6))
-            p.strokePath(path, QtGui.QPen(self._rim_for(bb), 1.0))
+            ga = max(0.0, min(1.0, float(theme.glass_alpha())))
+            if ga > 0.002:
+                p.save()
+                p.setOpacity(ga)
+                p.strokePath(path, QtGui.QPen(theme.outline(), 1.6))
+                p.strokePath(path, QtGui.QPen(self._rim_for(bb), 1.0))
+                p.restore()
         self._paint_rest(p, path, self.body)
 
     def _fill_glass(self, p: QtGui.QPainter, path: QtGui.QPainterPath, crossfade: bool = True):
         """毛玻璃底 + 色调 + 光泽（灵动岛本体、内容渐显面纱与离屏烘焙共用）。"""
         base_opacity = p.opacity()
+        bb = self.body
+        ga = max(0.0, min(1.0, float(theme.glass_alpha())))
+        if ga <= 0.002:
+            # 玻璃透明度拉到 0：完全透明，不铺任何底色、毛玻璃或光泽（只保留内容绘制）
+            self._bd_prev = None
+            self._bd_shown = None
+            return
+        if not self.glass_enabled():
+            # 关闭毛玻璃：不取背景、不做模糊，单层轻量半透明底（比三层叠加更省性能）
+            self._bd_prev = None
+            self._bd_shown = None
+            p.save()
+            p.setOpacity(base_opacity * ga)
+            p.fillPath(path, theme.glass_solid())
+            p.fillPath(path, self._gloss_for(bb))
+            p.restore()
+            return
         # 2) 毛玻璃底（新截图与上一张交叉淡入，避免跳变）
         state = self.backdrop.state
         br = self.backdrop.brush_for(state, self._win_origin)
+        if br is None:
+            # 首帧 / 截图尚未返回：用轻量半透明底，不再铺不透明灰块（会让人觉得玻璃不透）
+            if crossfade:
+                self._bd_shown = state
+            p.save()
+            p.setOpacity(base_opacity * ga)
+            p.fillPath(path, theme.glass_solid())
+            p.fillPath(path, self._gloss_for(bb))
+            p.restore()
+            return
         fade = (time.perf_counter() - self._bd_fade_t0) / 0.18 if self._bd_prev is not None else 1.0
+        p.save()
+        p.setOpacity(base_opacity * ga)
         if fade < 1.0:
             prev = self.backdrop.brush_for(self._bd_prev, self._win_origin)
             if prev is not None:
                 p.fillPath(path, prev)
-            if br is not None:
-                p.setOpacity(base_opacity * max(0.0, fade))
-                p.fillPath(path, br)
-                p.setOpacity(base_opacity)
+            p.setOpacity(base_opacity * ga * max(0.0, fade))
+            p.fillPath(path, br)
+            p.setOpacity(base_opacity * ga)
         else:
             if crossfade:
                 self._bd_prev = None
-            if br is not None:
-                p.fillPath(path, br)
-            else:
-                p.fillPath(path, QtGui.QColor(128, 128, 128, 200))
+            p.fillPath(path, br)
         if crossfade:
             self._bd_shown = state
         # 3) 色调 + 纵向光泽（同一尺寸下复用画刷）
-        p.fillPath(path, self._tint_for(self.body))
-        bb = self.body
+        p.fillPath(path, self._tint_for(bb))
         p.fillPath(path, self._gloss_for(bb))
+        p.restore()
 
     # 兼容旧调用点
     def _paint_glass(self, p: QtGui.QPainter, path: QtGui.QPainterPath, crossfade: bool = True):
         self._fill_glass(p, path, crossfade)
 
+    def _sheen_phase(self) -> float:
+        """沿边流光的相位（0..1）。只在连续出帧的动画期间推进。
+
+        空闲时灵动岛停帧，每秒只为刷新时钟醒一帧；若直接用 perf_counter 取相位，
+        高光点会在边框上每秒瞬移一次，观感就是边框在闪。这里用"上一帧时间差"
+        判断是否处于连续动画：帧间隔 > 0.12s 视为停帧，相位冻结不动。
+        """
+        now = time.perf_counter()
+        last = getattr(self, "_sheen_last_t", None)
+        adv = getattr(self, "_sheen_v", 0.0)
+        if last is not None:
+            gap = now - last
+            if 0.0 <= gap <= 0.12:
+                adv = (adv + gap * 0.55) % (2 * math.pi)
+        self._sheen_last_t = now
+        self._sheen_v = adv
+        return math.sin(adv) * 0.5 + 0.5
+
     def _paint_rest(self, p: QtGui.QPainter, path: QtGui.QPainterPath, bb: QtCore.QRectF):
-        # 5) 常态动画：沿边缘缓慢游走的流光
-        t = time.perf_counter() - self._t0
-        if not self.expanded:
-            ph = (math.sin(t * 0.55) * 0.5 + 0.5)
+        ga = max(0.0, min(1.0, float(theme.glass_alpha())))
+        # 5) 常态动画：沿边缘缓慢游走的流光（停帧时相位冻结，见 _sheen_phase）
+        if not self.expanded and ga > 0.002:
+            ph = self._sheen_phase()
             far_y = bb.bottom() if self.edge != "bottom" else bb.top()
             pt = QtCore.QPointF(bb.left() + bb.width() * ph, far_y)
             if self.edge in ("left", "right"):
                 pt = QtCore.QPointF(bb.right() if self.edge == "left" else bb.left(), bb.top() + bb.height() * ph)
             rad = QtGui.QRadialGradient(pt, max(60.0, bb.width() * 0.35))
-            rad.setColorAt(0, QtGui.QColor(255, 255, 255, 80 if not theme.dark else 55))
+            rad.setColorAt(0, QtGui.QColor(255, 255, 255, round((80 if not theme.dark else 55) * ga)))
             rad.setColorAt(1, QtGui.QColor(255, 255, 255, 0))
             p.strokePath(path, QtGui.QPen(QtGui.QBrush(rad), 1.0))
         # 5.5) 悬停过渡动画：鼠标进入时从光标处晕开一圈柔光，移开后淡出
-        if not self.expanded and self.hover_anim.x > 0.004:
+        if not self.expanded and ga > 0.002 and self.hover_anim.x > 0.004:
             hl = self.hover_anim.x
             gp = QtCore.QPointF(QtGui.QCursor.pos())
             lp = gp - QtCore.QPointF(self._win_origin)
             c = bb.center()
             cc = QtCore.QPointF(c.x() + (lp.x() - c.x()) * 0.5, c.y() + (lp.y() - c.y()) * 0.5)
             rad = QtGui.QRadialGradient(cc, max(60.0, bb.width() * 0.5))
-            rad.setColorAt(0, QtGui.QColor(255, 255, 255, int((80 if not theme.dark else 58) * hl)))
+            rad.setColorAt(0, QtGui.QColor(255, 255, 255, int((80 if not theme.dark else 58) * hl * ga)))
             rad.setColorAt(1, QtGui.QColor(255, 255, 255, 0))
             p.strokePath(path, QtGui.QPen(QtGui.QBrush(rad), 1.4))
         # 6) 收起状态内容
@@ -1782,6 +1999,10 @@ class Island(QtWidgets.QWidget):
             self._adapt_poll_interval()
         except Exception:  # noqa: BLE001
             pass
+        # 按压状态自愈：左键早已松开却还挂着 _press（释放事件被某个子控件吃掉了），
+        # 立刻清掉，谁也别想靠一条陈旧的按压记录把灵动岛拖走。
+        if self._press is not None and not (user32.GetAsyncKeyState(0x01) & 0x8000):
+            self._press = None
         # 截图隐藏标志若残留但窗口其实是可见的（截图工具异常退出等），自动复位，避免永久不响应悬停
         if self._capture_hidden and user32.IsWindowVisible(int(self.winId())):
             _hlog("capture_hidden 标志残留但窗口可见，自动复位")
@@ -1918,8 +2139,16 @@ class Island(QtWidgets.QWidget):
             self.menu_requested.emit(e.globalPosition().toPoint())
 
     def mouseMoveEvent(self, e):
-        # 按住并移动即开始拖动（不需要长按）；固定时不允许拖动
-        if self._press is not None and (e.position() - self._press).manhattanLength() > 4:
+        # 按住并移动即开始拖动（不需要长按）；固定时不允许拖动。
+        # 必须确认左键此刻真的按着：有些控件（Label / Segmented 等）按下时事件冒泡到岛上，
+        # 松开却被控件自己吃掉，岛上会残留「按过」的记录；以前只比距离不查按键，
+        # 之后鼠标只是悬停划过灵动岛也会误触发拖动，岛就跟着鼠标跑了。
+        if self._press is None:
+            return
+        if not (e.buttons() & Qt.MouseButton.LeftButton):
+            self._press = None
+            return
+        if (e.position() - self._press).manhattanLength() > 4:
             self.lp_timer.stop()
             self._press = None
             self.begin_drag(QtGui.QCursor.pos())
@@ -2128,9 +2357,14 @@ class Island(QtWidgets.QWidget):
         self._capture_hidden = on
         hwnd = int(self.winId())
         if on:
+            self._bd_refresh_timer.stop()
+            self.backdrop.pause()
             user32.ShowWindow(hwnd, SW_HIDE)
         else:
             user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            if self.glass_enabled():
+                self._bd_refresh_timer.start()
+                self._request_backdrop()
             self._paint_dirty = True
             self.update()
         _log("set_capture_hidden(%s) hwnd=%d visible=%s" % (on, hwnd, bool(user32.IsWindowVisible(hwnd))))
@@ -2275,26 +2509,74 @@ class Island(QtWidgets.QWidget):
         if self.pinned():
             QtCore.QTimer.singleShot(600, self.expand)
         self.poll.start()
-        self.backdrop.start()
+        self.backdrop.set_enabled(self.glass_enabled())
+        if self.glass_enabled():
+            self.backdrop.start()
+            self._bd_refresh_timer.start()
+            self._request_backdrop()
+            QtCore.QTimer.singleShot(0, self._on_bd_refresh)
+        else:
+            self._bd_refresh_timer.stop()
+            self.backdrop.pause()
         self._kick()
         # 启动完成后只裁剪一次冷启动工作集；运行中不再周期性强制换出
         from ..core.mem import trim_working_set
         QtCore.QTimer.singleShot(3000, lambda: None if self.expanded else trim_working_set())
 
-    def register_hotkeys(self):
-        hwnd = int(self.winId())
-        for hid in list(self._registered_hotkeys):
-            user32.UnregisterHotKey(hwnd, hid)
+    def hideEvent(self, e):
+        self._bd_refresh_timer.stop()
+        self.backdrop.pause()
+        super().hideEvent(e)
+
+    def unregister_hotkeys(self):
+        """注销本窗口已注册的全局热键（重复调用安全），避免关闭/重载后残留占位。"""
+        if not self._registered_hotkeys:
+            return
+        try:
+            hwnd = int(self.winId())
+            for hid in list(self._registered_hotkeys):
+                user32.UnregisterHotKey(hwnd, hid)
+        except Exception:  # noqa: BLE001
+            pass
         self._registered_hotkeys.clear()
+
+    def register_hotkeys(self):
+        """重新注册全部全局热键；返回失败列表并发出 hotkeys_failed 信号。"""
+        self.unregister_hotkeys()
+        hwnd = int(self.winId())
+        failures: list[dict] = []
+        seen: dict[tuple[int, int], str] = {}
         for i, (name, spec) in enumerate((cfg.get("hotkeys") or {}).items()):
-            hk = parse_hotkey(spec)
+            spec_text = str(spec or "").strip()
+            hk = parse_hotkey(spec_text)
             if not hk:
+                failures.append({"name": name, "spec": spec_text, "reason": "快捷键格式无效"})
+                continue
+            if hk in seen:
+                failures.append({"name": name, "spec": spec_text,
+                                 "reason": f"与 {seen[hk]} 重复，仅注册前一个"})
                 continue
             hid = 0xB000 + i
+            ctypes.set_last_error(0)
             if user32.RegisterHotKey(hwnd, hid, hk[0], hk[1]):
                 self._registered_hotkeys[hid] = name
+                seen[hk] = name
             else:
-                print(f"热键注册失败（可能被占用）：{name} = {spec}")
+                err = ctypes.get_last_error()
+                if err == 1409:  # ERROR_HOTKEY_ALREADY_REGISTERED
+                    reason = "已被其他程序占用"
+                elif err == 5:   # ERROR_ACCESS_DENIED
+                    reason = "权限不足或被系统保留"
+                else:
+                    reason = f"系统拒绝注册（错误码 {err}）"
+                failures.append({"name": name, "spec": spec_text, "reason": reason})
+        for f in failures:
+            print(f"[hotkey] 注册失败：{f['name']} = {f['spec']}（{f['reason']}）", flush=True)
+        try:
+            self.hotkeys_failed.emit(failures)
+        except Exception:  # noqa: BLE001
+            pass
+        return failures
 
     def nativeEvent(self, etype, message):
         try:
@@ -2323,6 +2605,8 @@ class Island(QtWidgets.QWidget):
             return
         self._fs_hidden = hidden
         if hidden:
+            self._bd_refresh_timer.stop()
+            self.backdrop.pause()
             if self.mode == "drag":
                 QtWidgets.QApplication.restoreOverrideCursor()
                 self._end_drag_state_cleanup()
@@ -2342,6 +2626,9 @@ class Island(QtWidgets.QWidget):
                 self.mode = "anchored"
             self.show()
             self._apply_passthrough()
+            if self.glass_enabled():
+                self._bd_refresh_timer.start()
+                self._request_backdrop()
             self._kick()
 
     def diagnose(self) -> dict:
@@ -2357,12 +2644,12 @@ class Island(QtWidgets.QWidget):
 
     def closeEvent(self, e):
         hwnd = int(self.winId())
-        for hid in self._registered_hotkeys:
-            user32.UnregisterHotKey(hwnd, hid)
+        self.unregister_hotkeys()
         try:
             user32.DeregisterShellHookWindow(hwnd)
         except Exception:  # noqa: BLE001
             pass
+        self._bd_refresh_timer.stop()
         self.backdrop.stop()
         self._rhook.remove()
         cfg.save()

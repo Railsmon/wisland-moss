@@ -16,13 +16,48 @@ from .paths import MODELS
 from .asr import FinalASR
 from .audio import AudioCapture, normalize_gain
 from .segment import Segment
+from .segmenter import (
+    SegmenterConfig,
+    SentenceFinal,
+    SentenceSegmenter,
+    merge_overlap,
+    normalize_asr_text,
+)
 from .translate import Translator, TranslationCancelled, TranslationStream
 
 # 草稿重识别最多占用这么多比例的墙钟时间，剩下的留给整句校对和翻译；
 # 一句话越长，重识别一次越慢，草稿就会自动跟着放慢（否则会越跑越卡）。
 DRAFT_CPU_BUDGET = 0.5
-# 实时草稿译文每跑 1 秒，至少留这么多秒给整句翻译，避免本地模型被草稿占满。
-LIVE_DUTY_GAP = 1.2
+# 实时草稿译文每跑 1 秒，至少留这么多秒的间隔。
+# 云端 API 可以并发、整句翻译不排在草稿后面，这里只留 1.0 倍节奏做节流。
+LIVE_DUTY_GAP = 1.0
+
+
+def _draft_differs(old: str, new: str, min_new: int) -> bool:
+    """滚动草稿是整段重识别，文字不只变长，还会改写/变短。
+
+    只按「长度增长」判断会漏掉大量更新（比如前面改写一两个字、长度没变）。
+    这里按公共子序列算「真的改了多少字」，改写或增长达到 min_new 才算有新信息。
+    """
+    if not new:
+        return False
+    if not old:
+        return True
+    if new == old:
+        return False
+    if len(new) - len(old) >= min_new:
+        return True
+    # 仅当长度差不够时才做细粒度比较（草稿很短，开销可忽略）
+    n, m = len(old), len(new)
+    prev = [0] * (m + 1)
+    for i in range(1, n + 1):
+        cur = [0] * (m + 1)
+        oc = old[i - 1]
+        for j in range(1, m + 1):
+            cur[j] = prev[j - 1] + 1 if oc == new[j - 1] else (prev[j] if prev[j] >= cur[j - 1] else cur[j - 1])
+        prev = cur
+    changed = max(n, m) - prev[m]
+    return changed >= max(1, min_new)
 
 
 class Pipeline(QtCore.QThread):
@@ -55,6 +90,9 @@ class Pipeline(QtCore.QThread):
         self._pools_closed = False
         self._translate_gate = threading.Lock()
         self._translation_state_lock = threading.Lock()
+        # 正在读 HTTP 的翻译流：stop() 时逐个 cancel()，立刻放开阻塞中的 iter_lines()
+        self._active_streams: set = set()
+        self._streams_lock = threading.Lock()
         self._pending_final = {}
         self._failed_translations = {}
         self._live_task_inflight = False
@@ -69,8 +107,22 @@ class Pipeline(QtCore.QThread):
         self._utterance: list[np.ndarray] = []
         self._utterance_start = 0.0
         self._partial = ""
+        self._last_partial_emitted = ""
         self._last_final_jp: list[str] = []
+        self._ctx_lock = threading.Lock()
         self._live = {"gen": 0, "sid": "", "busy": False, "last_req": 0.0, "text": "", "latency": 0.0}
+        # 句子级智能断句：独立状态机 + 它当前 pending 文本对应的音频片段缓存
+        self._seg = SentenceSegmenter(SegmenterConfig.from_mapping(config))
+        self._pending_audio: list[np.ndarray] = []
+        self._pending_audio_t0: float | None = None
+        self._pending_audio_t1: float | None = None
+        self._pending_audio_lock = threading.Lock()
+        self._utt_gen = 0                # VAD 语音段代际：只用于让旧草稿任务失效
+        self._last_speech_end_fed: int | None = None
+        self._prev_speech_end_fed: int | None = None
+        self._gap_after_end: dict[int, float] = {}
+        self._utt_pause_before_ms = 0.0
+        self._last_vad_forced = False
         self._stream = None
         self._draft_engine: FinalASR | None = None
         self._draft_mode = "off"
@@ -103,11 +155,24 @@ class Pipeline(QtCore.QThread):
         if self._pools_closed:
             return
         self._pools_closed = True
-        for pool in (self._final_pool, self._draft_pool, self._trans_pool, self._live_pool):
+        pools = (self._final_pool, self._draft_pool, self._trans_pool, self._live_pool)
+        for pool in pools:
             try:
-                pool.shutdown(wait=True, cancel_futures=True)
+                pool.shutdown(wait=False, cancel_futures=True)
             except Exception:  # noqa: BLE001
                 pass
+        # 有界等待：网络请求最多等 read_timeout，停止/重启/退出都不应被它无限拖住；
+        # 线程池内线程会自行结束，不会在这里被杀掉或泄漏。
+        deadline = time.monotonic() + 1.2
+        for pool in pools:
+            for t in list(getattr(pool, "_threads", ())):
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    break
+                try:
+                    t.join(remain)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def stop(self, max_wait: float = 1.5) -> None:
         """请求停止。默认不等太久，避免界面在「停止 / 切换设置」时卡住。
@@ -116,9 +181,39 @@ class Pipeline(QtCore.QThread):
         加载模型也不会把任务投进已经关掉的线程池里。
         """
         self._stop.set()
+        self._abort_streams()
+        try:
+            self._seg.reset()
+        except Exception:  # noqa: BLE001
+            pass
         if self._capture:
             self._capture.stop()
         self.wait(int(max_wait * 1000))
+
+    def _track_stream(self, control) -> None:
+        with self._streams_lock:
+            self._active_streams.add(control)
+
+    def _untrack_stream(self, control) -> None:
+        with self._streams_lock:
+            self._active_streams.discard(control)
+
+    def _abort_streams(self) -> None:
+        """关掉所有在途的翻译响应，让等待网络返回的线程立刻退出。"""
+        with self._streams_lock:
+            streams = list(self._active_streams)
+        for control in streams:
+            try:
+                control.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def take_clips(self) -> dict:
+        """把已识别的音频片段交出去并清空，便于外部只保留片段、放掉整条流水线（模型很占内存）。"""
+        with self._clips_lock:
+            out = dict(self.clips)
+            self.clips.clear()
+        return out
 
     def pause(self, flag: bool) -> None:
         if flag:
@@ -135,6 +230,8 @@ class Pipeline(QtCore.QThread):
             except Exception as e:  # noqa: BLE001
                 self.sig_error.emit(str(e))
                 self.sig_status.emit("启动失败")
+                return
+            if self._stop.is_set():
                 return
 
             self.sig_status.emit("正在聆听…")
@@ -157,9 +254,9 @@ class Pipeline(QtCore.QThread):
                     self._vad.reset()
                     self._vad_origin = self._fed
                     self._raw_frames.clear()
-                    self._live['gen'] += 1
                     if self._stream:
                         self._stream.reset()
+                    self._reset_live_state()
                 try:
                     self._process_chunk(chunk, rms)
                     self._report_translation_queue()
@@ -179,6 +276,8 @@ class Pipeline(QtCore.QThread):
 
     # ------------------------------------------------------------- 初始化
     def _setup(self) -> None:
+        if self._stop.is_set():
+            return
         cfg = self.cfg
         # 0) 先定下整句校对引擎：草稿要不要和它共用同一份模型实例，取决于这里
         engine = "parakeet"
@@ -223,7 +322,9 @@ class Pipeline(QtCore.QThread):
         self._preload_final()
         if self._stop.is_set():
             return
-        # 4) 音频采集
+        # 4) 音频采集（模型加载期间用户可能已经点了停止，此时不能再打开设备）
+        if self._stop.is_set():
+            return
         self.sig_status.emit("正在打开音频设备…")
         self._capture = AudioCapture(
             source=str(cfg.get("audio.source", "loopback")),
@@ -281,12 +382,31 @@ class Pipeline(QtCore.QThread):
         self._vad.accept_waveform(normalize_gain(frame, max_gain=6.0))
         speech = bool(self._vad.is_speech_detected())
         if speech and not self._active:
+            # 实际静音间隔 = 上一段语音结束（最后一个语音样本）→ 本帧语音开始
+            pause_before_ms = 0.0
+            if self._last_speech_end_fed is not None:
+                pause_before_ms = max(0.0, (self._fed - frame.size - self._last_speech_end_fed) / 16.0)
+                # 记住「上一段语音结束后实际静音多长」：若上一段 ASR 很慢、下一段语音已经开始才返回，
+                # 这就能作为上一段的 pause_after 交断句模块判断（避免完整句一直拖到下一段识别完）
+                self._gap_after_end[self._last_speech_end_fed] = pause_before_ms
+                while len(self._gap_after_end) > 24:
+                    self._gap_after_end.pop(next(iter(self._gap_after_end)))
+            self._utt_pause_before_ms = pause_before_ms
             self._active = True
             self._utterance = list(self._pre_roll)
             self._utterance_start = (self._fed - frame.size - sum(c.size for c in self._pre_roll)) / 16000
-            self._live['gen'] += 1
-            self._live.update(sid=f"L{self._live['gen']}", busy=False, last_req=0.0, text='')
-            self._draft_next_ok = now + int(self.cfg.get('asr.draft_interval_ms', 900)) / 1000
+            self._utt_gen += 1
+            self._ensure_live_sid()
+            # 新的语音已经开始：先把上一段留下的完整句提交翻译（不必等这一整段识别完）
+            try:
+                committed = self._seg.on_speech_start(pause_before_ms, now=time.monotonic())
+            except Exception:  # noqa: BLE001
+                committed = []
+            if committed:
+                audio = self._take_pending_audio(for_commit=not self._seg.has_pending)
+                self._emit_committed(committed, audio)
+            # 第一份草稿不用等满一个完整周期：ASR 很快，早一点出草稿，实时译文跟着早一点出现
+            self._draft_next_ok = now + min(0.25, int(self.cfg.get('asr.draft_interval_ms', 900)) / 1000.0)
         if self._active:
             self._utterance.append(frame)
         self._pre_roll.append(frame)
@@ -294,8 +414,7 @@ class Pipeline(QtCore.QThread):
             text = self._stream.feed(frame)
             if text is not None and text != self._partial:
                 self._partial = text
-                self.sig_partial.emit(text)
-                self._maybe_live_translate(now)
+                self._emit_partial_visible(now)
         while not self._vad.empty():
             segment = self._vad.front
             # VAD 接收的逐帧增益音频只用于检测；识别必须使用原始录音。
@@ -303,48 +422,193 @@ class Pipeline(QtCore.QThread):
             history = np.concatenate(self._raw_frames)
             history_start = self._fed - history.size
             segment_start = self._vad_origin + segment.start
+            seg_end_abs = segment_start + len(segment.samples)
+            trailing_ms = max(0.0, (self._fed - seg_end_abs) / 16.0)
+            max_s = float(self.cfg.get("asr.max_segment_s", 24))
+            forced = bool(speech) or (len(segment.samples) / 16000.0 >= max_s - 0.1)
             begin = max(history_start, segment_start - 6400)
-            end = min(self._fed, segment_start + len(segment.samples) + 2560)
+            end = min(self._fed, seg_end_abs + 2560)
             audio = history[begin-history_start:end-history_start].copy()
             start = begin / 16000.0
+            pause_before_ms = self._utt_pause_before_ms
+            self._last_speech_end_fed = seg_end_abs
             self._vad.pop()
-            self._finalize_utterance(audio=audio, start=start)
+            self._finalize_utterance(audio=audio, start=start, meta={
+                "t0": start,
+                "t1": seg_end_abs / 16000.0,
+                "trailing_ms": trailing_ms,
+                "pause_before_ms": pause_before_ms,
+                "forced": forced,
+                "seg_end_abs": seg_end_abs,
+                "session": self._seg.session_gen,
+                "utt_gen": self._utt_gen,
+            })
+        # 静音期间持续推进断句状态机：达到中/长停顿就提交完整句，不必等下一段语音
+        if not self._active and self._seg.has_pending:
+            self._poll_segmenter()
         if self._active:
             self._maybe_rolling_draft(now)
+            # 实时翻译必须按时间持续驱动：以前只在「草稿文本变化」时才尝试，
+            # 若上一次请求完成得不巧（完成时草稿已更新、之后没有再变），
+            # 或草稿被整句校对短暂挡住，实时译文就会一直停在旧内容上。
+            self._maybe_live_translate(now)
+
+    # ------------------------------------------------------------- 断句/显示辅助
+    def _bump_live_sentence(self) -> None:
+        """确认了一句（或重置会话）：旧草稿译文立刻过期，后续草稿使用新的 L sid。"""
+        live = self._live
+        live["gen"] += 1
+        live.update(sid=f"L{live['gen']}", busy=False, last_req=0.0, text="")
+
+    def _ensure_live_sid(self) -> None:
+        if not self._live.get("sid"):
+            self._bump_live_sentence()
+
+    def _reset_live_state(self) -> None:
+        """暂停恢复 / 清空上下文 / 新会话：丢弃未提交文本、草稿与旧翻译任务。"""
+        self._seg.reset()
+        self._utt_gen += 1
+        self._partial = ""
+        self._last_partial_emitted = ""
+        self.sig_partial.emit("")
+        with self._pending_audio_lock:
+            self._pending_audio = []
+            self._pending_audio_t0 = None
+            self._pending_audio_t1 = None
+        self._last_speech_end_fed = None
+        self._prev_speech_end_fed = None
+        self._gap_after_end.clear()
+        self._utt_pause_before_ms = 0.0
+        with self._ctx_lock:
+            self._last_final_jp.clear()
+        self._bump_live_sentence()
+
+    def _visible_partial(self) -> str:
+        """当前屏幕上正在形成的句子：未提交的 pending 尾部 + 本段滚动草稿。"""
+        draft = self._partial.strip()
+        pending = self._seg.pending_text.strip()
+        if pending and draft:
+            return merge_overlap(pending, draft)
+        return pending or draft
+
+    def _emit_partial_visible(self, now: float | None = None) -> str:
+        visible = self._visible_partial()
+        if visible != self._last_partial_emitted:
+            self._last_partial_emitted = visible
+            self.sig_partial.emit(visible)
+            if visible:
+                self._maybe_live_translate(time.time() if now is None else now)
+        return visible
+
+    def _take_pending_audio(self, for_commit: bool = True) -> np.ndarray | None:
+        with self._pending_audio_lock:
+            chunks = list(self._pending_audio)
+            if for_commit:
+                self._pending_audio = []
+                self._pending_audio_t0 = None
+                self._pending_audio_t1 = None
+        if not chunks:
+            return None
+        if len(chunks) == 1:
+            return chunks[0]
+        return np.concatenate(chunks)
+
+    def _poll_segmenter(self) -> None:
+        if self._stop.is_set() or not self._seg.has_pending:
+            return
+        if self._last_speech_end_fed is None:
+            return
+        silence_ms = max(0.0, (self._fed - self._last_speech_end_fed) / 16.0)
+        try:
+            finals = self._seg.poll(silence_ms=silence_ms, now=time.monotonic())
+        except Exception:  # noqa: BLE001
+            finals = []
+        if not finals:
+            return
+        audio = self._take_pending_audio(for_commit=not self._seg.has_pending)
+        self._emit_committed(finals, audio)
+
+    def _emit_committed(self, finals: list[SentenceFinal], audio: np.ndarray | None = None,
+                        result=None) -> None:
+        """把断句模块确认的完整句按顺序送入字幕显示与最终翻译队列。"""
+        if not finals or self._stop.is_set():
+            return
+        session_now = self._seg.session_gen
+        emitted = False
+        for fin in finals:
+            if self._stop.is_set():
+                return
+            if fin.session != session_now:
+                continue        # 会话已重置：旧代际的结果丢弃，不污染新会话
+            with self._ctx_lock:
+                context = self._context_lines()
+                self._last_final_jp.append(fin.text)
+                if len(self._last_final_jp) > 8:
+                    del self._last_final_jp[:-8]
+            if audio is not None and getattr(audio, "size", 0) > 0:
+                with self._clips_lock:
+                    self.clips[fin.sid] = audio
+                    while len(self.clips) > 80:
+                        self.clips.popitem(last=False)
+            seg = Segment(sid=fin.sid, jp=fin.text, t0=fin.t0, t1=fin.t1)
+            if result is not None:
+                seg.asr_seconds = getattr(result, "seconds", 0.0)
+                seg.rtf = getattr(result, "rtf", 0.0)
+            self.sig_segment.emit(seg)
+            if self.cfg.get("translate.enabled", True):
+                self.enqueue_translation(fin.sid, fin.text, context)
+            emitted = True
+        if emitted:
+            # 已确认句子的实时草稿译文过期；后续句子使用新的 L sid
+            self._bump_live_sentence()
 
     def _finalize_utterance(self, keep_active: bool = False,
-                            audio: np.ndarray | None = None, start: float | None = None) -> None:
+                            audio: np.ndarray | None = None, start: float | None = None,
+                            meta: dict | None = None) -> None:
         if audio is None:
             audio = np.concatenate(self._utterance) if self._utterance else np.zeros(0, dtype=np.float32)
         live_text = self._partial
         self._utterance = []
         self._active = keep_active
         self._partial = ''
-        self._live['gen'] += 1  # 已结束句子的慢草稿不能在最终结果之后重新冒出来
+        self._last_partial_emitted = ''
+        self._utt_gen += 1       # 本段滚动草稿失效（但不结束句子级 L sid，pending 可能跨 VAD 段）
         self.sig_partial.emit('')
         self._draft_next_ok = 0.0
         if self._stream is not None:
             self._stream.reset()
         if audio.size < 4000 or self._stop.is_set():
             return
+        meta = dict(meta or {})
+        if "session" not in meta:
+            meta["session"] = self._seg.session_gen
         t0 = self._utterance_start if start is None else start
-        seg = Segment(sid=uuid.uuid4().hex[:8], jp='', t0=t0,
-                      t1=t0 + audio.size / 16000.0, live_jp=live_text)
-        self._submit(self._final_pool, self._run_final, seg, audio)
+        t1 = meta.get("t1")
+        if t1 is None:
+            t1 = t0 + audio.size / 16000.0
+        meta.setdefault("t0", t0)
+        meta.setdefault("t1", t1)
+        seg = Segment(sid=uuid.uuid4().hex[:8], jp='', t0=t0, t1=t1, live_jp=live_text)
+        self._submit(self._final_pool, self._run_final, seg, audio, meta)
 
-    def _run_final(self, seg: Segment, audio: np.ndarray) -> None:
-        if self._stop.is_set():
+    def _run_final(self, seg: Segment, audio: np.ndarray, meta: dict | None = None) -> None:
+        meta = meta or {}
+        session = meta.get("session")
+        if self._stop.is_set() or (session is not None and session != self._seg.session_gen):
             return
         self._final_busy += 1
         try:
             try:
-                context = ("\n".join(self._last_final_jp[-3:])
-                           if self.cfg.get("asr.context_prompt", True) else "")
+                with self._ctx_lock:
+                    context = ("\n".join(self._last_final_jp[-3:])
+                               if self.cfg.get("asr.context_prompt", True) else "")
                 result = self._final.transcribe(audio, context)
             except Exception as e:  # noqa: BLE001
                 self.sig_error.emit(f"整句识别失败：{e}")
                 return
-            self._emit_final(seg, result, audio)
+            if self._stop.is_set() or (session is not None and session != self._seg.session_gen):
+                return          # 停止 / 暂停重置时仍在途的旧 ASR 结果丢弃
+            self._emit_final(seg, result, audio, meta)
         finally:
             self._final_busy -= 1
 
@@ -352,31 +616,95 @@ class Pipeline(QtCore.QThread):
         with self._clips_lock:
             return self.clips.get(sid)
 
-    def _emit_final(self, seg: Segment, result, audio: np.ndarray | None = None) -> None:
-        text = result.text.strip()
+    def _emit_final(self, seg: Segment, result, audio: np.ndarray | None = None,
+                    meta: dict | None = None) -> None:
+        meta = meta or {}
+        session = meta.get("session")
+        if session is not None and session != self._seg.session_gen:
+            return
+        text = normalize_asr_text(getattr(result, "text", ""))
         if self._stop.is_set():
             return
         if not text:
             self.sig_partial.emit("")
             return
-        seg.jp = text
-        seg.asr_seconds = result.seconds
+        self.sig_stats.emit({"rtf": round(result.rtf, 2), "asr_ms": int(result.seconds * 1000),
+                             "audio_s": round(result.audio_seconds, 1)})
+        if not self._seg.cfg.enabled:
+            self._emit_legacy_segment(seg, text, audio, result)
+            return
+        # 当前 ASR 段音频与 pending 尾部对应的旧音频拼起来，作为本批完整句的例句音频
+        with self._pending_audio_lock:
+            chunks = list(self._pending_audio)
+            base_t0 = self._pending_audio_t0
+            base_t1 = self._pending_audio_t1
         if audio is not None:
+            combined_chunks = chunks + [audio]
+            all_audio = np.concatenate(combined_chunks) if len(combined_chunks) > 1 else audio
+        else:
+            all_audio = (np.concatenate(chunks) if len(chunks) > 1 else (chunks[0] if chunks else None))
+        t0 = meta.get("t0", seg.t0)
+        t1 = meta.get("t1", seg.t1)
+        now = time.monotonic()
+        gap_key = meta.get("seg_end_abs")
+        gap_after = float(self._gap_after_end.pop(gap_key, 0.0)) if gap_key is not None else 0.0
+        pause_after = max(float(meta.get("trailing_ms", 0.0) or 0.0), gap_after)
+        try:
+            finals = self._seg.feed(
+                text,
+                t0=float(t0 or 0.0), t1=float(t1 or 0.0),
+                pause_before_ms=float(meta.get("pause_before_ms", 0.0) or 0.0),
+                pause_after_ms=pause_after,
+                forced=bool(meta.get("forced", False)),
+                now=now,
+            )
+        except Exception as e:  # noqa: BLE001
+            self.sig_error.emit(f"智能断句失败：{e}")
+            # 断句模块异常时兜底：按旧逻辑把这段直接作为一句提交，避免字幕丢失
+            self._emit_legacy_segment(seg, text, audio, result)
+            return
+        # 断句期间会话被重置：整批结果属于旧会话，丢弃
+        if session is not None and session != self._seg.session_gen:
+            return
+        with self._pending_audio_lock:
+            if self._seg.has_pending:
+                # 只保留最近的若干段音频（通常 1~2 段），避免超长句子无限占用内存
+                self._pending_audio = (chunks + ([audio] if audio is not None else []))[-6:]
+                self._pending_audio_t0 = base_t0 if base_t0 is not None else t0
+                self._pending_audio_t1 = t1
+            else:
+                self._pending_audio = []
+                self._pending_audio_t0 = None
+                self._pending_audio_t1 = None
+        if finals:
+            self._emit_committed(finals, all_audio, result=result)
+            # 提交后若仍有未完成尾巴，不立刻用 sig_partial 顶掉刚提交句子的译文（避免界面误判换句）；
+            # 尾巴会在下一段草稿/语音开始时与草稿合并显示，或在静默中提交。
+        else:
+            pending_text = self._seg.pending_text
+            if pending_text:
+                self._last_partial_emitted = pending_text
+                self.sig_partial.emit(pending_text)
+
+    def _emit_legacy_segment(self, seg: Segment, text: str, audio: np.ndarray | None, result) -> None:
+        """关闭句子级断句（live.segment.enabled=false）时保持旧行为：一段 ASR = 一句。"""
+        seg.jp = text
+        seg.asr_seconds = getattr(result, "seconds", 0.0)
+        seg.rtf = getattr(result, "rtf", 0.0)
+        if audio is not None and getattr(audio, "size", 0) > 0:
             with self._clips_lock:
                 self.clips[seg.sid] = audio
                 while len(self.clips) > 80:
                     self.clips.popitem(last=False)
-        seg.rtf = result.rtf
-        context = self._context_lines()
-        self._last_final_jp.append(text)
-        if len(self._last_final_jp) > 8:
-            self._last_final_jp = self._last_final_jp[-8:]
+        with self._ctx_lock:
+            context = self._context_lines()
+            self._last_final_jp.append(text)
+            if len(self._last_final_jp) > 8:
+                del self._last_final_jp[:-8]
         self.sig_segment.emit(seg)
-        self.sig_stats.emit({"rtf": round(result.rtf, 2), "asr_ms": int(result.seconds * 1000),
-                             "audio_s": round(result.audio_seconds, 1)})
         if self.cfg.get("translate.enabled", True):
-            sid = seg.sid
-            self.enqueue_translation(sid, text, context)
+            self.enqueue_translation(seg.sid, text, context)
+        self._bump_live_sentence()
 
     # ------------------------------------------------------------- 滚动草稿
     def _maybe_rolling_draft(self, now: float) -> None:
@@ -391,7 +719,7 @@ class Pipeline(QtCore.QThread):
             return
         self._draft_busy = True
         self._draft_started = now
-        gen = self._live["gen"]
+        gen = self._utt_gen
         audio = np.concatenate(self._utterance)
         self._submit(self._draft_pool, self._run_draft, gen, audio)
 
@@ -399,7 +727,7 @@ class Pipeline(QtCore.QThread):
         text = ""
         try:
             result = self._draft_engine.transcribe(audio)
-            text = result.text.strip()
+            text = normalize_asr_text(result.text)
         except Exception:  # noqa: BLE001
             text = ""
         finally:
@@ -409,12 +737,10 @@ class Pipeline(QtCore.QThread):
             spent = max(0.0, time.time() - self._draft_started)
             interval = int(self.cfg.get("asr.draft_interval_ms", 600)) / 1000.0
             self._draft_next_ok = self._draft_started + max(interval, spent / DRAFT_CPU_BUDGET)
-        if not text or gen != self._live["gen"] or not self._active or self._final_busy:
+        if not text or gen != self._utt_gen or not self._active or self._final_busy:
             return
-        if text != self._partial:
-            self._partial = text
-            self.sig_partial.emit(text)
-            self._maybe_live_translate(time.time())
+        self._partial = text
+        self._emit_partial_visible(time.time())
 
     # ------------------------------------------------------------- 翻译
     def _context_lines(self) -> list[str]:
@@ -467,14 +793,17 @@ class Pipeline(QtCore.QThread):
             parts = []
             last_emit = [0.0]
             def delta(piece):
+                if self._stop.is_set():
+                    raise TranslationCancelled()
                 parts.append(piece)
                 now = time.monotonic()
                 if now - last_emit[0] >= 0.04:
                     self.sig_final_zh.emit(sid, ''.join(parts))
                     last_emit[0] = now
             control = TranslationStream(delta, self._stop.is_set,
-                                        seconds=max(30.0, min(90.0, len(text) * 0.6)),
-                                        read_timeout=15.0)
+                                        seconds=max(20.0, min(45.0, len(text) * 0.5)),
+                                        read_timeout=5.0)
+            self._track_stream(control)
             try:
                 control.checkpoint()
                 out = translator.translate(text, context or [], on_delta=control)
@@ -493,6 +822,8 @@ class Pipeline(QtCore.QThread):
                     return
                 if self._stop.wait(0.2):
                     return
+            finally:
+                self._untrack_stream(control)
         else:
             return
         if self._stop.is_set():
@@ -509,12 +840,12 @@ class Pipeline(QtCore.QThread):
         live = self._live
         interval = int(self.cfg.get("translate.live_min_interval_ms", 1100)) / 1000.0
         min_new = int(self.cfg.get("translate.live_min_new_chars", 2))
-        text = self._partial.strip()
+        text = self._visible_partial().strip()
         if not text or live["busy"]:
             return
-        if len(text) < 6:
-            return  # 太短的草稿容易翻出乱码，等积累一点再翻
-        if len(text) - len(live["text"]) < min_new:
+        if len(text) < 4:
+            return  # 太短的草稿（一两个字）容易翻出乱码，等积累一点再翻
+        if not _draft_differs(live["text"], text, min_new):
             return
         # 实测的翻译耗时决定节奏：本地模型一句要 2 秒，那就至少隔 2.4 秒再发下一句，
         # 否则草稿翻译会把本地模型（和 CPU）排满，整句翻译只能排队等 —— 越看越卡。
@@ -538,7 +869,7 @@ class Pipeline(QtCore.QThread):
     def _run_translate_live(self, gen: int, sid: str, text: str) -> None:
         shared = False          # API 可并发，草稿不必等整句
         def obsolete():
-            return (self._stop.is_set() or self._pause.is_set() or not self._active
+            return (self._stop.is_set() or self._pause.is_set()
                     or gen != self._live["gen"] or (shared and self._has_final_pending()))
         acquired = False
         ran = False
@@ -562,8 +893,14 @@ class Pipeline(QtCore.QThread):
                     self.sig_live_zh.emit(sid, ''.join(parts))
                     last_emit[0] = now
             control = TranslationStream(delta, obsolete, seconds=10.0, read_timeout=6.0)
-            out = translator.translate(text, self._context_lines(), on_delta=control)
-            control.checkpoint()
+            self._track_stream(control)
+            try:
+                with self._ctx_lock:
+                    ctx = self._context_lines()
+                out = translator.translate(text, ctx, on_delta=control)
+                control.checkpoint()
+            finally:
+                self._untrack_stream(control)
             if out and out.count("*") < 4 and "＊＊" not in out:
                 self.sig_live_zh.emit(sid, out)
                 self.sig_translate_info.emit({"provider": "deepseek", "seconds": round(time.monotonic() - t0, 1),
