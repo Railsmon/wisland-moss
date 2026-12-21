@@ -365,7 +365,10 @@ _dxva2 = ctypes.windll.dxva2
 
 
 class _PHYS(ctypes.Structure):
-    _fields_ = [("h", W.HANDLE), ("desc", W.WCHAR * 128)]
+    # 用 c_size_t 保存句柄：部分显示器/虚拟显示驱动会返回 0 句柄，但仍可正常调用
+    # GetMonitorBrightness / SetMonitorBrightness（C++ 版直接调用 NULL 句柄可用）。
+    # c_void_p 会把 0 转成 None，若再用 if not h 过滤就会误判为不支持。
+    _fields_ = [("h", ctypes.c_size_t), ("desc", W.WCHAR * 128)]
 
 
 class _MI(ctypes.Structure):
@@ -423,7 +426,7 @@ def _destroy(arrays):
 
 
 def _ddc_get(h) -> int | None:
-    if not h:
+    if h is None:
         return None
     mn, cur, mx = W.DWORD(), W.DWORD(), W.DWORD()
     if _dxva2.GetMonitorBrightness(h, ctypes.byref(mn), ctypes.byref(cur), ctypes.byref(mx)) and mx.value > mn.value:
@@ -436,7 +439,7 @@ def _ddc_get(h) -> int | None:
 
 
 def _ddc_set(h, value: int) -> bool:
-    if not h:
+    if h is None:
         return False
     mn, cur, mx = W.DWORD(), W.DWORD(), W.DWORD()
     if _dxva2.GetMonitorBrightness(h, ctypes.byref(mn), ctypes.byref(cur), ctypes.byref(mx)) and mx.value > mn.value:
@@ -757,7 +760,9 @@ class BrightnessService(QtCore.QObject):
         return True
 
     def _apply_direct(self, items: list[tuple[dict, int]]):
-        need_ddc = [(m, v) for m, v in items if m.get("method") == "ddc"]
+        need_ddc = [(m, v) for m, v in items
+                    if m.get("method") == "ddc"
+                    or (m.get("method") is None and "#" in str(m.get("id", "")))]
         for m, v in items:
             if m.get("method") == "wmi":
                 self._wmi.set(v, m.get("wmi"))
@@ -766,8 +771,7 @@ class BrightnessService(QtCore.QObject):
             try:
                 by_id = {f"{dev}#{idx}": h for dev, idx, h, _ in phys}
                 for m, v in need_ddc:
-                    h = by_id.get(m["id"])
-                    if h:
-                        _ddc_set(h, v)
+                    if m["id"] in by_id:
+                        _ddc_set(by_id[m["id"]], v)
             finally:
                 _destroy(arrays)

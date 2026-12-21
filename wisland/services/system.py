@@ -14,7 +14,7 @@ from ctypes import wintypes as W
 
 from PySide6 import QtCore, QtGui
 
-from wisland.core.bg import launch, run_hidden, ui
+from wisland.core.bg import launch, run_bg, run_hidden, ui
 
 
 def _decode(data: bytes) -> str:
@@ -78,9 +78,11 @@ class RadioService(QtCore.QObject):
     def stop(self):
         self._stop.set()
         self.refresh()
-        if self._thread:
-            self._thread.join(timeout=2)
-        self._thread = None
+        th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=2)
+        # join 超时也不能丢引用：否则下次 start() 会再起一条，两条同时轮询无线状态
+        self._thread = th if (th is not None and th.is_alive()) else None
 
     def refresh(self):
         loop, wake = self._loop, self._wake
@@ -309,6 +311,27 @@ _shell32.Shell_NotifyIconGetRect.restype = ctypes.c_long
 _u32.GetMonitorInfoW.argtypes = [W.HMONITOR, ctypes.POINTER(_MONITORINFO)]
 
 _SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+
+# 过渡 / 覆盖层界面：同样铺满整个屏幕，但不是「全屏应用」。
+# Alt+Tab 切换器（Win11: XamlExplorerHostIslandWindow，Win10: MultitaskingViewFrame）、
+# 开始菜单 / 搜索 / 输入体验（Windows.UI.Core.CoreWindow）、各种游戏覆盖层。
+# 之前把它们当全屏应用，在浏览器和桌面之间切换时灵动岛会跟着藏起来又冒出来，看起来像闪一下。
+_TRANSIENT_CLASSES = {
+    "XamlExplorerHostIslandWindow",
+    "MultitaskingViewFrame",
+    "ForegroundStaging",
+    "Windows.UI.Core.CoreWindow",
+    "Shell_InputSwitchTopLevelWindow",
+    "CEF-OSC-WIDGET",
+    "NVIDIA GeForce Overlay",
+    "TaskListThumbnailWnd",
+    "Xaml_WindowedPopupClass",
+}
+# 这些进程的窗口都是系统外壳界面（资源管理器桌面、开始菜单、输入法宿主、搜索……），不算全屏应用
+_SHELL_EXES = {
+    "explorer.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe",
+    "textinputhost.exe", "searchhost.exe", "searchapp.exe", "lockapp.exe",
+}
 
 
 def _title(hwnd) -> str:
@@ -923,7 +946,8 @@ class WindowService(QtCore.QObject):
             self.notice.emit(f"无法启动 {exe or path}")
             return "failed"
         # 万一已有实例没接住这次启动（比如还在冷启动中），过一会儿再兜底恢复一次窗口
-        QtCore.QTimer.singleShot(1500, lambda e=low: self._login_fallback(e))
+        # open_login 可能运行在后台线程，QTimer.singleShot 必须切回主线程再调用
+        ui(lambda e=low: QtCore.QTimer.singleShot(1500, lambda e=e: self._login_fallback(e)))
         return "launched"
 
     def _login_fallback(self, exe: str):
@@ -931,6 +955,9 @@ class WindowService(QtCore.QObject):
         low = os.path.basename(str(exe or "")).lower()
         if not low:
             return
+        run_bg(self._login_fallback_now, low)
+
+    def _login_fallback_now(self, low: str):
         h = self.find_app_window(low)
         if h:
             self.activate(h)
@@ -980,9 +1007,24 @@ class WindowService(QtCore.QObject):
                 return False
             if own_hwnd and int(fg) == int(own_hwnd):
                 return False
-            if _pid(fg) == self._own_pid:
+            pid = _pid(fg)
+            if pid == self._own_pid:
                 return False
-            if _class(fg) in _SHELL_CLASSES:
+            cls = _class(fg)
+            if cls in _SHELL_CLASSES or cls in _TRANSIENT_CLASSES:
+                return False
+            # 工具窗口 / 无激活覆盖层（Alt+Tab 切换器、截图遮罩、游戏内覆盖…）都不是用户正在用的全屏应用
+            ex = _u32.GetWindowLongPtrW(fg, GWL_EXSTYLE)
+            if (ex & WS_EX_TOOLWINDOW) and not (ex & WS_EX_APPWINDOW):
+                return False
+            try:
+                exe = os.path.basename(_exe_path(pid)).lower()
+            except Exception:  # noqa: BLE001
+                exe = ""
+            if exe in _SHELL_EXES:
+                return False
+            # 被 DWM 隐藏（最小化 / 在别的虚拟桌面 / 挂起的 UWP）的窗口不可能真的铺在眼前
+            if _cloaked(fg):
                 return False
             style = _u32.GetWindowLongPtrW(fg, GWL_STYLE)
             # 普通的最大化窗口（带标题栏）不算全屏；任务栏自动隐藏时它也会铺满整个显示器
@@ -1275,9 +1317,11 @@ class PerfService(QtCore.QObject):
 
     def stop(self):
         self._stop.set()
-        if self._thread:
-            self._thread.join(timeout=2)
-        self._thread = None
+        th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=2)
+        # 同样不能丢引用：采样线程没退出前再 start() 会变成两条线程同时读 PDH / NVML
+        self._thread = th if (th is not None and th.is_alive()) else None
 
     def _run(self):
         import psutil

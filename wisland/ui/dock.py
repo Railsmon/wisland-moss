@@ -18,6 +18,7 @@ from ctypes import wintypes
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..core.bg import run_bg
 from ..core.config import cfg, expand
 from .anim import Spring, clamp
 from .pages.launch import file_icon, make_launch_entry
@@ -43,6 +44,66 @@ def _open_start_menu():
 
 def _open_recycle():
     os.startfile("shell:RecycleBinFolder")  # noqa: S606
+
+
+class _SHQUERYRBINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD),
+                ("i64Size", ctypes.c_longlong),
+                ("i64NumItems", ctypes.c_longlong)]
+
+
+_com_ready = False
+
+
+def _ensure_com():
+    """首次调用 Shell 回收站 API 前按文档要求初始化 COM（STA）。"""
+    global _com_ready
+    if _com_ready:
+        return
+    try:
+        ctypes.windll.ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+    except Exception:  # noqa: BLE001
+        pass
+    _com_ready = True
+
+
+def _recycle_info() -> tuple[int, int]:
+    """查询当前用户回收站：(占用字节数, 项目数)。失败返回 (0, 0)。"""
+    try:
+        _ensure_com()
+        shell32 = ctypes.windll.shell32
+        shell32.SHQueryRecycleBinW.restype = ctypes.c_long
+        shell32.SHQueryRecycleBinW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
+        info = _SHQUERYRBINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if shell32.SHQueryRecycleBinW(None, ctypes.byref(info)) != 0:
+            return 0, 0
+        return max(0, int(info.i64Size)), max(0, int(info.i64NumItems))
+    except Exception:  # noqa: BLE001
+        return 0, 0
+
+
+def _empty_recycle_bin_now() -> bool:
+    """调用系统 API 清空回收站（不再弹系统确认/进度框，也不播删除音效）。成功返回 True。"""
+    try:
+        _ensure_com()
+        shell32 = ctypes.windll.shell32
+        shell32.SHEmptyRecycleBinW.restype = ctypes.c_long
+        shell32.SHEmptyRecycleBinW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.DWORD]
+        flags = 0x1 | 0x2 | 0x4  # SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND
+        rc = shell32.SHEmptyRecycleBinW(None, None, flags)
+        return int(rc) >= 0  # S_OK / S_FALSE（本来就是空的）；负数才是 HRESULT 错误
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _fmt_bytes(n: int) -> str:
+    v = float(max(0, n))
+    for unit in ("B", "KB", "MB", "GB"):
+        if v < 1024 or unit == "GB":
+            return f"{v:.0f} {unit}" if unit == "B" else f"{v:.1f} {unit}"
+        v /= 1024
+    return f"{n} B"
 
 
 def _open_explorer():
@@ -446,13 +507,12 @@ class DockBar(QtWidgets.QWidget):
                 return
             a = list(args) if isinstance(args, (list, tuple)) else (str(args).split() if args else [])
             windows = self.ctx.windows
-            # QQ / TIM：点 Dock 图标要的是「选择账号登录」窗口。它们用 /background 开机自启后
-            # 会驻留在托盘（连窗口都没有），再启动一次主程序才会弹出账号选择，所以不能走
-            # 「找到窗口就切换、找不到就报错」的普通逻辑。
+            # 打开/唤醒窗口（尤其 QQ/TIM/微信收在托盘时的热键 + 托盘点击）会等待窗口出现，
+            # 最长可达数秒，必须放到后台线程，否则会堵住 Dock 的鼠标事件循环，被系统判定「未响应」。
             if windows.prefers_login_window(exe or path):
-                windows.open_login(path, exe)
+                run_bg(windows.open_login, path, exe)
             else:
-                windows.open_or_focus(path, exe, a)
+                run_bg(windows.open_or_focus, path, exe, a)
         return act
 
     @staticmethod
@@ -1112,6 +1172,31 @@ class DockBar(QtWidgets.QWidget):
                 pass
             QtCore.QTimer.singleShot(80, self._sync_bottom_z)
 
+    def _confirm_empty_recycle(self, count: int, size: int) -> bool:
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("清空回收站")
+        box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        box.setText("要永久删除回收站中的所有项目吗？")
+        box.setInformativeText(f"共 {count} 个项目（{_fmt_bytes(size)}），清空后无法恢复。")
+        btn_yes = box.addButton("清空回收站", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        btn_no = box.addButton("取消", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_no)
+        box.setEscapeButton(btn_no)
+        box.exec()
+        return box.clickedButton() is btn_yes
+
+    def _empty_recycle_bin(self):
+        """Dock 回收站图标右键「清空回收站」：先确认，再调用系统 API 静默清空并给出反馈。"""
+        size, count = _recycle_info()
+        if count <= 0:
+            QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), "回收站已经是空的", self)
+            return
+        if not self._confirm_empty_recycle(count, size):
+            return
+        ok = _empty_recycle_bin_now()
+        msg = "回收站已清空" if ok else "清空回收站失败，请稍后重试"
+        QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), msg, self)
+
     def _popup_z_menu(self, pos: QtCore.QPoint):
         """窗口层级二级菜单：只在点击「窗口层级」后弹出，不再随鼠标悬停自动展开。"""
         z = styled_menu(self)
@@ -1126,6 +1211,14 @@ class DockBar(QtWidgets.QWidget):
         if 0 <= idx < len(self.icons):
             di = self.icons[idx]
             m.addAction(f"打开 {di.name}").triggered.connect(di.action)
+            if di.sys_key == "recycle":
+                _rsize, _rcnt = _recycle_info()
+                if _rcnt > 0:
+                    a_empty = m.addAction(f"清空回收站（{_rcnt} 项 · {_fmt_bytes(_rsize)}）")
+                    a_empty.triggered.connect(lambda _=False: QtCore.QTimer.singleShot(0, self._empty_recycle_bin))
+                else:
+                    a_empty = m.addAction("清空回收站（回收站已是空的）")
+                    a_empty.setEnabled(False)
             if di.launcher_idx >= 0:
                 if di.path and di.kind != "folder":
                     m.addAction("以管理员身份打开").triggered.connect(
