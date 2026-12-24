@@ -1,0 +1,4 @@
+#include <winver.h>
+
+// 101: 灵动moss 应用图标（与 Python 原版 ui/icon.py 生成的 icon.ico 同步）
+101 ICON "app.ico"
