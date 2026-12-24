@@ -792,30 +792,33 @@ void NotifyService::start(Config* cfg) {
         }
     }
     running_ = true;
+    mailCancel_.store(false);
     th_ = std::thread([this]() { run(); });
     mailRunning_ = true;
     mailTh_ = std::thread([this]() { runMail(); });
 }
 
+void NotifyService::beginShutdown() {
+    mailCancel_.store(true);
+    if (mailRunning_.exchange(false)) mailWakeCv_.notify_all();
+    if (running_.exchange(false)) wakeCv_.notify_all();
+}
+
 void NotifyService::stop() {
-    if (mailRunning_.exchange(false)) {
-        mailWakeCv_.notify_all();
-        if (mailTh_.joinable()) mailTh_.join();
-    }
-    if (!running_.exchange(false)) return;
-    wakeCv_.notify_all();
-    if (th_.joinable()) th_.join();
+    beginShutdown();
+    if (mailTh_.joinable() && mailTh_.get_id() != std::this_thread::get_id()) mailTh_.join();
+    if (th_.joinable() && th_.get_id() != std::this_thread::get_id()) th_.join();
 }
 
 void NotifyService::runMail() {
     auto waitFor = [this](int ms) -> bool {
         std::unique_lock<std::mutex> lk(mailWakeMx_);
-        mailWakeCv_.wait_for(lk, std::chrono::milliseconds(ms), [this]() { return !mailRunning_.load(); });
-        return mailRunning_.load();
+        mailWakeCv_.wait_for(lk, std::chrono::milliseconds(ms), [this]() { return !mailRunning_.load() || mailCancel_.load(); });
+        return mailRunning_.load() && !mailCancel_.load();
     };
     // 原版首次检查延迟 8 秒，之后按 mail.interval_s（最小 30 秒）
     if (!waitFor(8000)) return;
-    while (mailRunning_) {
+    while (mailRunning_ && !mailCancel_.load()) {
         js::Value snap = cfg_->snapshot();
         std::vector<ImapAccount> accts;
         if (const js::Value* arr = snap.path("mail.imap"); arr && arr->type == js::Value::Type::Arr) {
@@ -837,8 +840,11 @@ void NotifyService::runMail() {
             }
         }
         for (auto& a : accts) {
-            if (!mailRunning_) break;
-            ImapCheckResult r = imapCheckAccount(a, 20);
+            if (!mailRunning_ || mailCancel_.load()) break;
+            // 单账户 8 秒总预算（连接+TLS握手+全部 IMAP 命令），取消标志在 <=100ms 的 socket 等待分片内生效，
+            // 明显小于退出 watchdog 15 秒宽限；DNS 解析阶段由系统解析器执行，无法被取消标志中断（见 mailcheck.h）。
+            ImapCheckResult r = imapCheckAccount(a, 8, &mailCancel_);
+            if (mailCancel_.load() || !mailRunning_) break;
             std::wstring userW = toW(a.user);
             bool sameUser = false;
             bool anyChange = false;

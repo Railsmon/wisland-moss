@@ -66,21 +66,37 @@ void ensureWsa() {
 // ---------------- TLS（Schannel）----------------
 class Tls {
 public:
-    Tls(const string& host, int port, int timeoutSec) : host_(host) {
-        ensureWsa();
-        connectTcp(port, timeoutSec);
-        DWORD ms = (DWORD)timeoutSec * 1000;
-        setsockopt(s_, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms));
-        setsockopt(s_, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, sizeof(ms));
-        handshake();
+    Tls(const string& host, int port, int timeoutSec, const std::atomic<bool>* cancel = nullptr)
+        : host_(host), cancel_(cancel), deadline_(GetTickCount64() + (ULONGLONG)(timeoutSec > 0 ? timeoutSec : 1) * 1000ULL) {
+        // 构造函数在连接/TLS 握手阶段抛异常时析构函数不会执行，必须显式清理已创建的 socket/凭据/上下文
+        try {
+            ensureWsa();
+            connectTcp(port);
+            handshake();
+        } catch (...) {
+            cleanup();
+            throw;
+        }
     }
-    ~Tls() {
-        if (ctxSet_) DeleteSecurityContext(&ctx_);
-        if (credSet_) FreeCredentialsHandle(&cred_);
-        if (s_ != INVALID_SOCKET) closesocket(s_);
+    ~Tls() { cleanup(); }
+    void cleanup() {
+        if (ctxSet_) {
+            DeleteSecurityContext(&ctx_);
+            ctxSet_ = false;
+        }
+        if (credSet_) {
+            FreeCredentialsHandle(&cred_);
+            credSet_ = false;
+        }
+        if (s_ != INVALID_SOCKET) {
+            closesocket(s_);
+            s_ = INVALID_SOCKET;
+        }
     }
     Tls(const Tls&) = delete;
     Tls& operator=(const Tls&) = delete;
+
+    bool cancelled() const { return cancel_ && cancel_->load(); }
 
     void sendAll(const string& data) {
         size_t maxMsg = sizes_.cbMaximumMessage ? sizes_.cbMaximumMessage : 16384;
@@ -135,7 +151,30 @@ public:
     }
 
 private:
-    void connectTcp(int port, int timeoutSec) {
+    // 等待 socket 可读/可写，<=100ms 分片检查取消与账户总截止时间。
+    // 返回 1 就绪，0 取消/超时，-1 socket 错误。
+    int waitSock(bool wantRead) {
+        for (;;) {
+            if (cancelled()) return 0;
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline_) return 0;
+            ULONGLONG left = deadline_ - now;
+            DWORD waitMs = (DWORD)(left < 100 ? left : 100);
+            fd_set rf, wf, ef;
+            FD_ZERO(&rf);
+            FD_ZERO(&wf);
+            FD_ZERO(&ef);
+            if (wantRead) FD_SET(s_, &rf);
+            else FD_SET(s_, &wf);
+            FD_SET(s_, &ef);
+            timeval tv{0, (long)(waitMs * 1000)};
+            int sr = select(0, wantRead ? &rf : nullptr, wantRead ? nullptr : &wf, &ef, &tv);
+            if (sr > 0) return FD_ISSET(s_, &ef) ? -1 : 1;
+            if (sr < 0) return -1;
+        }
+    }
+
+    void connectTcp(int port) {
         addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
@@ -143,10 +182,13 @@ private:
         addrinfo* res = nullptr;
         char portStr[16];
         snprintf(portStr, sizeof(portStr), "%d", port);
+        if (cancelled()) throw std::runtime_error("已取消");
+        // 限制：getaddrinfo 为系统同步解析，无法用 cancel 标志中断；整个账户检查仍受 deadline 约束其余阶段
         if (getaddrinfo(host_.c_str(), portStr, &hints, &res) != 0 || !res)
             throw std::runtime_error("无法解析服务器地址");
         SOCKET last = INVALID_SOCKET;
         for (addrinfo* ai = res; ai; ai = ai->ai_next) {
+            if (cancelled()) break;
             SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
             if (s == INVALID_SOCKET) continue;
             u_long nb = 1;
@@ -156,14 +198,11 @@ private:
             if (rc == 0) {
                 ok = true;
             } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
-                fd_set wf, ef;
-                FD_ZERO(&wf);
-                FD_ZERO(&ef);
-                FD_SET(s, &wf);
-                FD_SET(s, &ef);
-                timeval tv{timeoutSec, 0};
-                int sr = select(0, nullptr, &wf, &ef, &tv);
-                if (sr > 0 && FD_ISSET(s, &wf)) {
+                // 非阻塞 connect 在 deadline 内分片等待，及时响应取消
+                s_ = s;
+                int w = waitSock(false);
+                s_ = INVALID_SOCKET;
+                if (w == 1) {
                     int soerr = 0;
                     int sl = sizeof(soerr);
                     getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&soerr, &sl);
@@ -171,9 +210,7 @@ private:
                 }
             }
             if (ok) {
-                nb = 0;
-                ioctlsocket(s, FIONBIO, &nb);
-                s_ = s;
+                s_ = s;  // 保持非阻塞模式，所有 send/recv 均经 waitSock 分片等待
                 break;
             }
             closesocket(s);
@@ -181,15 +218,41 @@ private:
         }
         freeaddrinfo(res);
         (void)last;
-        if (s_ == INVALID_SOCKET) throw std::runtime_error("连接服务器失败");
+        if (s_ == INVALID_SOCKET) throw std::runtime_error(cancelled() ? "已取消" : "连接服务器失败或超时");
     }
 
     void rawSend(const char* p, size_t n) {
         while (n > 0) {
+            if (cancelled()) throw std::runtime_error("已取消");
             int rc = ::send(s_, p, (int)(std::min)(n, (size_t)1 << 20), 0);
-            if (rc <= 0) throw std::runtime_error("发送数据失败");
-            p += rc;
-            n -= (size_t)rc;
+            if (rc > 0) {
+                p += rc;
+                n -= (size_t)rc;
+                continue;
+            }
+            if (rc == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+                if (waitSock(false) == 1) continue;
+                throw std::runtime_error(cancelled() ? "已取消" : "发送超时");
+            }
+            throw std::runtime_error("发送数据失败");
+        }
+    }
+
+    bool rawRecvSome(string& out) {
+        char buf[8192];
+        for (;;) {
+            if (cancelled()) return false;
+            int n = ::recv(s_, buf, sizeof(buf), 0);
+            if (n > 0) {
+                out.assign(buf, (size_t)n);
+                return true;
+            }
+            if (n == 0) return false;
+            if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                if (waitSock(true) == 1) continue;
+                return false;
+            }
+            return false;
         }
     }
 
@@ -212,6 +275,7 @@ private:
         string extra;
         bool first = true;
         for (int guard = 0; guard < 32; ++guard) {
+            if (cancelled()) throw std::runtime_error("已取消");
             SecBuffer outBuf{};
             outBuf.BufferType = SECBUFFER_TOKEN;
             SecBufferDesc outDesc{SECBUFFER_VERSION, 1, &outBuf};
@@ -247,10 +311,7 @@ private:
             }
             // 继续握手：读更多
             if (next.empty()) {
-                char buf[8192];
-                int n = ::recv(s_, buf, sizeof(buf), 0);
-                if (n <= 0) throw std::runtime_error("TLS 握手连接中断");
-                next.assign(buf, n);
+                if (!rawRecvSome(next)) throw std::runtime_error(cancelled() ? "已取消" : "TLS 握手连接中断或超时");
             }
             extra.swap(next);
         }
@@ -261,10 +322,9 @@ private:
     }
 
     bool rawRecvMore() {
-        char buf[8192];
-        int n = ::recv(s_, buf, sizeof(buf), 0);
-        if (n <= 0) return false;
-        raw_.append(buf, (size_t)n);
+        string chunk;
+        if (!rawRecvSome(chunk)) return false;
+        raw_.append(chunk);
         return true;
     }
 
@@ -307,6 +367,8 @@ private:
     }
 
     string host_;
+    const std::atomic<bool>* cancel_ = nullptr;
+    ULONGLONG deadline_ = 0;
     SOCKET s_ = INVALID_SOCKET;
     CredHandle cred_{};
     CtxtHandle ctx_{};
@@ -330,8 +392,10 @@ string imapQuote(const string& s) {
 
 class Imap {
 public:
-    Imap(const string& host, int port, int timeoutSec) : tls_(host, port, timeoutSec) {}
+    Imap(const string& host, int port, int timeoutSec, const std::atomic<bool>* cancel = nullptr)
+        : tls_(host, port, timeoutSec, cancel), cancel_(cancel) {}
     Tls tls_;
+    bool cancelled() const { return cancel_ && cancel_->load(); }
 
     // 读一条完整回复（含 literal）；返回 tagged 行，并把所有 literal 追加到 literals
     bool readReply(const string& tag, string* literals, string* searchOut, string* taggedOut = nullptr) {
@@ -377,12 +441,14 @@ public:
 
     bool cmd(const string& tag, const string& body, string* literals = nullptr, string* searchOut = nullptr,
              string* taggedOut = nullptr) {
+        if (cancelled()) return false;
         tls_.sendAll(tag + " " + body + "\r\n");
         string localTag;
         string* tg = taggedOut ? taggedOut : &localTag;
         if (!readReply(tag, literals, searchOut, tg)) return false;
         return tg->rfind(tag + " OK", 0) == 0;
     }
+    const std::atomic<bool>* cancel_ = nullptr;
 };
 
 string headerValueSubject(const string& blob) {
@@ -713,23 +779,28 @@ std::vector<ImapAccount> thunderbirdAccounts() {
 }
 
 // ---------------- 检查一个账户 ----------------
-ImapCheckResult imapCheckAccount(const ImapAccount& a, int timeoutSec) {
+ImapCheckResult imapCheckAccount(const ImapAccount& a, int timeoutSec, const std::atomic<bool>* cancel) {
     ImapCheckResult res;
     try {
+        if (cancel && cancel->load()) {
+            res.error = "已取消";
+            return res;
+        }
         if (a.host.empty() || a.user.empty() || a.password.empty()) {
             res.error = "缺少服务器/用户名/密码";
             return res;
         }
-        Imap im(a.host, a.port > 0 ? a.port : 993, timeoutSec);
+        if (timeoutSec <= 0) timeoutSec = 1;
+        Imap im(a.host, a.port > 0 ? a.port : 993, timeoutSec, cancel);
         string line;
         // 服务器问候
         if (!im.tls_.readLine(line)) {
-            res.error = "未收到 IMAP 问候";
+            res.error = (cancel && cancel->load()) ? "已取消" : "未收到 IMAP 问候";
             return res;
         }
         // LOGIN
         if (!im.cmd("a1", "LOGIN " + imapQuote(a.user) + " " + imapQuote(a.password))) {
-            res.error = "登录失败（账号或授权码不正确）";
+            res.error = (cancel && cancel->load()) ? "已取消" : "登录失败（账号或授权码不正确）";
             return res;
         }
         // 可选 ID（163/126 等要求）

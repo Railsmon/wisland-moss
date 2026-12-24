@@ -19,6 +19,7 @@
 
 #include "theme.h"
 #include "styled_menu.h"
+#include "fullscreen_state.h"
 
 namespace {
 
@@ -669,7 +670,7 @@ void Dock::reload() {
     if (!hwnd_) return;
     buildItems();
     const bool on = enabled();
-    if (!on) {
+    if (!on || fsHidden_) {
         ShowWindow(hwnd_, SW_HIDE);
         return;
     }
@@ -1919,6 +1920,48 @@ void Dock::setIslandExpanded(bool on) {
     if (!on && hwnd_ && enabled() && autoHide()) pollAutoHide();
 }
 
+void Dock::setFullscreenHidden(bool hidden) {
+    if (hidden == fsHidden_) return;
+    fsHidden_ = hidden;
+    if (!hwnd_) return;
+    if (hidden) {
+        leaveTick_ = 0;
+        magTarget_ = 0.f;
+        hover_ = -1;
+        ShowWindow(hwnd_, SW_HIDE);
+    } else if (enabled() && !autoHidden_) {
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        applyWindowMode();
+        dirty_ = true;
+        wake();
+    }
+}
+
+void Dock::pollFullscreen() {
+    if (!hwnd_ || !cfg_) return;
+    if (!enabled()) {
+        fsProbe_ = -1;
+        fsHidden_ = false;
+        return;
+    }
+    if (!cfg_->root.boolOr("island.hide_fullscreen", false)) {
+        fsProbe_ = -1;
+        if (fsHidden_) setFullscreenHidden(false);
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (now - lastFsMs_ < 120) return;
+    lastFsMs_ = now;
+    int full = wislandForegroundIsFullscreen(hwnd_) ? 1 : 0;
+    if (fsProbe_ != full) {
+        fsProbe_ = full;
+        fsProbeSince_ = now;
+    } else if (now - fsProbeSince_ >= 250) {
+        bool wantHide = (full == 1);
+        if (wantHide != fsHidden_) setFullscreenHidden(wantHide);
+    }
+}
+
 void Dock::pollAutoHide() {
     if (!hwnd_ || !enabled()) return;
     if (autoHide() && (dropActive_ || dragging_ || islandExpanded_)) {
@@ -1995,7 +2038,8 @@ LRESULT Dock::handle(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (wp == 1) { tick(); return 0; }
             if (wp == 2) {
-                pollAutoHide();
+                pollFullscreen();
+                if (!fsHidden_) pollAutoHide();
                 // 运行指示点由常驻计时器每 2 秒刷新，不依赖悬停动画计时器
                 if (IsWindowVisible(hwnd_) && GetTickCount64() - runPollMs_ > 2000) {
                     refreshRunning();

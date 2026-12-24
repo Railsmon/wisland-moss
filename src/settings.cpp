@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "owned_message.h"
 #include "redact.h"
 #include "camera.h"
 #include "dialog.h"
@@ -639,6 +640,7 @@ void Settings::restorePageDefaults(int tab) {
     paint();
 }
 
+struct FetchModelsResult;
 void Settings::destroy() {
     if (hwnd_) {
         KillTimer(hwnd_, 1);
@@ -649,6 +651,11 @@ void Settings::destroy() {
         updJob_->join();
         updJob_.reset();
     }
+    // 取消并等待后台检查/测试线程退出，之后再销毁窗口，避免线程向已销毁窗口投递消息
+    taskPool_.shutdown();
+    // 所有生产者已停止：回收已入队但尚未处理的堆载荷，保证关闭窗口不泄漏、不交给已销毁窗口
+    drainOwnedMessages<updater::UpdateInfo>(hwnd_, WM_APP + 201);
+    drainOwnedMessages<FetchModelsResult>(hwnd_, WM_APP + 206);
     gfx_.shutdown();
     if (hwnd_) DestroyWindow(hwnd_);
     hwnd_ = nullptr;
@@ -685,8 +692,13 @@ void Settings::show() {
         scrollY_ = (float)_wtof(buf);
     }
     if (!gfx_.d2d && !gfx_.init()) return;
-    ShowWindow(hwnd_, SW_SHOW);
-    SetForegroundWindow(hwnd_);
+    // 自动化长稳/回归可设 WISLAND_TEST_NOACTIVATE=1：窗口仍真实创建并显示，但不抢当前前台（避免干扰全屏应用）
+    if (GetEnvironmentVariableW(L"WISLAND_TEST_NOACTIVATE", nullptr, 0)) {
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+    } else {
+        ShowWindow(hwnd_, SW_SHOW);
+        SetForegroundWindow(hwnd_);
+    }
     if (wchar_t tb[32]{}; GetEnvironmentVariableW(L"WISLAND_TIPHOT", tb, 32)) {
         // 调试：按 "x,y" 模拟鼠标悬停，直接显示该处控件的悬停提示
         float hx = 0, hy = 0;
@@ -1572,11 +1584,16 @@ void Settings::startUpdateCheck(bool silent) {
     updStatus_ = L"正在连接 GitHub 检查更新...";
     if (!silent) paint();
     HWND h = hwnd_;
-    std::thread([h]() {
-        auto r = updater::checkUpdate();
-        auto* p = new updater::UpdateInfo(r);
-        if (!PostMessageW(h, WM_APP + 201, 0, (LPARAM)p)) delete p;
-    }).detach();
+    bool queued = taskPool_.submit([h]() {
+        // 使用可取消 + 更短单请求超时的后台检测；退出时可在两次请求间快速结束
+        auto r = updater::checkUpdateBackground();
+        postOwnedMessage(h, WM_APP + 201, new updater::UpdateInfo(r));
+    });
+    if (!queued) {
+        updState_ = 0;
+        updStatus_ = L"后台任务繁忙，请稍后重试";
+        if (!silent) paint();
+    }
 }
 
 void Settings::startUpdateDownload() {
@@ -2198,7 +2215,7 @@ std::wstring Settings::ankiRequest(const std::wstring& rawUrl, const std::string
     HINTERNET ses = WinHttpOpen(L"WislandCpp/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return fail(L"无法初始化网络");
-    WinHttpSetTimeouts(ses, 3000, 3000, 3000, 4000);
+    WinHttpSetTimeouts(ses, 2000, 2000, 2500, 2500);
     HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
     if (!con) {
         WinHttpCloseHandle(ses);
@@ -2265,7 +2282,7 @@ void Settings::testAnkiConnection() {
     ankiStatusKind_ = 2;
     paint();
     auto shared = ankiTestShared_;
-    std::thread([shared, url, want]() {
+    bool queued = taskPool_.submit([shared, url, want]() {
         std::wstring res;
         int kind = 1;
         std::wstring err;
@@ -2300,7 +2317,13 @@ void Settings::testAnkiConnection() {
         shared->result = res;
         shared->kind = kind;
         shared->done = true;
-    }).detach();
+    });
+    if (!queued) {
+        std::lock_guard<std::mutex> lk(shared->mx);
+        shared->done = true;
+        shared->result = L"未连接：后台任务繁忙，请稍后重试";
+        shared->kind = 3;
+    }
 }
 
 // ======================= 翻译接口模型列表抓取（对齐 services/translate.list_models） =======================
@@ -2334,7 +2357,7 @@ static FetchModelsResult fetchModelsHttp(const std::wstring& key, const std::wst
         out.error = L"网络初始化失败";
         return out;
     }
-    WinHttpSetTimeouts(ses, 6000, 6000, 15000, 15000);
+    WinHttpSetTimeouts(ses, 3500, 3500, 5000, 5000);
     HINTERNET con = WinHttpConnect(ses, std::wstring(uc.lpszHostName, uc.dwHostNameLength).c_str(), uc.nPort, 0);
     if (!con) {
         WinHttpCloseHandle(ses);
@@ -5810,10 +5833,13 @@ void Settings::onClick(int id) {
                 fetchingModels_ = true;
                 paint();
                 HWND h = hwnd_;
-                std::thread([h, key, base]() {
-                    auto* res = new FetchModelsResult(fetchModelsHttp(key, base));
-                    if (!h || !PostMessageW(h, WM_APP + 206, 0, (LPARAM)res)) delete res;
-                }).detach();
+                bool queued = taskPool_.submit([h, key, base]() {
+                    postOwnedMessage(h, WM_APP + 206, new FetchModelsResult(fetchModelsHttp(key, base)));
+                });
+                if (!queued) {
+                    fetchingModels_ = false;
+                    paint();
+                }
             } else if (a->key == "notify_clear_hist") {
                 if (onNotifyClear_) onNotifyClear_();
                 paint();

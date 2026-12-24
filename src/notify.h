@@ -64,6 +64,8 @@ class NotifyService {
 public:
     ~NotifyService() { stop(); }
     void start(Config* cfg);
+    // 两段式停止：beginShutdown 立即通知通知轮询与 IMAP 线程取消（不阻塞）；stop 再 join 两个线程（幂等）
+    void beginShutdown();
     void stop();
 
     void setFocusChecker(std::function<bool()> fn) { focusChecker_ = std::move(fn); }
@@ -118,6 +120,7 @@ private:
     long long lastMailScanMs_ = 0;
     std::map<std::wstring, std::set<std::string>> mailKnown_;  // 仅邮件线程访问
     std::atomic<bool> mailRunning_{false};
+    std::atomic<bool> mailCancel_{false};  // 传给 mailcheck 的取消标志：socket 等待按 <=100ms 分片响应
     std::thread mailTh_;
     std::mutex mailWakeMx_;
     std::condition_variable mailWakeCv_;

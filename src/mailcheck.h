@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <set>
 #include <string>
 #include <utility>
@@ -27,7 +28,10 @@ std::vector<ImapAccount> thunderbirdAccounts();
 bool thunderbirdRunning();
 
 // 一次 TLS 连接内完成：登录 -> (可选 ID) -> EXAMINE INBOX -> UID SEARCH UNSEEN -> 最近 5 封未读提取验证码
-ImapCheckResult imapCheckAccount(const ImapAccount& a, int timeoutSec = 20);
+// timeoutSec 为整个账户检查的总预算（连接+TLS握手+所有IMAP命令）；cancel 非空时在每次 socket 等待（<=100ms 粒度）检查取消。
+// 注意：getaddrinfo DNS 解析由系统解析器执行，无法被本函数的取消标志中断；调用方需保证关键数据已在等待前落盘。
+ImapCheckResult imapCheckAccount(const ImapAccount& a, int timeoutSec = 8,
+                                 const std::atomic<bool>* cancel = nullptr);
 
 // 验证码提取与 MIME 头部解码（供测试/复用）
 std::string extractMailCode(const std::string& text);

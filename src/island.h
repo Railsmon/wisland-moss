@@ -25,6 +25,7 @@
 #include "metrics.h"
 #include "lyrics.h"
 #include "notify.h"
+#include "owned_message.h"
 #include "overlay.h"
 #include "pet.h"
 #include "radio.h"
@@ -62,6 +63,8 @@ class Island {
 public:
     bool create(HINSTANCE inst, Config* cfg);
     void initHomeAnim();
+    // 退出第一阶段：只发停止信号不 join（各后台任务池尽快取消，随后 destroy 统一回收）
+    void beginShutdown();
     void destroy();
     HWND hwnd() const { return hwnd_; }
     void reload(const std::vector<std::string>& changed = {});
@@ -98,7 +101,7 @@ public:
         if (expanded_ && page_ == PAGE_MSG) paint();
     }
     void postUpdateAvailable(const std::wstring& latest) {
-        if (hwnd_) PostMessageW(hwnd_, WM_APP + 77, 0, (LPARAM)new std::wstring(latest));
+        postOwnedMessage(hwnd_, WM_APP + 77, new std::wstring(latest));
     }
 
 private:
@@ -449,6 +452,24 @@ private:
     void wbClampScroll();
     std::string learnCfgStr(const char* key, const char* def) const;
     std::shared_ptr<TransCtx> trans_;
+    // 翻译后台任务：有界队列 + 最多 2 个常驻工作线程；销毁前先取消并 join，禁止 detached 访问已析构对象
+    struct TransJob {
+        std::shared_ptr<TransCtx> ctx;
+        int rid = 0;
+        std::string text, key, base, model;
+    };
+    static constexpr size_t kMaxTransWorkers = 2;
+    static constexpr size_t kMaxTransQueue = 4;
+    std::mutex transPoolMx_;
+    std::condition_variable transPoolCv_;
+    std::deque<TransJob> transJobs_;
+    std::vector<std::thread> transWorkers_;
+    std::vector<std::thread> transJoining_;
+    bool transPoolStop_ = false;
+    void transPoolEnsure();
+    void transPoolLoop();
+    void transPoolBeginShutdown();
+    void transPoolShutdown();
     int transReq_ = 0;
     int transMode_ = 0;  // 0 文本 / 1 实时字幕 / 2 单词本
     bool transEditing_ = false;
@@ -790,6 +811,8 @@ private:
     std::wstring addCityText_;
     int weatherMsgVer_ = 0;
     ULONGLONG weatherMsgAt_ = 0;
+    ULONGLONG weatherSpinAt_ = 0;      // 天气刷新按钮旋转动画起点（0=未旋转）
+    bool weatherWasBusy_ = false;      // 上一帧是否处于刷新中（用于刷新结束补一帧）
     std::vector<TodoItem> todos_;
     int todoEdit_ = -1;        // -1 未编辑 / 0 文本输入 / 1 到期输入
     std::wstring todoText_, todoDue_;

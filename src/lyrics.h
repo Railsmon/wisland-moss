@@ -3,9 +3,12 @@
 #include <windows.h>
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -36,6 +39,12 @@ public:
     // 清空缓存（切换账号 / 调试用）
     void clear();
 
+    // 幂等停止：取消排队任务、请求在途任务尽快结束并 join 有界工作线程。
+    // Island 销毁前必须调用，析构函数也会兜底调用。
+    void shutdown();
+    // 两段式停止：先发停止信号（不阻塞），稍后 shutdown() join；便于退出时并行等待在途网络超时
+    void beginShutdown();
+
 private:
     enum State { Idle = 0, Pending = 1, Done = 2 };
     struct Entry {
@@ -54,7 +63,19 @@ private:
         std::mutex mx;
         std::unordered_map<std::wstring, Entry> map;
         std::atomic<bool> fresh{false};
+        std::atomic<bool> stop{false};
+        std::condition_variable cv;
+        std::deque<Work> queue;
+        static constexpr size_t kMaxQueue = 32;
     };
     static void fetchAndStore(std::shared_ptr<Shared> sh, Work w);
+    void workerLoop();
+    bool ensureWorkers();
     std::shared_ptr<Shared> sh_ = std::make_shared<Shared>();
+    std::mutex poolMx_;
+    std::vector<std::thread> workers_;
+    std::vector<std::thread> joining_;
+    bool stopBegun_ = false;
+    bool stopped_ = false;
+    static constexpr size_t kWorkerCount = 2;
 };

@@ -3,6 +3,8 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -74,21 +76,21 @@ public:
 private:
     void pollLoop();
     bool pollOnce(RadioSnapshot& st);
+    void opLoop();
+    bool enqueueOp(std::function<void()> fn);
 
     std::thread th_;
-    // 统计仍在运行的异步操作线程，退出时等待它们结束，避免 detached 线程访问已析构的成员。
-    struct OpGate {
-        std::mutex mx;
-        std::condition_variable cv;
-        int active = 0;
-        bool alive = true;
-    };
-    std::shared_ptr<OpGate> gate_ = std::make_shared<OpGate>();
-    bool opEnter(const std::shared_ptr<OpGate>& g);
-    void opLeave(const std::shared_ptr<OpGate>& g);
+    // 所有 WinRT / netsh 异步操作进入一个有界串行队列，由单个后台线程执行；
+    // 退出时停止接收并等待该线程结束，禁止 detached 任务访问已析构对象。
+    std::thread opTh_;
+    std::mutex opMx_;
+    std::condition_variable opCv_;
+    std::deque<std::function<void()>> ops_;
+    bool opStop_ = false;
+    static constexpr size_t kMaxOps = 24;
     std::mutex wakeMx_;
     std::condition_variable wakeCv_;
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
     bool wake_ = false;
 
     std::mutex stateMx_;

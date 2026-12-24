@@ -38,6 +38,7 @@ src/camera.cpp
     src/lyrics.cpp
     src/updater.cpp
     src/ipc.cpp
+    src/lifecycle.cpp
     src/live.cpp
     src/live_text.cpp
     src/learn.cpp

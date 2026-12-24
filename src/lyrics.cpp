@@ -23,6 +23,11 @@ const wchar_t* kQQLyric = L"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_ne
 const wchar_t* kNetEaseApi = L"https://music.163.com/api";
 const wchar_t* kLrclibSearch = L"https://lrclib.net/api/search";
 
+// 当前工作线程的取消标志（指向 LyricsService::Shared::stop）；httpGet 在发起请求前和数据分块间检查，
+// 服务停止后不再发起新的网络请求，正在进行的请求也在下一次分块/超时后尽快退出。
+thread_local const std::atomic<bool>* gLyricsCancel = nullptr;
+bool lyricsCancelled() { return gLyricsCancel && gLyricsCancel->load(); }
+
 // ---------------- 编码 / 字符串 ----------------
 std::wstring toWide(const std::string& s) {
     if (s.empty()) return L"";
@@ -291,6 +296,7 @@ Score scoreOf(const std::wstring& wantTitle, const std::wstring& wantArtist, con
 
 // ---------------- HTTP (WinHTTP) ----------------
 bool httpGet(const std::wstring& url, const std::wstring& extraHeaders, std::string& out) {
+    if (lyricsCancelled()) return false;
     std::wstring scheme, host, path;
     size_t p = url.find(L"://");
     if (p == std::wstring::npos) return false;
@@ -311,7 +317,7 @@ bool httpGet(const std::wstring& url, const std::wstring& extraHeaders, std::str
     HINTERNET ses = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Wisland/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return false;
-    WinHttpSetTimeouts(ses, 4000, 4000, 6000, 8000);
+    WinHttpSetTimeouts(ses, 2500, 2500, 4000, 5000);
     bool ok = false;
     HINTERNET con = WinHttpConnect(ses, host.c_str(), port, 0);
     if (con) {
@@ -331,7 +337,7 @@ bool httpGet(const std::wstring& url, const std::wstring& extraHeaders, std::str
                                     &status, &sl, WINHTTP_NO_HEADER_INDEX);
                 if (status == 200) {
                     DWORD avail = 0;
-                    while (WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
+                    while (!lyricsCancelled() && WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
                         std::string chunk(avail, '\0');
                         DWORD got = 0;
                         if (!WinHttpReadData(req, chunk.data(), avail, &got) || got == 0) break;
@@ -339,7 +345,7 @@ bool httpGet(const std::wstring& url, const std::wstring& extraHeaders, std::str
                         out += chunk;
                         if (out.size() > 4 * 1024 * 1024) break;
                     }
-                    ok = true;
+                    ok = !lyricsCancelled();
                 }
             }
             WinHttpCloseHandle(req);
@@ -822,12 +828,39 @@ int LyricsData::at(double pos, std::wstring& line, std::wstring& tr) const {
     return i;
 }
 
-LyricsService::~LyricsService() = default;
+LyricsService::~LyricsService() { shutdown(); }
+
+bool LyricsService::ensureWorkers() {
+    std::lock_guard<std::mutex> lk(poolMx_);
+    if (stopped_) return false;
+    while (workers_.size() < kWorkerCount) {
+        workers_.emplace_back([this] { workerLoop(); });
+    }
+    return true;
+}
+
+void LyricsService::workerLoop() {
+    auto sh = sh_;
+    gLyricsCancel = &sh->stop;
+    for (;;) {
+        Work w;
+        {
+            std::unique_lock<std::mutex> lk(sh->mx);
+            sh->cv.wait(lk, [&] { return sh->stop.load() || !sh->queue.empty(); });
+            if (sh->stop.load()) break;
+            w = std::move(sh->queue.front());
+            sh->queue.pop_front();
+        }
+        fetchAndStore(sh, w);
+    }
+    gLyricsCancel = nullptr;
+}
 
 std::shared_ptr<LyricsData> LyricsService::get(const std::wstring& title, const std::wstring& artist,
                                                const std::wstring& album, double dur,
                                                const std::wstring& songId) {
     if (title.empty() && songId.empty()) return nullptr;
+    if (!ensureWorkers()) return nullptr;  // 服务已停止：不再接受新请求
     long long dsec = (long long)std::llrint(dur);
     // 对齐原版 LyricsService.key：有网易云 song_id 时按 id 缓存，否则按 歌名/歌手/专辑/时长
     std::wstring key = !songId.empty()
@@ -837,6 +870,7 @@ std::shared_ptr<LyricsData> LyricsService::get(const std::wstring& title, const 
     auto sh = sh_;
     {
         std::lock_guard<std::mutex> lk(sh->mx);
+        if (sh->stop.load()) return nullptr;
         Entry& e = sh->map[key];
         if (e.state == Done) return e.data;
         if (e.state == Pending) return nullptr;
@@ -846,10 +880,13 @@ std::shared_ptr<LyricsData> LyricsService::get(const std::wstring& title, const 
             return nullptr;
         }
         if (e.retryAt && now < e.retryAt) return nullptr;
+        // 有界队列：满时保持 Idle，不创建新线程、不丢状态，下一次轮询会再试
+        if (sh->queue.size() >= Shared::kMaxQueue) return nullptr;
         e.state = Pending;
         work = {key, title, artist, album, songId, dur};
+        sh->queue.push_back(work);
     }
-    std::thread([sh, work] { fetchAndStore(sh, work); }).detach();
+    sh->cv.notify_one();
     return nullptr;
 }
 
@@ -859,22 +896,81 @@ void LyricsService::clear() {
     sh_->fresh = true;
 }
 
+void LyricsService::beginShutdown() {
+    {
+        std::lock_guard<std::mutex> plk(poolMx_);
+        if (stopBegun_) return;
+        stopBegun_ = true;
+        stopped_ = true;
+        for (auto& t : workers_) joining_.push_back(std::move(t));
+        workers_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(sh_->mx);
+        sh_->stop.store(true);
+        // 丢弃未开始的排队任务，并把对应条目恢复 Idle，避免永久 Pending
+        for (const auto& w : sh_->queue) {
+            auto it = sh_->map.find(w.key);
+            if (it != sh_->map.end() && it->second.state == Pending) it->second.state = Idle;
+        }
+        sh_->queue.clear();
+    }
+    sh_->cv.notify_all();
+}
+
+void LyricsService::shutdown() {
+    beginShutdown();
+    std::vector<std::thread> toJoin;
+    {
+        std::lock_guard<std::mutex> plk(poolMx_);
+        toJoin.swap(joining_);
+    }
+    for (auto& t : toJoin)
+        if (t.joinable()) t.join();
+}
+
 void LyricsService::fetchAndStore(std::shared_ptr<Shared> sh, Work w) {
+    auto cancelled = [&] { return sh->stop.load(); };
+    auto markCancelled = [&] {
+        std::lock_guard<std::mutex> lk(sh->mx);
+        auto it = sh->map.find(w.key);
+        if (it != sh->map.end() && it->second.state == Pending) it->second.state = Idle;
+    };
     FetchResult res;
     res.netErr = false;
     bool err0 = false, err1 = false, err2 = false, err3 = false;
     // 对齐原版 _fetch：有网易云 song_id 时先用 id 直接取词（自带翻译），失败再按多源搜索
     bool usedNeteaseSearch = false;
-    if (!w.songId.empty()) res.data = sourceNeteaseById(w.songId, w.title, w.artist, err0);
+    if (!w.songId.empty() && !cancelled()) res.data = sourceNeteaseById(w.songId, w.title, w.artist, err0);
+    if (cancelled()) {
+        markCancelled();
+        return;
+    }
     if (!res.data) res.data = sourceQQ(w.title, w.artist, w.dur, err1);
+    if (cancelled()) {
+        markCancelled();
+        return;
+    }
     if (!res.data) {
         res.data = sourceNetease(w.title, w.artist, w.dur, err2);
         usedNeteaseSearch = true;
     }
+    if (cancelled()) {
+        markCancelled();
+        return;
+    }
     if (!res.data) res.data = sourceLrclib(w.title, w.artist, w.dur, err3);
+    if (cancelled()) {
+        markCancelled();
+        return;
+    }
     // QQ 来源未带翻译时，向网易云补齐翻译（不改主歌词）；已有翻译或已查过网易云则跳过
     if (res.data && !hasAnyTrans(*res.data) && !usedNeteaseSearch)
         res.data = enrichTransFromNetease(res.data, w.title, w.artist, w.dur);
+    if (cancelled()) {
+        markCancelled();
+        return;
+    }
     bool anyErr = err0 || err1 || err2 || err3;
     // 三个来源都失败且没有网络错误才算“确认无歌词”
     if (!res.data && anyErr) res.netErr = true;

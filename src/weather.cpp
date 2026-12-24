@@ -74,14 +74,19 @@ struct HttpRes {
     bool timeout = false;
     bool netFail = false;
 };
-HttpRes httpGetEx(const std::wstring& url) {
+HttpRes httpGetEx(const std::wstring& url, const std::atomic<bool>* cancel = nullptr) {
     HttpRes r;
+    if (cancel && !cancel->load()) {
+        r.netFail = true;
+        return r;
+    }
     HINTERNET net = InternetOpenW(L"Wisland/1.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
     if (!net) {
         r.netFail = true;
         return r;
     }
-    int connectMs = 8000, recvMs = 20000;
+    // 连接与接收超时收紧，并允许服务停止后在下一次检查点退出；避免天气线程拖住进程退出。
+    int connectMs = 4000, recvMs = 6000;
     InternetSetOptionW(net, INTERNET_OPTION_CONNECT_TIMEOUT, &connectMs, sizeof(connectMs));
     InternetSetOptionW(net, INTERNET_OPTION_RECEIVE_TIMEOUT, &recvMs, sizeof(recvMs));
     HINTERNET req = InternetOpenUrlW(net, url.c_str(), nullptr, 0,
@@ -93,6 +98,10 @@ HttpRes httpGetEx(const std::wstring& url) {
         char buf[4096];
         DWORD rd = 0;
         for (;;) {
+            if (cancel && !cancel->load()) {
+                r.netFail = true;
+                break;
+            }
             if (!InternetReadFile(req, buf, sizeof(buf), &rd)) {
                 DWORD e = GetLastError();
                 if (e == ERROR_INTERNET_TIMEOUT || e == ERROR_INTERNET_OPERATION_CANCELLED || e == 12002) r.timeout = true;
@@ -116,12 +125,13 @@ HttpRes httpGetEx(const std::wstring& url) {
     return r;
 }
 std::string httpGet(const std::wstring& url) { return httpGetEx(url).body; }
-// 超时重试一次（对齐原版 weather.py 首次 TimeoutException 重试）
-HttpRes httpGetRetryTimeout(const std::wstring& url, int* outStatus = nullptr) {
-    HttpRes r = httpGetEx(url);
-    if (r.timeout) {
+// 超时重试一次（对齐原版 weather.py 首次 TimeoutException 重试）；服务停止时不再重试
+HttpRes httpGetRetryTimeout(const std::wstring& url, int* outStatus = nullptr,
+                            const std::atomic<bool>* cancel = nullptr) {
+    HttpRes r = httpGetEx(url, cancel);
+    if (r.timeout && (!cancel || cancel->load())) {
         Sleep(400);
-        r = httpGetEx(url);
+        r = httpGetEx(url, cancel);
     }
     if (outStatus) *outStatus = r.status;
     return r;
@@ -142,8 +152,14 @@ struct WeatherCity {
     bool hasCoord = false;
 };
 
-// config: weather.cities（数组）；缺省退回 weather.city / weather.lat / weather.lon
-std::vector<WeatherCity> readCities(Config* cfg) {
+struct WeatherSettings {
+    std::string apiKey, units, lang;
+    int intervalMin = 15;
+};
+
+// config: weather.cities（数组）；缺省退回 weather.city / weather.lat / weather.lon。
+// 仅允许 UI 线程在 applyConfig() 阶段调用；后台线程只使用 Shared 中的不可变快照。
+std::vector<WeatherCity> readCities(const Config* cfg) {
     std::vector<WeatherCity> out;
     if (!cfg) return out;
     js::Value snap = cfg->snapshot();
@@ -172,6 +188,36 @@ std::vector<WeatherCity> readCities(Config* cfg) {
         out.push_back(c);
     }
     return out;
+}
+
+WeatherSettings readSettings(const Config* cfg) {
+    WeatherSettings s;
+    if (!cfg) return s;
+    js::Value snap = cfg->snapshot();
+    s.apiKey = trimW(u8w(snap.strOr("weather.api_key", ""))) == L"" ? "" : w2u8(trimW(u8w(snap.strOr("weather.api_key", ""))));
+    s.units = snap.strOr("weather.units", "");
+    if (s.units.empty()) s.units = "metric";
+    s.lang = snap.strOr("weather.lang", "");
+    if (s.lang.empty()) s.lang = "zh_cn";
+    s.intervalMin = (int)snap.numOr("weather.interval_min", 15);
+    if (s.intervalMin < 5) s.intervalMin = 5;
+    if (s.intervalMin > 120) s.intervalMin = 120;
+    return s;
+}
+
+js::Value citiesToJson(const std::vector<WeatherCity>& cs) {
+    js::Value arr;
+    arr.type = js::Value::Type::Arr;
+    for (const auto& c : cs) {
+        js::Value o;
+        o.type = js::Value::Type::Obj;
+        o.set("name", js::Value::string(w2u8(c.name)));
+        o.set("lat", js::Value::number(std::round(c.lat * 10000.0) / 10000.0));
+        o.set("lon", js::Value::number(std::round(c.lon * 10000.0) / 10000.0));
+        if (!c.country.empty()) o.set("country", js::Value::string(w2u8(c.country)));
+        arr.arr.push_back(o);
+    }
+    return arr;
 }
 
 int owmIconToWmo(const std::string& icon) {
@@ -392,34 +438,25 @@ bool parseOpenWeather(const js::Value& cur, const js::Value* fc, const std::wstr
     return true;
 }
 
-void writeCities(Config* cfg, const std::vector<WeatherCity>& cs) {
-    if (!cfg) return;
-    js::Value arr;
-    arr.type = js::Value::Type::Arr;
-    for (const auto& c : cs) {
-        js::Value o;
-        o.type = js::Value::Type::Obj;
-        o.set("name", js::Value::string(w2u8(c.name)));
-        o.set("lat", js::Value::number(std::round(c.lat * 10000.0) / 10000.0));
-        o.set("lon", js::Value::number(std::round(c.lon * 10000.0) / 10000.0));
-        if (!c.country.empty()) o.set("country", js::Value::string(w2u8(c.country)));
-        arr.arr.push_back(o);
-    }
-    cfg->setWeatherCities(arr);
-}
-
 }  // namespace
 
 struct Weather::Shared {
-    Config* cfg = nullptr;
+    // 后台线程只读取不可变快照，不保存 Config*，避免配置对象销毁后的悬空访问。
+    WeatherSettings settings;
+    std::vector<WeatherCity> cities;
+    bool citiesDirty = false;
+    uint64_t configGen = 0;
     std::atomic<bool> run{false};
     std::atomic<bool> want{false};
+    // 手动刷新代数：request() 递增 reqSeq；循环线程每完成一轮 fetchAll 把该轮起始代数写入 doneSeq。
+    std::atomic<uint64_t> reqSeq{0};
+    std::atomic<uint64_t> doneSeq{0};
     std::mutex mu;
     std::vector<WeatherData> list;
     std::wstring msg;
     int msgVer = 0;
     std::wstring lastGeoErr;
-    // 待处理操作（UI 线程投递，循环线程改配置）
+    // 待处理操作（UI 线程投递，循环线程处理共享快照；持久化由 UI 线程 flushConfig 完成）
     std::wstring pendingAdd;
     int pendingRemove = -1;
     int pendingDefault = -1;
@@ -429,21 +466,52 @@ struct Weather::Shared {
 Weather::Weather() : sh_(std::make_shared<Shared>()) {}
 Weather::~Weather() { stop(); }
 
+void Weather::applyConfig(const Config* cfg) {
+    auto cs = readCities(cfg);
+    auto ss = readSettings(cfg);
+    {
+        std::lock_guard<std::mutex> g(sh_->mu);
+        sh_->settings = std::move(ss);
+        sh_->cities = std::move(cs);
+        ++sh_->configGen;
+    }
+    sh_->want = true;
+}
+
+void Weather::flushConfig(Config* cfg) {
+    if (!cfg) return;
+    std::vector<WeatherCity> cs;
+    {
+        std::lock_guard<std::mutex> g(sh_->mu);
+        if (!sh_->citiesDirty) return;
+        cs = sh_->cities;
+        sh_->citiesDirty = false;
+    }
+    cfg->setWeatherCities(citiesToJson(cs));
+}
+
 void Weather::start(Config* cfg) {
+    applyConfig(cfg);
+    if (sh_->run.exchange(true)) return;
+    if (worker_.joinable()) worker_.join();
     auto sh = sh_;
-    sh->cfg = cfg;
-    if (sh->run.exchange(true)) return;
-    // 后台线程只持有 Shared 的 shared_ptr，不访问 Weather 对象本身；
-    // 退出时 stop() 不需要等待阻塞中的网络请求，避免拖慢应用关闭。
-    std::thread([sh] { loop(sh); }).detach();
+    worker_ = std::thread([sh] { loop(sh); });
 }
 
 void Weather::stop() {
     sh_->run = false;
     sh_->want = true;
+    if (worker_.joinable()) worker_.join();
 }
 
-void Weather::request() { sh_->want = true; }
+void Weather::request() {
+    sh_->reqSeq.fetch_add(1);
+    sh_->want = true;
+}
+
+bool Weather::refreshing() const {
+    return sh_->doneSeq.load() != sh_->reqSeq.load();
+}
 
 void Weather::setMessage(Shared& st, const std::wstring& s) {
     std::lock_guard<std::mutex> g(st.mu);
@@ -490,15 +558,20 @@ void Weather::makeDefault(int index) {
 int Weather::geocode(Shared& st, const std::wstring& query, double& lat, double& lon, std::wstring& country) {
     std::wstring q = trimW(query);
     st.lastGeoErr.clear();
-    if (q.empty()) return 0;
+    if (q.empty() || !st.run.load()) return 0;
+    WeatherSettings settings;
+    {
+        std::lock_guard<std::mutex> g(st.mu);
+        settings = st.settings;
+    }
     auto r4 = [](double v) { return std::round(v * 10000.0) / 10000.0; };
-    std::string key;
-    if (st.cfg) key = w2u8(trimW(u8w(st.cfg->snapshot().strOr("weather.api_key", ""))));
+    std::string key = settings.apiKey;
     // 原版 add_city：配置了 OpenWeather Key 时走 OWM /geo/1.0/direct
     if (!key.empty()) {
         std::wstring url = L"https://api.openweathermap.org/geo/1.0/direct?q=" + urlEncode(w2u8(q)) +
                            L"&limit=1&appid=" + urlEncode(key);
-        HttpRes hr = httpGetEx(url);
+        HttpRes hr = httpGetEx(url, &st.run);
+        if (!st.run.load()) return 2;
         if (hr.status >= 400 || hr.body.empty()) {
             st.lastGeoErr = httpErrText(hr, true);
             return 2;
@@ -560,9 +633,11 @@ int Weather::geocode(Shared& st, const std::wstring& query, double& lat, double&
     std::wstring lastErrText;
     bool haveBestStrong = false;
     for (const auto& v : variants) {
+        if (!st.run.load()) return 2;
         std::wstring url = L"https://geocoding-api.open-meteo.com/v1/search?name=" + urlEncode(w2u8(v)) +
                            L"&count=10&language=zh&format=json";
-        HttpRes hr = httpGetEx(url);
+        HttpRes hr = httpGetEx(url, &st.run);
+        if (!st.run.load()) return 2;
         if (hr.status >= 400 || hr.body.empty()) {
             lastNetErr = true;
             lastErrText = httpErrText(hr, false);
@@ -608,8 +683,10 @@ int Weather::geocode(Shared& st, const std::wstring& query, double& lat, double&
         return s;
     };
     for (const auto& v : variants) {
+        if (!st.run.load()) return 2;
         std::wstring url = L"https://photon.komoot.io/api/?q=" + urlEncode(w2u8(v)) + L"&limit=10";
-        HttpRes hr = httpGetEx(url);
+        HttpRes hr = httpGetEx(url, &st.run);
+        if (!st.run.load()) return 2;
         if (hr.status >= 400 || hr.body.empty()) {
             lastNetErr = true;
             if (lastErrText.empty()) lastErrText = httpErrText(hr, false);
@@ -680,26 +757,33 @@ int Weather::geocode(Shared& st, const std::wstring& query, double& lat, double&
 
 void Weather::loop(std::shared_ptr<Shared> sh) {
     Shared& st = *sh;
-    while (st.run) {
+    while (st.run.load()) {
         bool doFetch = st.want.exchange(false);
+        uint64_t cfgGen = 0;
         std::wstring add;
         int rm = -1, mk = -1;
         {
             std::lock_guard<std::mutex> g(st.mu);
-            add = st.pendingAdd;
+            add = std::move(st.pendingAdd);
             st.pendingAdd.clear();
             rm = st.pendingRemove;
             st.pendingRemove = -1;
             mk = st.pendingDefault;
             st.pendingDefault = -1;
+            cfgGen = st.configGen;
         }
-        if (!add.empty()) {
+        if (!add.empty() && st.run.load()) {
             setMessage(st, L"正在查找 " + add + L"…");
             double lat = 0, lon = 0;
             std::wstring cc;
             int r = geocode(st, add, lat, lon, cc);
+            if (!st.run.load()) break;
             if (r == 1) {
-                auto cs = readCities(st.cfg);
+                std::vector<WeatherCity> cs;
+                {
+                    std::lock_guard<std::mutex> g(st.mu);
+                    cs = st.cities;
+                }
                 WeatherCity c;
                 c.name = add;
                 c.lat = lat;
@@ -707,7 +791,11 @@ void Weather::loop(std::shared_ptr<Shared> sh) {
                 c.country = cc;
                 c.hasCoord = true;
                 cs.push_back(c);
-                writeCities(st.cfg, cs);
+                {
+                    std::lock_guard<std::mutex> g(st.mu);
+                    st.cities = cs;
+                    st.citiesDirty = true;
+                }
                 setMessage(st, cc.empty() ? (L"已添加 " + add) : (L"已添加 " + add + L"（" + cc + L"）"));
                 doFetch = true;
             } else if (r == 0) {
@@ -716,40 +804,43 @@ void Weather::loop(std::shared_ptr<Shared> sh) {
                 setMessage(st, st.lastGeoErr.empty() ? L"查询失败：无法连接天气服务" : (L"查询失败：" + st.lastGeoErr));
             }
         }
-        if (rm >= 0 && st.cfg) {
-            auto cs = readCities(st.cfg);
-            if (rm < (int)cs.size() && cs.size() > 1) {
-                cs.erase(cs.begin() + rm);
-                writeCities(st.cfg, cs);
-                {
-                    std::lock_guard<std::mutex> g(st.mu);
-                    if (rm < (int)st.list.size() && st.list.size() > 1) st.list.erase(st.list.begin() + rm);
-                }
+        if (rm >= 0 && st.run.load()) {
+            std::lock_guard<std::mutex> g(st.mu);
+            if (rm < (int)st.cities.size() && st.cities.size() > 1) {
+                st.cities.erase(st.cities.begin() + rm);
+                st.citiesDirty = true;
+                if (rm < (int)st.list.size() && st.list.size() > 1) st.list.erase(st.list.begin() + rm);
             }
             doFetch = true;
         }
-        if (mk > 0 && st.cfg) {
-            auto cs = readCities(st.cfg);
-            if (mk < (int)cs.size()) {
-                WeatherCity c = cs[mk];
-                cs.erase(cs.begin() + mk);
-                cs.insert(cs.begin(), c);
-                writeCities(st.cfg, cs);
+        if (mk > 0 && st.run.load()) {
+            std::lock_guard<std::mutex> g(st.mu);
+            if (mk < (int)st.cities.size()) {
+                WeatherCity c = st.cities[mk];
+                st.cities.erase(st.cities.begin() + mk);
+                st.cities.insert(st.cities.begin(), c);
+                st.citiesDirty = true;
             }
             doFetch = true;
         }
         if (st.lastAt == 0) doFetch = true;
-        if (doFetch) {
-            fetchAll(st);
+        if (doFetch && st.run.load()) {
+            uint64_t seqAtFetch = st.reqSeq.load();
+            fetchAll(st, cfgGen);
             st.lastAt = GetTickCount64();
+            st.doneSeq.store(seqAtFetch);
         }
         // 空闲等待：按 weather.interval_min（5~120 分钟）到点刷新；期间请求或城市变更会提前唤醒
-        int mins = 15;
-        if (st.cfg) mins = (int)st.cfg->snapshot().numOr("weather.interval_min", 15);
+        WeatherSettings settings;
+        {
+            std::lock_guard<std::mutex> g(st.mu);
+            settings = st.settings;
+        }
+        int mins = settings.intervalMin;
         if (mins < 5) mins = 5;
         if (mins > 120) mins = 120;
         const ULONGLONG interval = (ULONGLONG)mins * 60000ULL;
-        for (int i = 0; i < 600 && st.run; ++i) {
+        for (int i = 0; i < 600 && st.run.load(); ++i) {
             Sleep(100);
             if (st.want.load()) break;
             if (GetTickCount64() - st.lastAt >= interval) {
@@ -760,8 +851,12 @@ void Weather::loop(std::shared_ptr<Shared> sh) {
     }
 }
 
-void Weather::fetchAll(Shared& st) {
-    auto cs = readCities(st.cfg);
+void Weather::fetchAll(Shared& st, uint64_t cfgGen) {
+    std::vector<WeatherCity> cs;
+    {
+        std::lock_guard<std::mutex> g(st.mu);
+        cs = st.cities;
+    }
     std::vector<WeatherData> out;
     std::vector<WeatherData> old;
     {
@@ -769,6 +864,7 @@ void Weather::fetchAll(Shared& st) {
         old = st.list;
     }
     for (const auto& c : cs) {
+        if (!st.run.load()) return;
         WeatherData d;
         if (fetchOne(st, c.name, c.lat, c.lon, c.hasCoord, d)) {
             out.push_back(d);
@@ -793,8 +889,12 @@ void Weather::fetchAll(Shared& st) {
             }
         }
     }
-    std::lock_guard<std::mutex> g(st.mu);
-    st.list = out;
+    {
+        std::lock_guard<std::mutex> g(st.mu);
+        // 配置代次变化说明城市列表在请求期间已被更新，旧结果不得覆盖新状态。
+        if (st.configGen != cfgGen) return;
+        st.list = std::move(out);
+    }
 }
 
 bool Weather::fetchOne(Shared& st, const std::wstring& name, double lat, double lon, bool hasCoord, WeatherData& d) {
@@ -805,13 +905,17 @@ bool Weather::fetchOne(Shared& st, const std::wstring& name, double lat, double 
         d.error = e;
         return false;
     };
-    js::Value snap;
-    if (st.cfg) snap = st.cfg->snapshot();
-    std::string key = w2u8(trimW(u8w(snap.strOr("weather.api_key", ""))));
+    if (!st.run.load()) return fail(L"已取消");
+    WeatherSettings settings;
+    {
+        std::lock_guard<std::mutex> g(st.mu);
+        settings = st.settings;
+    }
+    std::string key = settings.apiKey;
     if (!key.empty()) {
-        std::string units = snap.strOr("weather.units", "");
+        std::string units = settings.units;
         if (units.empty()) units = "metric";
-        std::string lang = snap.strOr("weather.lang", "");
+        std::string lang = settings.lang;
         if (lang.empty()) lang = "zh_cn";
         std::wstring loc;
         if (hasCoord) {
@@ -823,7 +927,8 @@ bool Weather::fetchOne(Shared& st, const std::wstring& name, double lat, double 
         }
         std::wstring common = loc + L"&appid=" + urlEncode(key) + L"&units=" + urlEncode(units) +
                               L"&lang=" + urlEncode(lang);
-        HttpRes hr = httpGetRetryTimeout(L"https://api.openweathermap.org/data/2.5/weather?" + common);
+        HttpRes hr = httpGetRetryTimeout(L"https://api.openweathermap.org/data/2.5/weather?" + common, nullptr, &st.run);
+        if (!st.run.load()) return fail(L"已取消");
         if (hr.status >= 400 || hr.body.empty()) return fail(httpErrText(hr, true));
         js::Value cur = js::Value::parse(hr.body);
         if (cur.type != js::Value::Type::Obj) return fail(L"天气数据解析失败");
@@ -839,7 +944,8 @@ bool Weather::fetchOne(Shared& st, const std::wstring& name, double lat, double 
             }
         }
         // 对齐原版：forecast 失败只影响预报，不影响当前天气
-        HttpRes fhr = httpGetEx(L"https://api.openweathermap.org/data/2.5/forecast?" + common);
+        HttpRes fhr = httpGetEx(L"https://api.openweathermap.org/data/2.5/forecast?" + common, &st.run);
+        if (!st.run.load()) return fail(L"已取消");
         js::Value fc;
         bool hasFc = false;
         if (fhr.status > 0 && fhr.status < 400 && !fhr.body.empty()) {
@@ -873,7 +979,8 @@ bool Weather::fetchOne(Shared& st, const std::wstring& name, double lat, double 
              L"&timezone=auto&forecast_days=8&wind_speed_unit=ms",
              lat, lon);
 
-    HttpRes hr = httpGetRetryTimeout(url);
+    HttpRes hr = httpGetRetryTimeout(url, nullptr, &st.run);
+    if (!st.run.load()) return fail(L"已取消");
     if (hr.status >= 400 || hr.body.empty()) return fail(httpErrText(hr, false));
     std::string err;
     js::Value root = js::Value::parse(hr.body, &err);

@@ -577,10 +577,13 @@ LearnService::LearnService() {
     ensureDir(mediaDir());
 }
 
-LearnService::~LearnService() {
-    if (worker_.joinable()) {
-        if (worker_.get_id() != std::this_thread::get_id()) worker_.join();
-    }
+LearnService::~LearnService() { shutdown(); }
+
+void LearnService::beginShutdown() { stop_.store(true); }
+
+void LearnService::shutdown() {
+    beginShutdown();
+    if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
 }
 
 std::wstring LearnService::dataDir() {
@@ -1347,10 +1350,14 @@ int LearnService::exportApkg(const std::wstring& outPath, const std::string& dec
 // ============================== AnkiConnect 同步 ==============================
 void LearnService::syncAsync(const std::vector<long long>& ids, const std::string& url, const std::string& deck,
                              bool silent) {
-    if (ids.empty()) return;
+    if (ids.empty() || stop_.load()) return;
     if (syncing_.exchange(true)) return;
     if (worker_.joinable()) {
         if (worker_.get_id() != std::this_thread::get_id()) worker_.join();
+    }
+    if (stop_.load()) {
+        syncing_.store(false);
+        return;
     }
     worker_ = std::thread(&LearnService::runSync, this, ids, url, deck, silent);
 }
@@ -1372,8 +1379,12 @@ void LearnService::runSync(std::vector<long long> ids, std::string rawUrl, std::
         std::lock_guard<std::mutex> lk(mu_);
         lastSyncErr_.clear();
     }
+    if (stop_.load()) {
+        syncing_.store(false);
+        return;
+    }
     // 1) 探测 AnkiConnect
-    if (!ankiCall(url, "version", params, silent ? 2000 : 6000, &res, &lastErr)) {
+    if (!ankiCall(url, "version", params, silent ? 2000 : 4000, &res, &lastErr)) {
         std::wstring shortErr = lastErr.substr(0, (std::min)((size_t)40, lastErr.size()));
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1388,11 +1399,15 @@ void LearnService::runSync(std::vector<long long> ids, std::string rawUrl, std::
         return;
     }
     // 2) 确保笔记类型
+    if (stop_.load()) {
+        syncing_.store(false);
+        return;
+    }
     bool modelV2 = false;
     {
         js::Value p = jObj();
         js::Value names;
-        if (ankiCall(url, "modelNames", p, 10000, &names, &lastErr)) {
+        if (ankiCall(url, "modelNames", p, 4000, &names, &lastErr)) {
             modelV2 = strArrContains(names, kModelName);
         }
         if (!modelV2) {
@@ -1410,30 +1425,36 @@ void LearnService::runSync(std::vector<long long> ids, std::string rawUrl, std::
             ct.arr.push_back(t);
             jput(cp, "cardTemplates", ct);
             js::Value ign;
-            ankiCall(url, "createModel", cp, 10000, &ign, &lastErr);
+            ankiCall(url, "createModel", cp, 4000, &ign, &lastErr);
         }
     }
     // 3) 牌组（不支持 createDeck 的移动端忽略错误）
+    if (stop_.load()) {
+        syncing_.store(false);
+        return;
+    }
     {
         js::Value p = jObj();
         js::Value names;
         bool has = false;
-        if (ankiCall(url, "deckNames", p, 10000, &names, &lastErr)) has = strArrContains(names, wFromUtf8(deck));
+        if (ankiCall(url, "deckNames", p, 4000, &names, &lastErr)) has = strArrContains(names, wFromUtf8(deck));
         if (!has) {
             js::Value cp = jObj();
             jput(cp, "deck", js::Value::string(deck));
             js::Value ign;
-            ankiCall(url, "createDeck", cp, 10000, &ign, &lastErr);
+            ankiCall(url, "createDeck", cp, 4000, &ign, &lastErr);
         }
     }
     // 4) 逐个加卡
     std::vector<long long> okIds;
     std::vector<std::wstring> failures;
     for (long long id : ids) {
+        if (stop_.load()) break;
         bool found = false;
         LearnCard c = getCard(id, &found);
         if (!found) continue;
         for (const std::wstring& nm : {c.audio, c.image}) {
+            if (stop_.load()) break;
             if (nm.empty()) continue;
             std::wstring mp = mediaDir() + L"\\" + nm;
             if (!fileExists(mp)) continue;
@@ -1445,8 +1466,9 @@ void LearnService::runSync(std::vector<long long> ids, std::string rawUrl, std::
             jput(sp, "filename", js::Value::string(wToUtf8(nm)));
             jput(sp, "data", js::Value::string(b64));
             js::Value ign;
-            ankiCall(url, "storeMediaFile", sp, 10000, &ign, &lastErr);
+            ankiCall(url, "storeMediaFile", sp, 4000, &ign, &lastErr);
         }
+        if (stop_.load()) break;
         js::Value note = jObj();
         jput(note, "deckName", js::Value::string(deck));
         jput(note, "modelName", js::Value::string(wToUtf8(kModelName)));
@@ -1461,7 +1483,7 @@ void LearnService::runSync(std::vector<long long> ids, std::string rawUrl, std::
         jput(np, "note", note);
         js::Value out;
         std::wstring err;
-        if (ankiCall(url, "addNote", np, 10000, &out, &err)) {
+        if (ankiCall(url, "addNote", np, 4000, &out, &err)) {
             okIds.push_back(id);
         } else if (lowerAscii(wToUtf8(err)).find("duplicate") != std::string::npos) {
             okIds.push_back(id);

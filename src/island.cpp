@@ -1,11 +1,13 @@
 #include <winsock2.h>
 
 #include "island.h"
+#include "ipc.h"
 #include "settings.h"
 #include "redact.h"
 #include "proc_util.h"
 #include "styled_menu.h"
 #include "theme.h"
+#include "task_pool.h"
 
 #include <d2d1helper.h>
 #include <commdlg.h>
@@ -43,6 +45,33 @@
 static class Island* g_mouseHookIsland = nullptr;
 static class Island* g_kbdHookIsland = nullptr;
 
+// 岛内全局后台任务（无线扫描 / AI 用量 / 股票）：统一有界线程池，退出时先统一发停止信号再 join。
+// g_islandBgStop 同时让这些任务里的 WinHTTP 请求在分块/下一请求前尽快退出。
+static std::atomic<bool> g_islandBgStop{false};
+static TaskPool& wirelessPool() {
+    static TaskPool p(1, 2);
+    return p;
+}
+static TaskPool& usagePool() {
+    static TaskPool p(2, 8);
+    return p;
+}
+static TaskPool& stockPool() {
+    static TaskPool p(2, 4);
+    return p;
+}
+static void islandBgBeginShutdown() {
+    g_islandBgStop.store(true);
+    wirelessPool().beginShutdown();
+    usagePool().beginShutdown();
+    stockPool().beginShutdown();
+}
+static void islandBgJoin() {
+    wirelessPool().join();
+    usagePool().join();
+    stockPool().join();
+}
+
 // 无线设备电量后台扫描（避免 SetupAPI/HID 枚举阻塞界面线程）
 static std::mutex g_wlMx;
 static std::vector<WDev> g_wlPending;
@@ -50,15 +79,17 @@ static std::atomic<bool> g_wlBusy{false};
 static std::atomic<bool> g_wlHas{false};
 static void startWirelessScan() {
     if (g_wlBusy.exchange(true)) return;
-    std::thread([] {
-        std::vector<WDev> r = wireless::scan();
-        {
-            std::lock_guard<std::mutex> lk(g_wlMx);
-            g_wlPending = std::move(r);
-        }
+    if (!wirelessPool().submit([] {
+            std::vector<WDev> r = wireless::scan();
+            {
+                std::lock_guard<std::mutex> lk(g_wlMx);
+                g_wlPending = std::move(r);
+            }
+            g_wlBusy = false;
+            g_wlHas = true;
+        })) {
         g_wlBusy = false;
-        g_wlHas = true;
-    }).detach();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -162,6 +193,7 @@ std::string httpGetEx(const std::wstring& url, const std::wstring& headers, DWOR
                       int timeoutMs = 7000) {
     if (statusOut) *statusOut = 0;
     std::string out;
+    if (g_islandBgStop.load()) return out;
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256]{}, path[2048]{}, extra[1024]{};
@@ -188,6 +220,12 @@ std::string httpGetEx(const std::wstring& url, const std::wstring& headers, DWOR
             WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec));
             std::wstring hdr = headers;
             while (!hdr.empty() && (hdr.back() == L'\r' || hdr.back() == L'\n')) hdr.pop_back();
+            if (g_islandBgStop.load()) {
+                WinHttpCloseHandle(req);
+                WinHttpCloseHandle(con);
+                WinHttpCloseHandle(ses);
+                return out;
+            }
             if (WinHttpSendRequest(req, hdr.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdr.c_str(),
                                    hdr.empty() ? 0 : (DWORD)hdr.size(), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(req, nullptr)) {
@@ -198,7 +236,7 @@ std::string httpGetEx(const std::wstring& url, const std::wstring& headers, DWOR
                 }
                 char buf[4096];
                 DWORD rd = 0;
-                while (WinHttpReadData(req, buf, sizeof(buf), &rd) && rd > 0) {
+                while (!g_islandBgStop.load() && WinHttpReadData(req, buf, sizeof(buf), &rd) && rd > 0) {
                     out.append(buf, rd);
                     if (out.size() > 512 * 1024) break;
                 }
@@ -230,7 +268,7 @@ std::atomic<bool> g_stockSearchHas{false};
 
 void runStockSearchWorker(std::wstring query) {
     std::vector<std::pair<std::wstring, std::wstring>> res;
-    std::string body = httpGetEx(L"https://smartbox.gtimg.cn/s3/?v=2&q=" + utf8ToW(urlEncUtf8(query)), L"", nullptr, 6000);
+    std::string body = httpGetEx(L"https://smartbox.gtimg.cn/s3/?v=2&q=" + utf8ToW(urlEncUtf8(query)), L"", nullptr, 4000);
     if (!body.empty()) {
         size_t eq = body.find('=');
         std::string val = eq == std::string::npos ? body : body.substr(eq + 1);
@@ -281,7 +319,7 @@ void runStockWorker(std::vector<std::wstring> watch, std::wstring query) {
         if (code.empty()) {
             // smartbox 名称 / 拼音搜索，取第一条有效证券
             std::string body = httpGetEx(L"https://smartbox.gtimg.cn/s3/?v=2&q=" + utf8ToW(urlEncUtf8(query)), L"",
-                                         nullptr, 6000);
+                                         nullptr, 4000);
             if (body.empty()) {
                 msg = L"搜索失败，请检查网络或直接输入代码";
             } else {
@@ -335,7 +373,7 @@ void runStockWorker(std::vector<std::wstring> watch, std::wstring query) {
             if (i) url += L",";
             url += watch[i];
         }
-        std::string body = httpGetEx(url, L"", nullptr, 7000);
+        std::string body = httpGetEx(url, L"", nullptr, 5000);
         std::wstring wt = gbkToW(body);
         struct Q { RawStock q; bool has = false; };
         std::vector<Q> parsed(watch.size());
@@ -940,7 +978,7 @@ std::wstring probeCustomProvider(const UsageJob& job) {
         std::string body = httpGetEx(utf8toW(url + ep),
                                      L"Authorization: Bearer " + utf8toW(key) +
                                          L"\r\nUser-Agent: wisland-moss/0.1.0\r\nAccept: application/json\r\n",
-                                     &st, 6000);
+                                     &st, 4000);
         if (st < 200 || st >= 300 || body.empty()) continue;
         js::Value d = js::Value::parse(body, nullptr);
         if (d.type != js::Value::Type::Obj) continue;
@@ -965,19 +1003,19 @@ std::wstring probeCustomProvider(const UsageJob& job) {
     }
     DWORD st = 0;
     if (url.find("generativelanguage.googleapis.com") != std::string::npos) {
-        httpGetEx(utf8toW(url + "/v1beta/models?key=" + key), L"User-Agent: wisland-moss/0.1.0\r\n", &st, 6000);
+        httpGetEx(utf8toW(url + "/v1beta/models?key=" + key), L"User-Agent: wisland-moss/0.1.0\r\n", &st, 4000);
     } else {
         httpGetEx(utf8toW(url + "/models"),
                   L"Authorization: Bearer " + utf8toW(key) +
                       L"\r\nUser-Agent: wisland-moss/0.1.0\r\nAccept: application/json\r\n",
-                  &st, 6000);
+                  &st, 4000);
     }
     if (st >= 200 && st < 400) return L"接口正常（HTTP " + std::to_wstring(st) + L"）";
     return st ? (L"查询失败：HTTP " + std::to_wstring(st)) : L"查询失败：网络不可达";
 }
 
 void startUsageJob(UsageJob job) {
-    std::thread([job]() {
+    bool queued = usagePool().submit([job]() {
         std::wstring text;
         if (job.kind == 0) {
             long long in = 0, out = 0;
@@ -1006,7 +1044,11 @@ void startUsageJob(UsageJob job) {
             std::lock_guard<std::mutex> lk(g_usageMx);
             g_usageResults.push_back({job.key, text});
         }
-    }).detach();
+    });
+    if (!queued) {
+        std::lock_guard<std::mutex> lk(g_usageMx);
+        g_usageResults.push_back({job.key, L"后台任务队列已满，请稍后重试"});
+    }
 }
 
 }  // namespace
@@ -1763,6 +1805,7 @@ void Island::tickIdle(double now) {
     if (cycleLast_ <= 0.0) cycleLast_ = now;
 
     auto l = weather_.snapshotAll();
+    if (cfg_) weather_.flushConfig(cfg_);  // 后台添加城市完成后的持久化在 UI 线程进行
     if (!l.empty() && l[0].ok) {
         capWOk_ = true;
         capWTemp_ = l[0].temp;
@@ -2200,6 +2243,13 @@ bool Island::fullscreenForeground() const {
         if (wcscmp(cls, c) == 0) return false;
     for (auto* c : kTransient)
         if (wcscmp(cls, c) == 0) return false;
+    // Windows 用户通知状态：D3D 独占全屏游戏 / 全屏应用 / 演示模式即使窗口样式特殊（如带工具窗口扩展样式）也按全屏处理
+    {
+        QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+        if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
+            (quns == QUNS_BUSY || quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE))
+            return true;
+    }
     // 工具窗口 / 无激活覆盖层（Alt+Tab 切换器、截图遮罩、游戏内覆盖…）都不是用户正在用的全屏应用
     LONG_PTR ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
     if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) return false;
@@ -2633,7 +2683,10 @@ void Island::reload(const std::vector<std::string>& changed) {
             if (c == sec) return true;
         return false;
     };
-    if (changed.empty() || has("weather")) weather_.request();
+    if (changed.empty() || has("weather")) {
+        weather_.applyConfig(cfg_);
+        weather_.request();
+    }
     if (changed.empty() || has("wireless")) devScanInit_ = false;   // 下一拍立即重扫无线设备
     // 原版 LyricsService 不随 media 配置段变化清空缓存：歌词开关与显示模式在绘制时实时读取，
     // 切换「仅原文 / 原文 + 翻译 / 仅翻译」不应让当前歌词消失、胶囊宽度塌缩并重新联网取词。
@@ -2668,7 +2721,20 @@ void Island::attachSettings(Settings* s) {
     };
 }
 
+void Island::beginShutdown() {
+    if (trans_) trans_->alive = false;
+    g_islandBgStop.store(true);
+    notify_.beginShutdown();
+    lyrics_.beginShutdown();
+    learn_.beginShutdown();
+    transPoolBeginShutdown();
+    wirelessPool().beginShutdown();
+    usagePool().beginShutdown();
+    stockPool().beginShutdown();
+}
+
 void Island::destroy() {
+    beginShutdown();
     {
         std::lock_guard<std::mutex> lk(bgMtx_);
         bgRun_ = false;
@@ -2687,6 +2753,11 @@ void Island::destroy() {
         paceTimer_ = nullptr;
     }
     if (bgThread_.joinable()) bgThread_.join();
+    // 后台任务池的停止信号已在 beginShutdown() 发出，这里统一 join 回收
+    lyrics_.shutdown();
+    transPoolShutdown();
+    islandBgJoin();
+    learn_.shutdown();
     overlay_.destroy();
     live_.shutdown();
     media_.stop();
@@ -2698,6 +2769,7 @@ void Island::destroy() {
         mediaCover_ = nullptr;
     }
     weather_.stop();
+    if (cfg_) weather_.flushConfig(cfg_);
     radio_.shutdown();
     clash_.shutdown();
     audio_.shutdown();
@@ -2705,7 +2777,6 @@ void Island::destroy() {
     notify_.stop();
     if (hwnd_) DeregisterShellHookWindow(hwnd_);
     metrics_.stop();
-    if (trans_) trans_->alive = false;
     for (auto& kv : clipThumbs_) if (kv.second) kv.second->Release();
     clipThumbs_.clear();
     RemoveClipboardFormatListener(hwnd_);
@@ -2724,7 +2795,11 @@ void Island::destroy() {
     if (bgBmp_) { bgBmp_->Release(); bgBmp_ = nullptr; }
     if (memDC_) DeleteDC(memDC_);
     gfx_.shutdown();
-    if (hwnd_) DestroyWindow(hwnd_);
+    if (hwnd_) {
+        // 生产者线程均已 join：回收尚未处理的自定义堆消息，避免销毁窗口时载荷泄漏或交给销毁后的窗口
+        drainOwnedMessages<std::wstring>(hwnd_, WM_APP + 77);
+        DestroyWindow(hwnd_);
+    }
     hwnd_ = nullptr;
 }
 
@@ -4318,6 +4393,9 @@ void Island::tick(bool fromPace) {
     bool repaint = false;
     bool liteFrame = false;
     bool expandedLive = false;
+    const bool weatherBusyNow = expanded_ && page_ == PAGE_WEATHER && weather_.refreshing();
+    const bool weatherBusyDone = weatherWasBusy_ && !weatherBusyNow;
+    weatherWasBusy_ = weatherBusyNow;
     if (animBusy || geomDirty_ || navMoving || (act_.active && !expanded_)) {
         repaint = true;
     } else if (expanded_) {
@@ -4333,7 +4411,8 @@ void Island::tick(bool fromPace) {
         bool petLive = (page_ == PAGE_HOME && petHome_.busy());
         bool mediaLive = (mediaSt_.playing && mediaSt_.has && page_ == PAGE_HOME);
         bool mediaDue = mediaLive && lastPaint_ > 0 && (now - lastPaint_ >= 0.48);
-        repaint = live || petLive || mediaDue || homeHoverAnim || perfFresh || (now - lastPaint_ >= 1.0);
+        repaint = live || petLive || mediaDue || homeHoverAnim || perfFresh || weatherBusyNow || weatherBusyDone ||
+                  (now - lastPaint_ >= 1.0);
         liteFrame = !live;   // 内容帧：不重算几何/不触发捉屏，直接用已缓存玻璃层贴背景
     } else if (camTxt) {
         // 摄像头文字提示：只播放 0.28s 入场淡入，之后静态常驻；到期由 cameraTick 触发 geomDirty 切回
@@ -7436,7 +7515,9 @@ static bool twinkleRun(const std::wstring& exe, const std::wstring& args, bool l
         CloseHandle(pi.hProcess);
         return true;
     }
-    // 不让亮度滑块/热键卡在 Twinkle CLI 上：超时后由后台线程按原版 5s 上限结束进程并回收句柄
+    // 不让亮度滑块/热键卡在 Twinkle CLI 上：超时后由后台线程按原版 5s 上限结束进程并回收句柄。
+    // 生命周期安全论证：该线程只按值持有 OS 进程/线程 HANDLE，不访问任何全局对象、配置或 UI；
+    // 最坏 5 秒后关闭句柄，若进程先行退出则由 OS 回收线程与句柄，因此保留 detached 且不进入退出协调器等待。
     std::thread([hp = pi.hProcess, ht = pi.hThread]() {
         if (WaitForSingleObject(hp, 4750) == WAIT_TIMEOUT) TerminateProcess(hp, 1);
         CloseHandle(hp);
@@ -8904,10 +8985,39 @@ void Island::drawWeather(float alpha) {
     {
         float rcx = hd.refreshX, rcy = top + 15.0f;
         bool hov = weatherHover2_ == 2;
-        if (hov) gfx_.fillCircle(rcx, rcy, 13.0f, theme().hover_c(alpha));
-        gfx_.strokeCircle(rcx, rcy, 8.5f, 1.4f, hov ? t1 : t3);
-        gfx_.fillPolygon({{rcx + 6.0f, rcy - 8.0f}, {rcx + 12.5f, rcy - 6.0f}, {rcx + 7.0f, rcy - 2.0f}},
-                         hov ? t1 : t3);
+        const bool busy = weather_.refreshing();
+        // 圆形按钮底：常驻浅色圆底，悬停时加深（参考图样式）
+        gfx_.fillCircle(rcx, rcy, 14.0f, theme().hover_c(alpha * (hov ? 1.0f : 0.72f)));
+        float ang = 0.0f;
+        if (busy) {
+            ULONGLONG nowMs = GetTickCount64();
+            if (!weatherSpinAt_) weatherSpinAt_ = nowMs;
+            ang = (float)((nowMs - weatherSpinAt_) % 900ULL) / 900.0f * 6.28318530718f;
+        } else {
+            weatherSpinAt_ = 0;
+        }
+        Color rc = t1;
+        const float iR = 8.2f, iSw = 1.65f;
+        // 开口环形箭头（圆环留出右上缺口 + 顺时针箭头），刷新时整体持续旋转
+        const float a0 = 0.56f + ang;   // 约 32°，右下
+        const float a1 = 5.72f + ang;   // 约 328°，右上，缺口约 64°
+        std::vector<D2D1_POINT_2F> arc;
+        arc.reserve(44);
+        for (int i = 0; i <= 40; ++i) {
+            float t = (float)i / 40.0f;
+            float a = a0 + (a1 - a0) * t;
+            arc.push_back(D2D1_POINT_2F{rcx + iR * std::cos(a), rcy + iR * std::sin(a)});
+        }
+        gfx_.strokePath(arc, iSw, rc);
+        // 箭头：沿弧终点切线方向，尖端朝顺时针方向
+        const float cs = std::cos(a1), sn = std::sin(a1);
+        const float tx = -sn, ty = cs;      // 顺时针切线
+        const float nx = cs, ny = sn;       // 径向
+        const float ex = rcx + iR * cs, ey = rcy + iR * sn;
+        D2D1_POINT_2F tip{ex + tx * 4.6f, ey + ty * 4.6f};
+        D2D1_POINT_2F b1{ex - tx * 0.8f + nx * 3.2f, ey - ty * 0.8f + ny * 3.2f};
+        D2D1_POINT_2F b2{ex - tx * 0.8f - nx * 3.2f, ey - ty * 0.8f - ny * 3.2f};
+        gfx_.fillPolygon({tip, b1, b2}, rc);
     }
     // 状态提示（「正在查找 X…」/「已添加 X」/「找不到城市」），显示 5 秒，占底部一行
     {
@@ -13512,8 +13622,62 @@ void Island::transStart(const std::wstring& raw) {
     transLinesSrc_.clear();
     transState_ = key.empty() ? L"翻译中…" : L"翻译中…";
     auto ctx = trans_;
-    std::thread(transWorker, ctx, rid, wToUtf8(t), key, base, model).detach();
+    transPoolEnsure();
+    {
+        std::lock_guard<std::mutex> lk(transPoolMx_);
+        if (transPoolStop_) return;
+        // 有界队列：积压过多时丢弃最旧的过期请求（它已不是 active，不会影响当前结果）
+        while (transJobs_.size() >= kMaxTransQueue) transJobs_.pop_front();
+        transJobs_.push_back(TransJob{ctx, rid, wToUtf8(t), key, base, model});
+    }
+    transPoolCv_.notify_one();
     paint();
+}
+
+void Island::transPoolEnsure() {
+    std::lock_guard<std::mutex> lk(transPoolMx_);
+    if (transPoolStop_) return;
+    while (transWorkers_.size() < kMaxTransWorkers) {
+        transWorkers_.emplace_back([this] { transPoolLoop(); });
+    }
+}
+
+void Island::transPoolLoop() {
+    for (;;) {
+        TransJob job;
+        {
+            std::unique_lock<std::mutex> lk(transPoolMx_);
+            transPoolCv_.wait(lk, [this] { return transPoolStop_ || !transJobs_.empty(); });
+            if (transPoolStop_) break;
+            job = std::move(transJobs_.front());
+            transJobs_.pop_front();
+        }
+        transWorker(job.ctx, job.rid, std::move(job.text), std::move(job.key), std::move(job.base),
+                    std::move(job.model));
+    }
+}
+
+void Island::transPoolBeginShutdown() {
+    {
+        std::lock_guard<std::mutex> lk(transPoolMx_);
+        if (transPoolStop_ && transWorkers_.empty()) return;
+        transPoolStop_ = true;
+        transJobs_.clear();
+        for (auto& t : transWorkers_) transJoining_.push_back(std::move(t));
+        transWorkers_.clear();
+    }
+    transPoolCv_.notify_all();
+}
+
+void Island::transPoolShutdown() {
+    transPoolBeginShutdown();
+    std::vector<std::thread> toJoin;
+    {
+        std::lock_guard<std::mutex> lk(transPoolMx_);
+        toJoin.swap(transJoining_);
+    }
+    for (auto& t : toJoin)
+        if (t.joinable()) t.join();
 }
 
 void Island::transTick() {
@@ -13835,9 +13999,10 @@ void Island::transWorker(std::shared_ptr<TransCtx> ctx, int rid, std::string tex
         fail("网络初始化失败");
         return;
     }
-    DWORD tmo = 8000;
+    DWORD tmo = 4000;
     InternetSetOptionW(hInet, INTERNET_OPTION_CONNECT_TIMEOUT, &tmo, sizeof(tmo));
-    tmo = 25000;
+    // 流式响应逐块到达；5 秒无数据即视为连接停滞，保证取消/退出时工作线程有明确上界
+    tmo = 5000;
     InternetSetOptionW(hInet, INTERNET_OPTION_RECEIVE_TIMEOUT, &tmo, sizeof(tmo));
     InternetSetOptionW(hInet, INTERNET_OPTION_SEND_TIMEOUT, &tmo, sizeof(tmo));
 
@@ -16614,15 +16779,20 @@ LRESULT Island::handle(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP + 121:  // 穿透钩子：岛体上的右键弹菜单
             islandMenuAt();
             return 0;
-        case WM_APP + 90:  // 单实例 IPC：settings
+        case WM_APP + 90:  // 单实例 IPC：settings（wParam 为请求序号）
             openSettingsTab("general");
+            ipc::completeExecution((uint64_t)wp, true);
             return 0;
         case WM_APP + 91:  // 单实例 IPC：toggle（对齐原版 toggle()，展开时加 pin 锁）
             togglePage(-1);
+            ipc::completeExecution((uint64_t)wp, true);
             return 0;
-        case WM_APP + 92:  // 单实例 IPC：quit
+        case WM_APP + 92: {  // 单实例 IPC：quit
+            ipc::completeExecution((uint64_t)wp, true);
+            drainOwnedMessages<std::wstring>(hwnd_, WM_APP + 77);
             DestroyWindow(hwnd_);
             return 0;
+        }
         case WM_DESTROY:
             styledMenu().close();
             PostQuitMessage(0);
@@ -17026,7 +17196,11 @@ void Island::stockRefresh(bool force) {
     }
     stockLastFetch_ = now;
     std::vector<std::wstring> w = stockWatch_;
-    std::thread([w]() { runStockWorker(w, L""); }).detach();
+    if (!stockPool().submit([w]() {
+            runStockWorker(w, L"");
+        })) {
+        g_stockBusy = false;
+    }
 }
 
 void Island::stockBeginAdd() {
@@ -17060,7 +17234,12 @@ void Island::stockDoSearch() {
     stockSearching_ = true;
     stockSearchRes_.clear();
     paint();
-    std::thread([q]() { runStockSearchWorker(q); }).detach();
+    if (!stockPool().submit([q]() {
+            runStockSearchWorker(q);
+        })) {
+        stockSearching_ = false;
+        paint();
+    }
 }
 
 void Island::stockAddCode(const std::wstring& rawCode) {

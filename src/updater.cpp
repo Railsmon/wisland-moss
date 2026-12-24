@@ -386,19 +386,44 @@ std::wstring appVersion() {
             if (!((c >= '0' && c <= '9') || c == '.')) ok = false;
         if (ok) return widen(s);
     }
-    return L"0.5.5";
+    return L"0.5.6";
 }
 
-UpdateInfo checkUpdate() {
+namespace {
+std::atomic<bool> gBgCancel{false};
+
+UpdateInfo checkUpdateImpl(int timeoutMs, bool cancellable) {
     UpdateInfo apiErr;
+    auto cancelled = [&]() { return cancellable && gBgCancel.load(); };
+    if (cancelled()) {
+        UpdateInfo e;
+        e.ok = false;
+        e.current = appVersion();
+        e.error = L"已取消";
+        return e;
+    }
     try {
-        return checkViaApi(8000);
+        return checkViaApi(timeoutMs);
     } catch (UpdateInfo& e) {
         apiErr = e;
     }
-    UpdateInfo r = checkViaAtom(8000);
+    if (cancelled()) {
+        UpdateInfo e;
+        e.ok = false;
+        e.current = appVersion();
+        e.error = L"已取消";
+        return e;
+    }
+    UpdateInfo r = checkViaAtom(timeoutMs);
     if (r.ok) return r;
-    r = checkViaHtml(8000);
+    if (cancelled()) {
+        UpdateInfo e;
+        e.ok = false;
+        e.current = appVersion();
+        e.error = L"已取消";
+        return e;
+    }
+    r = checkViaHtml(timeoutMs);
     if (r.ok) return r;
     UpdateInfo e;
     e.ok = false;
@@ -407,6 +432,15 @@ UpdateInfo checkUpdate() {
     e.error = L"更新检测失败。" + apiErr.error;
     return e;
 }
+}  // namespace
+
+UpdateInfo checkUpdate() { return checkUpdateImpl(8000, false); }
+
+UpdateInfo checkUpdateBackground() { return checkUpdateImpl(2500, true); }
+
+void cancelBackgroundChecks() { gBgCancel.store(true); }
+
+void resetBackgroundChecks() { gBgCancel.store(false); }
 
 std::wstring sha256File(const std::wstring& path) {
     FILE* f = nullptr;

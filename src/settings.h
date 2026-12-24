@@ -15,6 +15,7 @@
 #include "pet.h"
 #include "updater.h"
 #include "wireless.h"
+#include "task_pool.h"
 
 // 设置中心：14 个页签的自绘窗口（Win32 + Direct2D），还原 Python 版 settings.py 的
 // 侧栏分组、卡片行、开关 / 分段 / 步进 / 下拉 / 滑块等控件外观。
@@ -23,6 +24,8 @@ public:
     bool create(HINSTANCE inst, Config* cfg);
     void prepare(HINSTANCE inst, Config* cfg) { inst_ = inst; cfg_ = cfg; }
     void destroy();
+    // 退出第一阶段：只向后台任务池发停止信号，稍后 destroy() join
+    void beginShutdown() { taskPool_.beginShutdown(); }
     void show();
     void showTab(const std::string& key);  // 对齐原版 settings.select_tab(key)
     void hide();
@@ -385,6 +388,8 @@ private:
     void storeFocusPresets(std::vector<FocusPreset> ps, int active);
     std::map<std::string, std::wstring> temp_;  // “@”前缀的临时输入缓冲
     bool addingProv_ = false;
+    // 设置页后台任务（更新检查 / Anki 连接测试 / 翻译模型列表抓取）：有界队列，destroy 时取消并 join
+    TaskPool taskPool_{2, 8};
 public:
     void setOnOpenLaunch(std::function<void()> f) { onOpenLaunch_ = std::move(f); }
     void setOnOpenFocus(std::function<void()> f) { onOpenFocus_ = std::move(f); }

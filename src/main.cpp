@@ -2,6 +2,7 @@
 #include <mmsystem.h>
 
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -15,6 +16,7 @@
 #include "redact.h"
 #include "gfx.h"
 #include "island.h"
+#include "lifecycle.h"
 #include "pet.h"
 #include "settings.h"
 #include "onboarding.h"
@@ -125,7 +127,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     }
     if (!ipc::acquireMutex(mutexName)) {
         for (int i = 0; i < 4; ++i) {
-            if (ipc::sendToRunning(ipcCmd)) return 0;
+            ipc::SendOutcome out = ipc::sendCommand(ipcCmd, 900);
+            if (out == ipc::SendOutcome::Executed || out == ipc::SendOutcome::AcceptedUnconfirmed) return 0;
+            if (out == ipc::SendOutcome::Rejected) break;  // 服务端明确拒绝：不再重复轰炸
             Sleep(350);
         }
         ipc::notifyAlreadyRunning();
@@ -184,7 +188,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     Dock dock;
     if (!island.create(inst, &cfg)) {
         MessageBoxW(nullptr, L"灵动岛窗口创建失败", L"灵动moss (C++)", MB_ICONERROR | MB_OK);
+        ipc::releaseMutex();
         CoUninitialize();
+        timeEndPeriod(1);
         return 1;
     }
     settings.prepare(inst, &cfg);
@@ -270,23 +276,31 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     // 用共享门闩保证退出清理后后台线程不会再触碰已销毁的 Island（避免 detached 线程 UAF）
     struct UpdateGate {
         std::mutex mx;
+        std::condition_variable cv;
         bool alive = true;
     };
     auto updateGate = std::make_shared<UpdateGate>();
+    std::thread autoUpdateTh;
     {
         bool envOff = GetEnvironmentVariableW(L"WISLAND_NO_AUTO_UPDATE", nullptr, 0) != 0;
         const js::Value* uv = cfg.root.path("updates.auto_check");
         bool autoChk = uv ? cfg.root.boolOr("updates.auto_check", true) : cfg.root.boolOr("app.auto_check_update", true);
         if (!envOff && autoChk) {
             Island* ip = &island;
-            std::thread([ip, updateGate]() {
-                Sleep(5000);
-                auto r = updater::checkUpdate();
+            updater::resetBackgroundChecks();
+            autoUpdateTh = std::thread([ip, updateGate]() {
+                {
+                    std::unique_lock<std::mutex> lk(updateGate->mx);
+                    // 退出时由通知立即唤醒，不必等满 5 秒
+                    if (updateGate->cv.wait_for(lk, std::chrono::seconds(5), [&] { return !updateGate->alive; }))
+                        return;
+                }
+                auto r = updater::checkUpdateBackground();
                 if (r.ok && r.has_update) {
                     std::lock_guard<std::mutex> lk(updateGate->mx);
                     if (updateGate->alive) ip->postUpdateAvailable(r.latest);
                 }
-            }).detach();
+            });
         }
     }
 
@@ -296,21 +310,59 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         DispatchMessageW(&msg);
     }
 
-    // 退出清理 watchdog（对齐原版 lifecycle：12s 宽限，清理完成会正常返回，超时才强制结束）
-    std::thread([] {
-        Sleep(12000);
-        TerminateProcess(GetCurrentProcess(), 0);
-    }).detach();
-    ipcServer.stop();
-    onboarding.destroy();
-    dock.destroy();
-    {
-        std::lock_guard<std::mutex> lk(updateGate->mx);
-        updateGate->alive = false;
-    }
-    island.destroy();
-    ipc::releaseMutex();
-    CoUninitialize();
-    timeEndPeriod(1);
-    return 0;
+    // 统一退出协调：阻止新任务 → 停止后台服务 → 释放资源 → 关键持久化 → 释放系统资源。
+    // watchdog 由协调器以可取消方式管理，只在真正超时时终止，并记录未完成阶段。
+    lifecycle::ExitCoordinator exitCoord(15000, 25000);
+    exitCoord.setPlan({"block-new-tasks", "stop-auto-update", "stop-ipc", "destroy-onboarding", "destroy-dock",
+                       "destroy-settings", "persist-config-early", "destroy-island", "persist-config",
+                       "release-system"});
+    exitCoord.beginExit();
+
+    exitCoord.stage("block-new-tasks", [&] {
+        ipcServer.stopAccepting();
+        {
+            std::lock_guard<std::mutex> lk(updateGate->mx);
+            updateGate->alive = false;
+        }
+        updateGate->cv.notify_all();
+        updater::cancelBackgroundChecks();
+        // 先让岛内歌词/翻译/股票等任务池和设置页后台任务收到停止信号，在途网络超时并行等待
+        island.beginShutdown();
+        settings.beginShutdown();
+    });
+    exitCoord.stage("stop-auto-update", [&] {
+        if (autoUpdateTh.joinable()) autoUpdateTh.join();
+    });
+    exitCoord.stage("stop-ipc", [&] { ipcServer.stop(); });
+    exitCoord.stage("destroy-onboarding", [&] { onboarding.destroy(); });
+    exitCoord.stage("destroy-dock", [&] { dock.destroy(); });
+    exitCoord.stage("destroy-settings", [&] { settings.destroy(); });
+    // 在销毁岛内可能阻塞的设备/网络服务之前，先落盘一次用户配置，保证即使后续服务超时被 watchdog
+    // 终止，用户设置也已安全保存；岛销毁完成后还会再保存一次以覆盖销毁期间的最后变更。
+    exitCoord.stage("persist-config-early", [&] {
+        exitCoord.beginCriticalPersistence();
+        try {
+            if (!cfg.save()) exitCoord.markFailed("persist-config-early: save failed");
+        } catch (...) {
+            exitCoord.markFailed("persist-config-early: exception");
+        }
+        exitCoord.endCriticalPersistence();
+    });
+    exitCoord.stage("destroy-island", [&] { island.destroy(); });
+    exitCoord.stage("persist-config", [&] {
+        // 关键持久化：原子写入 + 备份由 Config::save 负责；watchdog 在此阶段获得有限延长（总上限 20s）
+        exitCoord.beginCriticalPersistence();
+        try {
+            if (!cfg.save()) exitCoord.markFailed("persist-config: save failed");
+        } catch (...) {
+            exitCoord.markFailed("persist-config: exception");
+        }
+        exitCoord.endCriticalPersistence();
+    });
+    exitCoord.stage("release-system", [&] {
+        ipc::releaseMutex();
+        CoUninitialize();
+        timeEndPeriod(1);
+    });
+    return exitCoord.finish(exitCoord.failed() ? 1 : 0);
 }

@@ -111,6 +111,8 @@ private:
     void launch(int idx);
     void showMenu(POINT screenPt);
     void pollAutoHide();
+    void pollFullscreen();
+    void setFullscreenHidden(bool hidden);
     void commitOrder();
     void removeItem(int idx);
     void refreshRunning();
@@ -195,6 +197,11 @@ private:
     bool cursorTracked_ = false;
     bool autoHidden_ = false;
     DWORD leaveTick_ = 0;
+    // 全屏隐藏（跟随 island.hide_fullscreen，与岛同步去抖 120ms 探测 + 250ms 确认）
+    bool fsHidden_ = false;
+    int fsProbe_ = -1;
+    ULONGLONG fsProbeSince_ = 0;
+    ULONGLONG lastFsMs_ = 0;
 
     // 拖动重排
     bool pressed_ = false, dragging_ = false, dragOut_ = false;

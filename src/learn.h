@@ -32,6 +32,9 @@ class LearnService {
 public:
     LearnService();
     ~LearnService();
+    // 两段式停止：beginShutdown 置取消标志（不阻塞）；shutdown 等待同步线程退出（幂等）
+    void beginShutdown();
+    void shutdown();
 
     void attachConfig(Config* cfg) { cfg_ = cfg; }
     static std::wstring dataDir();
@@ -81,6 +84,7 @@ private:
     std::wstring lastSyncErr_;  // 最近一次同步失败原因
     std::atomic<bool> changed_{false};
     std::atomic<bool> syncing_{false};
+    std::atomic<bool> stop_{false};
     std::thread worker_;
     Config* cfg_ = nullptr;
 };

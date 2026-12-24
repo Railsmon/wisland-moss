@@ -21,6 +21,29 @@ using namespace winrt::Windows::Devices::Radios;
 using namespace winrt::Windows::Devices::Bluetooth;
 using namespace winrt::Windows::Devices::Enumeration;
 
+// RAII：WinRT apartment 初始化与释放严格配对，异常路径也不会遗漏 uninit。
+struct WinRtApartment {
+    bool initialized = false;
+    explicit WinRtApartment(bool allowFailure = true) {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            initialized = true;
+        } catch (...) {
+            if (!allowFailure) throw;
+        }
+    }
+    ~WinRtApartment() {
+        if (initialized) {
+            try {
+                winrt::uninit_apartment();
+            } catch (...) {
+            }
+        }
+    }
+    WinRtApartment(const WinRtApartment&) = delete;
+    WinRtApartment& operator=(const WinRtApartment&) = delete;
+};
+
 // ======================= 工具 =======================
 static std::wstring lowerW(std::wstring s) {
     for (auto& c : s) c = (wchar_t)towlower(c);
@@ -69,36 +92,65 @@ RadioService::~RadioService() { shutdown(); }
 
 void RadioService::start() {
     if (th_.joinable()) return;
-    stop_ = false;
-    wake_ = false;
+    stop_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(wakeMx_);
+        wake_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(opMx_);
+        opStop_ = false;
+        ops_.clear();
+    }
     th_ = std::thread([this] { pollLoop(); });
+    opTh_ = std::thread([this] { opLoop(); });
 }
 
 void RadioService::shutdown() {
+    stop_.store(true);
     {
         std::lock_guard<std::mutex> lk(wakeMx_);
-        stop_ = true;
         wake_ = true;
     }
     wakeCv_.notify_all();
-    if (th_.joinable()) th_.join();
     {
-        std::unique_lock<std::mutex> lk(gate_->mx);
-        gate_->alive = false;
-        gate_->cv.wait(lk, [this] { return gate_->active == 0; });
+        std::lock_guard<std::mutex> lk(opMx_);
+        opStop_ = true;
+        ops_.clear();
     }
+    opCv_.notify_all();
+    if (th_.joinable()) th_.join();
+    if (opTh_.joinable()) opTh_.join();
 }
 
-bool RadioService::opEnter(const std::shared_ptr<OpGate>& g) {
-    std::lock_guard<std::mutex> lk(g->mx);
-    if (!g->alive) return false;
-    ++g->active;
+bool RadioService::enqueueOp(std::function<void()> fn) {
+    if (!fn) return false;
+    {
+        std::lock_guard<std::mutex> lk(opMx_);
+        if (opStop_ || ops_.size() >= kMaxOps) return false;
+        ops_.push_back(std::move(fn));
+    }
+    opCv_.notify_one();
     return true;
 }
 
-void RadioService::opLeave(const std::shared_ptr<OpGate>& g) {
-    std::lock_guard<std::mutex> lk(g->mx);
-    if (--g->active == 0) g->cv.notify_all();
+void RadioService::opLoop() {
+    while (true) {
+        std::function<void()> fn;
+        {
+            std::unique_lock<std::mutex> lk(opMx_);
+            opCv_.wait(lk, [this] { return opStop_ || !ops_.empty(); });
+            if (opStop_) break;
+            fn = std::move(ops_.front());
+            ops_.pop_front();
+        }
+        try {
+            fn();
+        } catch (...) {
+        }
+    }
+    std::lock_guard<std::mutex> lk(opMx_);
+    ops_.clear();
 }
 
 void RadioService::refresh() {
@@ -115,11 +167,8 @@ RadioSnapshot RadioService::state() {
 }
 
 void RadioService::pollLoop() {
-    try {
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    } catch (...) {
-    }
-    while (true) {
+    WinRtApartment apartment;
+    while (!stop_.load()) {
         RadioSnapshot ns;
         bool ok = false;
         try {
@@ -128,25 +177,15 @@ void RadioService::pollLoop() {
             ok = false;
         }
         if (ok) {
-            bool changed = false;
-            {
-                std::lock_guard<std::mutex> lk(stateMx_);
-                changed = ns.wifiOn != st_.wifiOn || ns.btOn != st_.btOn || ns.wifiAvailable != st_.wifiAvailable ||
-                          ns.btAvailable != st_.btAvailable;
-                ns.wifiSsid = st_.wifiSsid;
-                ns.wifiSignal = st_.wifiSignal;
-                st_ = ns;
-            }
-            (void)changed;
+            std::lock_guard<std::mutex> lk(stateMx_);
+            ns.wifiSsid = st_.wifiSsid;
+            ns.wifiSignal = st_.wifiSignal;
+            st_ = ns;
         }
         std::unique_lock<std::mutex> lk(wakeMx_);
-        wakeCv_.wait_for(lk, std::chrono::seconds(12), [this] { return wake_ || stop_; });
+        wakeCv_.wait_for(lk, std::chrono::seconds(12), [this] { return wake_ || stop_.load(); });
         wake_ = false;
-        if (stop_) break;
-    }
-    try {
-        winrt::uninit_apartment();
-    } catch (...) {
+        if (stop_.load()) break;
     }
 }
 
@@ -194,53 +233,41 @@ bool RadioService::pollOnce(RadioSnapshot& st) {
 }
 
 void RadioService::setWifi(bool on) {
-    auto gate = gate_;
-    if (!opEnter(gate)) return;
-    std::thread([this, on, gate] {
-        try {
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            auto radios = Radio::GetRadiosAsync().get();
-            for (auto const& r : radios)
-                if ((int)r.Kind() == 1) r.SetStateAsync(on ? RadioState::On : RadioState::Off).get();
-            winrt::uninit_apartment();
-        } catch (...) {
+    enqueueOp([this, on] {
+        if (stop_.load()) return;
+        WinRtApartment apartment;
+        if (apartment.initialized) {
+            try {
+                auto radios = Radio::GetRadiosAsync().get();
+                for (auto const& r : radios)
+                    if ((int)r.Kind() == 1) r.SetStateAsync(on ? RadioState::On : RadioState::Off).get();
+            } catch (...) {
+            }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(700));
-        refresh();
-        opLeave(gate);
-    }).detach();
-    if (opEnter(gate)) {
-        std::thread([this, gate] {
+        if (!stop_.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(350));
             refresh();
-            opLeave(gate);
-        }).detach();
-    }
+        }
+    });
 }
 
 void RadioService::setBt(bool on) {
-    auto gate = gate_;
-    if (!opEnter(gate)) return;
-    std::thread([this, on, gate] {
-        try {
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            auto radios = Radio::GetRadiosAsync().get();
-            for (auto const& r : radios)
-                if ((int)r.Kind() == 3) r.SetStateAsync(on ? RadioState::On : RadioState::Off).get();
-            winrt::uninit_apartment();
-        } catch (...) {
+    enqueueOp([this, on] {
+        if (stop_.load()) return;
+        WinRtApartment apartment;
+        if (apartment.initialized) {
+            try {
+                auto radios = Radio::GetRadiosAsync().get();
+                for (auto const& r : radios)
+                    if ((int)r.Kind() == 3) r.SetStateAsync(on ? RadioState::On : RadioState::Off).get();
+            } catch (...) {
+            }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(700));
-        refresh();
-        opLeave(gate);
-    }).detach();
-    if (opEnter(gate)) {
-        std::thread([this, gate] {
+        if (!stop_.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(350));
             refresh();
-            opLeave(gate);
-        }).detach();
-    }
+        }
+    });
 }
 
 // ======================= 蓝牙 =======================
@@ -353,28 +380,38 @@ void RadioService::loadPaired() {
         btHint_ = L"正在读取已配对设备…";
         btGen_++;
     }
-    auto gate = gate_;
-    if (!opEnter(gate)) return;
-    std::thread([this, gate] {
+    bool queued = enqueueOp([this] {
+        if (stop_.load()) return;
+        std::vector<BtDevice> v;
+        bool ok = false;
         try {
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            auto v = btPairedImpl();
-            winrt::uninit_apartment();
-            std::lock_guard<std::mutex> lk(btMx_);
+            WinRtApartment apartment;
+            if (apartment.initialized) {
+                v = btPairedImpl();
+                ok = true;
+            }
+        } catch (...) {
+            ok = false;
+        }
+        std::lock_guard<std::mutex> lk(btMx_);
+        if (ok) {
             paired_.clear();
             for (auto& d : v)
                 if (!d.name.empty()) paired_.push_back(d);
             btBusy_ = false;
             btHint_ = paired_.empty() ? L"还没有配对设备" : (L"已配对 " + std::to_wstring(paired_.size()) + L" 个设备");
-            btGen_++;
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(btMx_);
+        } else {
             btBusy_ = false;
             btHint_ = L"读取已配对设备失败";
-            btGen_++;
         }
-        opLeave(gate);
-    }).detach();
+        btGen_++;
+    });
+    if (!queued) {
+        std::lock_guard<std::mutex> lk(btMx_);
+        btBusy_ = false;
+        btHint_ = L"后台任务队列已满，请稍后重试";
+        btGen_++;
+    }
 }
 
 void RadioService::scanBt() {
@@ -386,29 +423,39 @@ void RadioService::scanBt() {
         btHint_ = L"正在扫描附近设备（最多 8 秒）…";
         btGen_++;
     }
-    auto gate = gate_;
-    if (!opEnter(gate)) return;
-    std::thread([this, gate] {
+    bool queued = enqueueOp([this] {
+        if (stop_.load()) return;
+        std::vector<BtDevice> v;
+        bool ok = false;
         try {
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            auto v = btScanImpl(8.0);
-            winrt::uninit_apartment();
-            std::lock_guard<std::mutex> lk(btMx_);
+            WinRtApartment apartment;
+            if (apartment.initialized) {
+                v = btScanImpl(8.0);
+                ok = true;
+            }
+        } catch (...) {
+            ok = false;
+        }
+        std::lock_guard<std::mutex> lk(btMx_);
+        if (ok) {
             nearby_.clear();
             for (auto& d : v)
                 if (!d.name.empty()) nearby_.push_back(d);
             btBusy_ = false;
             btHint_ = nearby_.empty() ? L"没有发现可配对设备：确认设备处于配对模式，且蓝牙已开启"
                                       : (L"发现 " + std::to_wstring(nearby_.size()) + L" 个可配对设备，点击即可配对");
-            btGen_++;
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(btMx_);
+        } else {
             btBusy_ = false;
             btHint_ = L"扫描失败";
-            btGen_++;
         }
-        opLeave(gate);
-    }).detach();
+        btGen_++;
+    });
+    if (!queued) {
+        std::lock_guard<std::mutex> lk(btMx_);
+        btBusy_ = false;
+        btHint_ = L"后台任务队列已满，请稍后重试";
+        btGen_++;
+    }
 }
 
 void RadioService::pairBt(const std::wstring& id) {
@@ -422,17 +469,19 @@ void RadioService::pairBt(const std::wstring& id) {
         btHint_ = L"正在配对「" + nm + L"」，如系统弹出确认请点允许";
         btGen_++;
     }
-    auto gate = gate_;
-    if (!opEnter(gate)) return;
-    std::thread([this, id, gate] {
+    bool queued = enqueueOp([this, id] {
+        if (stop_.load()) return;
         bool ok = false;
         std::wstring msg;
         try {
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            auto r = btPairImpl(id);
-            ok = r.first;
-            msg = r.second;
-            winrt::uninit_apartment();
+            WinRtApartment apartment;
+            if (apartment.initialized) {
+                auto r = btPairImpl(id);
+                ok = r.first;
+                msg = r.second;
+            } else {
+                msg = L"WinRT 初始化失败";
+            }
         } catch (...) {
             msg = L"配对失败";
         }
@@ -442,12 +491,28 @@ void RadioService::pairBt(const std::wstring& id) {
             btHint_ = (ok ? L"配对成功：" : L"配对未完成：") + msg;
             btGen_++;
         }
-        if (ok) {
-            // 重新读取已配对列表；在当前 op 计数内派生新 op，析构会等到全部结束
-            loadPaired();
+        if (ok && !stop_.load()) {
+            // 直接在同一后台任务内刷新已配对列表，避免从工作线程重入队列导致顺序不确定
+            try {
+                WinRtApartment apartment;
+                if (apartment.initialized) {
+                    auto v = btPairedImpl();
+                    std::lock_guard<std::mutex> lk(btMx_);
+                    paired_.clear();
+                    for (auto& d : v)
+                        if (!d.name.empty()) paired_.push_back(d);
+                    btGen_++;
+                }
+            } catch (...) {
+            }
         }
-        opLeave(gate);
-    }).detach();
+    });
+    if (!queued) {
+        std::lock_guard<std::mutex> lk(btMx_);
+        btBusy_ = false;
+        btHint_ = L"后台任务队列已满，请稍后重试";
+        btGen_++;
+    }
 }
 
 bool RadioService::btBusy() {
@@ -644,13 +709,8 @@ void RadioService::wifiScan() {
         wifiLoading_ = true;
         wifiGen_++;
     }
-    auto gate = gate_;
-    if (!opEnter(gate)) {
-        std::lock_guard<std::mutex> lk(wifiMx_);
-        wifiLoading_ = false;
-        return;
-    }
-    std::thread([this, gate] {
+    bool queued = enqueueOp([this] {
+        if (stop_.load()) return;
         WifiScanResult r;
         try {
             r = wifiScanImpl();
@@ -664,8 +724,13 @@ void RadioService::wifiScan() {
             wifiLoading_ = false;
             wifiGen_++;
         }
-        opLeave(gate);
-    }).detach();
+    });
+    if (!queued) {
+        std::lock_guard<std::mutex> lk(wifiMx_);
+        wifiLoading_ = false;
+        wifiRes_.message = L"后台任务队列已满，请稍后重试";
+        wifiGen_++;
+    }
 }
 
 void RadioService::wifiConnect(const std::wstring& ssid) {
@@ -674,13 +739,8 @@ void RadioService::wifiConnect(const std::wstring& ssid) {
         wifiLoading_ = true;
         wifiGen_++;
     }
-    auto gate = gate_;
-    if (!opEnter(gate)) {
-        std::lock_guard<std::mutex> lk(wifiMx_);
-        wifiLoading_ = false;
-        return;
-    }
-    std::thread([this, ssid, gate] {
+    bool queued = enqueueOp([this, ssid] {
+        if (stop_.load()) return;
         std::wstring msg;
         bool ok = false;
         try {
@@ -705,9 +765,14 @@ void RadioService::wifiConnect(const std::wstring& ssid) {
             wifiLoading_ = false;
             wifiGen_++;
         }
-        refresh();
-        opLeave(gate);
-    }).detach();
+        if (!stop_.load()) refresh();
+    });
+    if (!queued) {
+        std::lock_guard<std::mutex> lk(wifiMx_);
+        wifiLoading_ = false;
+        wifiRes_.message = L"后台任务队列已满，请稍后重试";
+        wifiGen_++;
+    }
 }
 
 void RadioService::wifiDisconnect() {
@@ -716,23 +781,23 @@ void RadioService::wifiDisconnect() {
         wifiLoading_ = true;
         wifiGen_++;
     }
-    auto gate = gate_;
-    if (!opEnter(gate)) {
-        std::lock_guard<std::mutex> lk(wifiMx_);
-        wifiLoading_ = false;
-        return;
-    }
-    std::thread([this, gate] {
-        std::wstring text = decodeText(runCapture(L"netsh wlan disconnect", 10000));
+    bool queued = enqueueOp([this] {
+        if (stop_.load()) return;
+        decodeText(runCapture(L"netsh wlan disconnect", 10000));
         {
             std::lock_guard<std::mutex> lk(wifiMx_);
-            wifiRes_.message = text.empty() ? L"已断开 Wi-Fi" : L"已断开 Wi-Fi";
+            wifiRes_.message = L"已断开 Wi-Fi";
             wifiLoading_ = false;
             wifiGen_++;
         }
-        refresh();
-        opLeave(gate);
-    }).detach();
+        if (!stop_.load()) refresh();
+    });
+    if (!queued) {
+        std::lock_guard<std::mutex> lk(wifiMx_);
+        wifiLoading_ = false;
+        wifiRes_.message = L"后台任务队列已满，请稍后重试";
+        wifiGen_++;
+    }
 }
 
 bool RadioService::wifiLoading() {

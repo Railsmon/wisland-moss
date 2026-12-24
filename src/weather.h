@@ -48,7 +48,10 @@ public:
     ~Weather();
     void start(Config* cfg);
     void stop();
+    void applyConfig(const Config* cfg);     // UI 线程：抓取不可变天气配置快照
+    void flushConfig(Config* cfg);           // UI 线程：把后台产生的城市列表变更写回配置
     void request();                          // 刷新全部城市
+    bool refreshing() const;                 // 是否有请求正在排队/刷新（供刷新按钮动画）
     void addCity(const std::wstring& query); // 地理编码后追加（后台线程）
     void removeCity(int index);
     void makeDefault(int index);
@@ -58,11 +61,12 @@ public:
 private:
     struct Shared;
     static void loop(std::shared_ptr<Shared> sh);
-    static void fetchAll(Shared& st);
+    static void fetchAll(Shared& st, uint64_t cfgGen);
     static bool fetchOne(Shared& st, const std::wstring& name, double lat, double lon, bool hasCoord, WeatherData& d);
     // 0 找不到 1 成功 2 网络/解析失败
     static int geocode(Shared& st, const std::wstring& q, double& lat, double& lon, std::wstring& country);
     static void setMessage(Shared& st, const std::wstring& s);
 
     std::shared_ptr<Shared> sh_;
+    std::thread worker_;
 };

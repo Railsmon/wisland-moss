@@ -1,6 +1,6 @@
 # 灵动moss (C++) 源码包
 
-Windows 原生 C++20 / Win32 + Direct2D 实现，版本 0.5.5。
+Windows 原生 C++20 / Win32 + Direct2D 实现，版本 0.5.6。
 
 ## 目录
 

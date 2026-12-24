@@ -395,7 +395,7 @@ struct ClashService::Impl {
     // 所有控制动作都排队交给轮询线程串行执行，避免并发请求共享 transport 状态，
     // 也避免 detached 线程在 shutdown 释放 Impl 后继续访问（退出时偶发崩溃）。
     struct Op {
-        int kind = 0;  // 0=PATCH /configs, 1=PUT /proxies/..., 2=节点延迟测试
+        int kind = 0;  // 0=PATCH /configs, 1=PUT /proxies/..., 2=节点延迟测试, 3=系统代理开关
         std::string a; // body 或 group/节点名
         std::string b; // 节点名（延迟测试）
     };
@@ -436,6 +436,16 @@ struct ClashService::Impl {
                     snap.delay = dl;
                 }
                 lastProxies = 0;
+            } else if (op.kind == 3) {
+                // 系统代理开关也走同一串行队列，避免 detached 线程在服务销毁后继续操作
+                bool en = !op.a.empty() && op.a[0] == '1';
+                int port = 7897;
+                size_t colon = op.a.find(':');
+                if (colon != std::string::npos) {
+                    int p = atoi(op.a.c_str() + colon + 1);
+                    if (p > 0 && p <= 65535) port = p;
+                }
+                writeSysproxy(en, port);
             }
         }
     }
@@ -799,14 +809,16 @@ void ClashService::testDelay(const std::wstring& name) {
     impl_->enqueue(std::move(op));
 }
 void ClashService::setSysproxy(bool enable) {
+    if (!impl_) return;
     int port = 7897;
     if (cfg_) {
         port = (int)cfg_->snapshot().numOr("clash.proxy_port", 7897);
         if (port < 1 || port > 65535) port = 7897;
     }
-    std::thread([enable, port] {
-        writeSysproxy(enable, port);
-    }).detach();
+    Impl::Op op;
+    op.kind = 3;
+    op.a = std::string(enable ? "1:" : "0:") + std::to_string(port);
+    impl_->enqueue(std::move(op));
 }
 void ClashService::openApp() {
     // 优先使用配置的 clash.app（对齐原版 services/clash.py open_app）

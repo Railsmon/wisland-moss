@@ -24,6 +24,10 @@ struct UpdateInfo {
 
 std::wstring appVersion();
 UpdateInfo checkUpdate();
+// 启动时后台自动检查：单个请求超时更短，且可被 cancelBackgroundChecks() 在两次请求间取消
+UpdateInfo checkUpdateBackground();
+void cancelBackgroundChecks();
+void resetBackgroundChecks();
 
 std::wstring sha256File(const std::wstring& path);
 bool verifySha256(const std::wstring& path, const std::wstring& expected);
