@@ -1,6 +1,6 @@
 # 灵动moss (C++) 源码包
 
-Windows 原生 C++20 / Win32 + Direct2D 实现，版本 0.5.6。
+Windows 原生 C++20 / Win32 + Direct2D 实现，版本 0.5.7。
 
 ## 目录
 
@@ -14,8 +14,18 @@ Windows 原生 C++20 / Win32 + Direct2D 实现，版本 0.5.6。
 2. 若 Visual Studio 未安装在默认路径，请修改 `build.bat` 中的 `VS` 变量。
 3. 运行 `build.bat`，产物位于 `build\WislandCpp.exe`。
 
+## 0.5.7 主要更新
+
+- 实时字幕日语模型升级为 **Haas-ja-v1.0 INT8**（sherpa-onnx `nemo_transducer`），首次使用在应用内下载模型
+- 实时字幕：改进日语句子断句；修复低采样率重采样越界崩溃；音频设备选择改为下拉列表并默认跟随系统输出
+- 性能页新增 **CPU 温度可选组件**：可在设置 → 性能 中下载并启动 LibreHardwareMonitor
+- 邮件验证码识别支持邮箱大师本地数据库；新增自动复制 / 手动复制开关
+- 修复右键设置菜单被灵动岛毛玻璃截入产生残影的问题
+- 天气刷新按钮改为圆形开口环形箭头，刷新期间持续旋转
+
 ## 说明
 
 - 应用数据与 `config.json` 位于 exe 同目录，首次运行自动创建；分发时请勿附带含个人配置或密钥的 `config.json`。
 - 界面与系统集成使用 Direct2D、DirectWrite、DWM、WASAPI 等系统自带组件。
-- 实时字幕与日语词典功能可选依赖 `dlls\sherpa-onnx-c-api.dll`、`dlls\onnxruntime.dll`、`libmecab.dll`、`unidic_lite\`。
+- 实时字幕与日语词典功能可选依赖 `dlls\sherpa-onnx-c-api.dll`、`dlls\onnxruntime.dll`、`libmecab.dll`、`unidic_lite\`；Haas 模型需 sherpa-onnx 运行库支持 `nemo_transducer`（随 0.5.7 更新）。
+- CPU 温度可选组件为 LibreHardwareMonitor v0.9.6，由应用内按需下载，不随安装包分发。

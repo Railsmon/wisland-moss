@@ -362,6 +362,7 @@ private:
     void clipCapture();
     void clipClear();
     void clipCopyItem(int idx);
+    bool copyClipboardText(const std::wstring& text);
     void clipClampScroll();
     ID2D1Bitmap* clipThumb(const std::wstring& path);
     void clipTick();
@@ -543,6 +544,7 @@ private:
     void liveToggle();
     void liveToggleSource(const std::string& src);
     void liveCycleDevice();
+    void liveDeviceMenu(float anchorX, float anchorY);
     void liveSetDevice(const std::wstring& name);
     std::string liveCfgStr(const char* key, const char* def) const;
     std::wstring liveSubJp() const;
@@ -1016,6 +1018,7 @@ private:
         bool hasColor = false;
         Color color{0, 0, 0, 1};
         bool wasNotice = false;   // 原版 _was_notice：是否为通知临时覆盖
+        std::wstring copyCode;    // 验证码活动提示：点击收起态灵动岛可手动复制
     };
     Activity act_;
     void showActivity(int kind, const std::wstring& title, const std::wstring& sub,

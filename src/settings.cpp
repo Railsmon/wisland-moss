@@ -3,6 +3,7 @@
 #include "redact.h"
 #include "camera.h"
 #include "dialog.h"
+#include "lhm.h"
 
 #include "theme.h"
 
@@ -1311,6 +1312,22 @@ Settings::Page Settings::makePerf() {
         }
         pg.blocks.push_back(card);
     }
+
+    Block bL;
+    bL.kind = 0;
+    bL.text = L"CPU 温度（可选组件）";
+    pg.blocks.push_back(bL);
+    Block cL;
+    cL.kind = 1;
+    {
+        Row r;
+        r.kind = KLhmRow;
+        r.key = "lhm";
+        r.title = L"LibreHardwareMonitor";
+        r.sub = L"可选下载的免费开源硬件监控组件，用于读取 CPU 温度；启动时需要管理员权限";
+        cL.rows.push_back(r);
+    }
+    pg.blocks.push_back(cL);
     return pg;
 }
 
@@ -2177,8 +2194,8 @@ Settings::Page Settings::makeMedia() {
 
     Block card3;
     card3.kind = 1;
-    card3.rows.push_back(rTog("mail.auto_copy_code", L"识别并自动复制验证码",
-                              L"新邮件里出现 4~8 位验证码时在灵动岛放大显示，并自动复制到剪贴板（关掉则只提示不复制）"));
+    card3.rows.push_back(rTog("mail.auto_copy_code", L"自动复制验证码",
+                              L"开启：识别后自动复制到剪贴板；关闭：只提示不复制，点击灵动岛验证码提示或消息页里的验证码手动复制"));
     pg.blocks.push_back(card3);
     return pg;
 }
@@ -2770,11 +2787,12 @@ void Settings::refreshDiagnostics() {
             if (sl != std::wstring::npos) exeDir = exeDir.substr(0, sl);
             dir = exeDir + L"\\" + dir;
         }
-        std::wstring model = dir + L"\\parakeet-ja-0.6b-int8";
-        bool ready = fileExists(model + L"\\model.int8.onnx") && fileExists(model + L"\\tokens.txt");
+        std::wstring model = dir + L"\\haas-ja-v1.0-int8";
+        bool ready = fileExists(model + L"\\encoder.int8.onnx") && fileExists(model + L"\\decoder.int8.onnx") &&
+                     fileExists(model + L"\\joiner.int8.onnx") && fileExists(model + L"\\tokens.txt");
         add(L"实时字幕", ready ? L"模型就绪" : L"模型未就绪",
-            L"识别引擎=sherpa-onnx Parakeet 0.6B · 音频=WASAPI 回环/麦克风 · 模型目录=" + model,
-            ready ? L"已集成离线语音识别（sherpa-onnx Parakeet 0.6B）与 WASAPI 音频采集。"
+            L"识别引擎=sherpa-onnx Haas-ja-v1.0 INT8 · 音频=WASAPI 回环/麦克风 · 模型目录=" + model,
+            ready ? L"已集成离线语音识别（sherpa-onnx Haas-ja-v1.0 INT8）与 WASAPI 音频采集。"
                   : L"识别模型尚未下载完成；可在实时字幕页启动下载，其余功能不受影响。");
     }
 
@@ -3713,7 +3731,7 @@ float Settings::rowHeight(const Row& r, float innerW) {
     if (r.kind == KUpdateBar) return 46.f + 20.f;
     if (r.kind == KPageRow) return 44.f;
     if (r.kind == KHint) return 40.f;
-    if (r.kind == KModelRow) return 82.f;
+    if (r.kind == KModelRow || r.kind == KLhmRow) return 82.f;
     float titleH = 20.f;
     float cw = controlWidth(r);
     float tw = innerW - ROW_PADX * 2 - (cw > 0 ? cw + 16.f : 0.f);
@@ -3732,6 +3750,7 @@ float Settings::controlWidth(const Row& r) {
         case KToggle: return 44.f;
         case KToggleNum: return 44.f;
         case KModelRow: return 344.f;
+        case KLhmRow: return 344.f;
         case KAnkiStatus: return 336.f;
         case KSeg: return segWidth(r);
         case KField: return r.w > 0 ? r.w : 240.f;
@@ -3890,6 +3909,37 @@ void Settings::drawRow(const Row& r, float x, float y, float w, float& outH) {
             drawButton(chkX, cy - 15, chkW, 30, L"检测", false, cid);
             float stW = 344.f - (chkW + dlW + 16.f);
             gfx_.text(elide(txt, stW, 12.0f, 500), chkX - 8.f - stW, cy - 10, stW, 20.f, 12.0f, 500, col, 2, 1);
+            break;
+        }
+        case KLhmRow: {
+            LhmStatus ls = lhmGetStatus();
+            std::wstring txt;
+            Color col = pal_.text1;
+            const Color okC{0.18f, 0.72f, 0.40f, 1.f}, warnC{0.90f, 0.60f, 0.16f, 1.f};
+            if (ls.downloading) {
+                txt = L"正在下载组件…（约 6 MB）";
+                col = pal_.text2;
+            } else if (ls.installed) {
+                txt = L"已安装 · 点击启动后显示 CPU 温度";
+                col = okC;
+            } else {
+                txt = L"未安装（约 6 MB）";
+                col = warnC;
+            }
+            std::wstring lbl = ls.downloading ? L"下载中…" : (ls.installed ? L"启动" : L"下载组件");
+            float bw = gfx_.textWidth(lbl, 12.0f, 500) + 28.f;
+            float bx = xRight - bw;
+            if (ls.downloading) {
+                gfx_.fillRounded(bx, cy - 15, bw, 30, 8, pal_.segBg);
+                gfx_.strokeRounded(bx, cy - 15, bw, 30, 8, 1.0f, pal_.border);
+                gfx_.text(lbl, bx, cy - 15, bw, 30, 12.0f, 500, pal_.text3, 1, 1);
+            } else {
+                int aid = addAct(KBtns, ls.installed ? "lhm_start" : "lhm_dl", 0, 0, 0, 1);
+                drawButton(bx, cy - 15, bw, 30, lbl, true, aid);
+            }
+            float stW = 344.f - (bw + 8.f);
+            gfx_.text(elide(txt, stW, 12.0f, 500), bx - 8.f - stW, cy - 10, stW, 20.f, 12.0f, 500, col,
+                      2, 1);
             break;
         }
         case KAnkiStatus: {
@@ -5934,6 +5984,12 @@ void Settings::onClick(int id) {
             } else if (a->key == "model_dl") {
                 bool downloading = liveModelFn_ && liveModelFn_().downloading;
                 if (liveModelToggle_) liveModelToggle_(!downloading);
+                paint();
+            } else if (a->key == "lhm_dl") {
+                lhmStartDownload();
+                paint();
+            } else if (a->key == "lhm_start") {
+                lhmLaunch();
                 paint();
             } else if (a->key == "anki_test") {
                 testAnkiConnection();

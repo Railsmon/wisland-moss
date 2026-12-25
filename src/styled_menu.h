@@ -87,3 +87,6 @@ private:
 };
 
 inline StyledMenu& styledMenu() { return StyledMenu::instance(); }
+
+// 下拉菜单打开期间为 true：灵动岛毛玻璃采样应暂停，避免把位于岛体上方的菜单截进底图
+bool styledMenuCaptureBlocked();

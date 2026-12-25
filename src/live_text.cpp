@@ -26,6 +26,14 @@ const std::wstring ZH_NO_END =
 
 bool hasW(const std::wstring& set, wchar_t c) { return set.find(c) != std::wstring::npos; }
 bool isKana(wchar_t c) { return c >= 0x3040 && c <= 0x30ff; }
+// 可能仍接在同一个词/短语后面的字符：假名、汉字、ASCII 字母数字。
+// 例如「見た映画」「少ない人数」「会いたい人」不能在后接汉字时当成句末切开。
+bool isWordContinuation(wchar_t c) {
+    if (isKana(c)) return true;
+    if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF)) return true;
+    if (c >= 128) return false;
+    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9');
+}
 bool isAsciiWord(wchar_t c) {
     return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') ||
            c == L'_' || c == L'-' || c == L'\'' || c == 0x2019;
@@ -162,9 +170,11 @@ const std::vector<std::wstring> JA_DISCOURSE_BEFORE = {
     L"しかしながら", L"それから", L"それでも", L"それでは", L"それじゃ", L"それなら", L"それに",
     L"それで", L"そして", L"だから", L"ですから", L"しかし", L"ところが", L"ところで",
     L"次に", L"つぎに", L"最後に", L"さいごに", L"はじめに", L"初めに", L"まず", L"じゃあ",
-    L"では", L"あと", L"なお", L"ただ", L"つまり", L"要するに", L"たとえば", L"例えば",
+    // 注意：单独「でも / では / あと / ただ / なお」既可能作句首连接词，也常接在句中
+    // （「少ない人数でも」「ここでは」「あとで」「ただいま」），不能见到就切，否则会产生莫名其妙的断句。
+    L"つまり", L"要するに", L"たとえば", L"例えば",
     L"実は", L"本当は", L"一方", L"そのあと", L"その後", L"このあと", L"この後", L"すると",
-    L"だったら", L"ならば", L"でも"};
+    L"だったら", L"ならば"};
 
 const std::vector<std::wstring> JA_SENT_FINAL_SUFFIXES = {
     L"ませんか", L"ましたか", L"でしょうか", L"ましょう", L"でしょう", L"ですか", L"ますか",
@@ -315,6 +325,9 @@ std::vector<int> sentenceFinalCuts(const std::wstring& s, const std::wstring& la
     for (int i = 3; i < n - 1; ++i) {
         int cut = i + 1;
         wchar_t nxt = s[cut];
+        // 后面紧跟假名/汉字/字母数字时，仍可能是同一个词或修饰关系（如「終えていないのに」「確認したい」「見た映画」），
+        // 不能仅凭一个句尾词形就切开，否则会出现“昨日見た / 映画は…”这种从词中间断开的碎片。
+        if (isWordContinuation(nxt)) continue;
         if (hasW(NO_LINE_START, nxt) || hasW(SMALL_KANA, nxt) || hasW(ATTACH, nxt)) continue;
         for (const auto& suf : JA_SENT_FINAL_SUFFIXES) {
             int ln = (int)suf.size();
@@ -1109,7 +1122,30 @@ std::vector<SentenceFinal> SentenceSegmenter::commitByPause(double pauseMs, doub
 }
 
 void SentenceSegmenter::enforceLimits(std::vector<SentenceFinal>& commits, bool forced, double now) {
-    (void)forced;
+    // maxSentenceChars 是“切分位置”的软上限，不是到点强制提交的阈值。
+    // 只有 ASR 强制收尾、超时 maxWaitMs 或缓存超过 maxBufferChars 时才真正切句；
+    // 否则连续说话会在刚好 60 字时被硬切成半句。
+    if (forced && !pending_.empty()) {
+        std::wstring lang = detectLang(pending_);
+        std::vector<std::wstring> pieces;
+        std::wstring rest = pending_;
+        // 逐段按语义边界切出不超过上限的前缀，避免把长句拆成很多短碎片
+        while (cfg.maxSentenceChars > 0 && (int)rest.size() > cfg.maxSentenceChars) {
+            auto pr = splitPrefixSemantic(rest, lang, cfg.maxSentenceChars);
+            if (pr.first.empty() || pr.second.empty() || pr.second == rest) break;
+            pieces.push_back(pr.first);
+            rest = pr.second;
+        }
+        if (!rest.empty()) pieces.push_back(rest);
+        if (pieces.empty()) pieces = {pending_};
+        double t0 = hasT0_ ? pendingT0_ : 0, t1 = hasT1_ ? pendingT1_ : 0;
+        for (auto& piece : pieces) {
+            auto fin = makeFinal(piece, L"forced", t0, t1, now, lang);
+            if (!fin.sid.empty()) commits.push_back(fin);
+        }
+        clearPending();
+        return;
+    }
     while (!pending_.empty() && hasSince_ && (now - pendingSince_) * 1000.0 >= cfg.maxWaitMs) {
         std::wstring lang = detectLang(pending_);
         if ((int)pending_.size() <= cfg.maxSentenceChars) {
@@ -1142,34 +1178,6 @@ void SentenceSegmenter::enforceLimits(std::vector<SentenceFinal>& commits, bool 
         double t0 = hasT0_ ? pendingT0_ : 0, t1 = hasT1_ ? pendingT1_ : 0;
         auto fin = makeFinal(pr.first, L"buffer_limit", t0, t1, now, lang);
         if (!fin.sid.empty()) commits.push_back(fin);
-        pending_ = pr.second;
-        hasSince_ = hasUpdated_ = true;
-        pendingSince_ = pendingUpdated_ = now;
-    }
-    while ((int)pending_.size() >= cfg.maxSentenceChars) {
-        std::wstring lang = detectLang(pending_);
-        if ((int)pending_.size() == cfg.maxSentenceChars) {
-            auto pieces = semanticSplit(pending_, cfg.maxSentenceChars > 0 ? lang : L"",
-                                        cfg.maxSentenceChars);
-            if (pieces.empty()) pieces = {pending_};
-            double t0 = hasT0_ ? pendingT0_ : 0, t1 = hasT1_ ? pendingT1_ : 0;
-            for (auto& piece : pieces) {
-                auto fin = makeFinal(piece, L"max_len", t0, t1, now, lang);
-                if (!fin.sid.empty()) commits.push_back(fin);
-            }
-            clearPending();
-            break;
-        }
-        auto pr = splitPrefixSemantic(pending_, lang, cfg.maxSentenceChars);
-        if (pr.first.empty() || pr.second.empty()) {
-            int k = (std::max)(1, (int)pending_.size() / 2);
-            pr.first = trim(pending_.substr(0, k));
-            pr.second = trim(pending_.substr(k));
-        }
-        double t0 = hasT0_ ? pendingT0_ : 0, t1 = hasT1_ ? pendingT1_ : 0;
-        auto fin = makeFinal(pr.first, L"max_len", t0, t1, now, lang);
-        if (!fin.sid.empty()) commits.push_back(fin);
-        if (pr.second.empty()) { clearPending(); break; }
         pending_ = pr.second;
         hasSince_ = hasUpdated_ = true;
         pendingSince_ = pendingUpdated_ = now;

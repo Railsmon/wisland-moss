@@ -93,6 +93,19 @@ void liveDbg(const std::string& s) {
     CloseHandle(f);
 }
 
+const wchar_t* kHaasDir = L"haas-ja-v1.0-int8";
+const wchar_t* kLegacyDir = L"parakeet-ja-0.6b-int8";
+bool lHasHaas(const std::wstring& root) {
+    std::wstring d = root + L"\\" + kHaasDir;
+    return lFileExists(d + L"\\encoder.int8.onnx") && lFileExists(d + L"\\decoder.int8.onnx") &&
+           lFileExists(d + L"\\joiner.int8.onnx") && lFileExists(d + L"\\tokens.txt");
+}
+bool lHasLegacy(const std::wstring& root) {
+    std::wstring d = root + L"\\" + kLegacyDir;
+    return lFileExists(d + L"\\model.int8.onnx") && lFileExists(d + L"\\tokens.txt");
+}
+bool lHasAnyLiveModel(const std::wstring& root) { return lHasHaas(root) || lHasLegacy(root); }
+
 // 模型目录解析：绝对路径原样用；相对路径依次找 exe 目录与 %LOCALAPPDATA%\Programs\Wisland
 std::wstring lModelsRoot(const Config* cfg) {
     if (const wchar_t* env = _wgetenv(L"WISLAND_MODELS_DIR")) {
@@ -108,15 +121,15 @@ std::wstring lModelsRoot(const Config* cfg) {
     }
     std::wstring exe = lExeDir();
     std::wstring p1 = exe + w;
-    if (lFileExists(p1 + L"\\parakeet-ja-0.6b-int8\\model.int8.onnx")) return p1;
+    if (lHasAnyLiveModel(p1)) return p1;
     wchar_t lad[MAX_PATH]{};
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
     if (n > 0) {
         std::wstring base(lad, n);
         std::wstring p2 = base + L"\\Programs\\Wisland\\" + w;
-        if (lFileExists(p2 + L"\\parakeet-ja-0.6b-int8\\model.int8.onnx")) return p2;
+        if (lHasAnyLiveModel(p2)) return p2;
         std::wstring p3 = base + L"\\Programs\\Wisland\\models";
-        if (lFileExists(p3 + L"\\parakeet-ja-0.6b-int8\\model.int8.onnx")) return p3;
+        if (lHasAnyLiveModel(p3)) return p3;
     }
     return p1;
 }
@@ -255,6 +268,17 @@ std::wstring deviceFriendlyName(IMMDevice* d) {
     return name;
 }
 
+std::wstring deviceEndpointId(IMMDevice* d) {
+    if (!d) return L"";
+    LPWSTR id = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(d->GetId(&id)) && id) {
+        out = id;
+        CoTaskMemFree(id);
+    }
+    return out;
+}
+
 std::wstring defaultAudioDeviceName(bool loopback) {
     ComScope com;
     DeviceEnum de;
@@ -264,6 +288,17 @@ std::wstring defaultAudioDeviceName(bool loopback) {
     std::wstring n = deviceFriendlyName(d);
     d->Release();
     return n;
+}
+
+std::wstring defaultAudioDeviceId(bool loopback) {
+    ComScope com;
+    DeviceEnum de;
+    if (!de.en) return L"";
+    IMMDevice* d = nullptr;
+    if (FAILED(de.en->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &d)) || !d) return L"";
+    std::wstring id = deviceEndpointId(d);
+    d->Release();
+    return id;
 }
 
 std::vector<LiveAudioDevice> enumAudioDevices(bool loopback) {
@@ -304,6 +339,7 @@ struct AudioCapture {
     double ratio = 3.0;
     std::vector<float> pending;
     std::wstring devName;
+    std::wstring devId;
 
     ~AudioCapture() { close(); }
     void close() {
@@ -312,6 +348,8 @@ struct AudioCapture {
         if (client) { client->Release(); client = nullptr; }
         if (dev) { dev->Release(); dev = nullptr; }
         if (fmt) { CoTaskMemFree(fmt); fmt = nullptr; }
+        devName.clear();
+        devId.clear();
     }
 
     bool open(bool loopback, const std::wstring& wantedName, std::wstring& err) {
@@ -327,7 +365,7 @@ struct AudioCapture {
                 for (UINT i = 0; i < n && !dev; ++i) {
                     IMMDevice* d = nullptr;
                     if (FAILED(col->Item(i, &d)) || !d) continue;
-                    if (deviceFriendlyName(d) == wantedName) dev = d;
+                    if (deviceFriendlyName(d) == wantedName || deviceEndpointId(d) == wantedName) dev = d;
                     else d->Release();
                 }
                 col->Release();
@@ -342,6 +380,7 @@ struct AudioCapture {
             }
         }
         devName = deviceFriendlyName(dev);
+        devId = deviceEndpointId(dev);
         hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client);
         if (FAILED(hr) || !client) { err = L"无法打开音频设备"; return false; }
         hr = client->GetMixFormat(&fmt);
@@ -382,10 +421,13 @@ struct AudioCapture {
             pending.push_back((float)(monoBuf[i] * (1.0 - f) + monoBuf[i + 1] * f));
             resPos += ratio;
         }
-        size_t consumed = (size_t)resPos;
+        // 低采样率（如 44.1k）时最后一次插值后 resPos 可能越过缓冲区末尾，
+        // 必须按实际长度截断，否则 begin()+consumed 越界会导致堆损坏崩溃。
+        size_t consumed = (std::min)((size_t)resPos, monoBuf.size());
         if (consumed > 0) {
             monoBuf.erase(monoBuf.begin(), monoBuf.begin() + (std::ptrdiff_t)consumed);
             resPos -= (double)consumed;
+            if (resPos < 0) resPos = 0;
         }
     }
     bool readBlock(int blockSamples, std::vector<float>& out, const std::atomic<bool>& stop) {
@@ -872,6 +914,10 @@ struct LiveService::Impl {
 LiveService::LiveService() : impl_(new Impl) {}
 LiveService::~LiveService() { shutdown(); }
 
+static std::string liveDeviceKey(const std::string& source) {
+    return source == "mic" ? "live.audio.mic_device" : "live.audio.device";
+}
+
 void LiveService::loadSettings() {
     js::Value root = cfg_ ? cfg_->snapshot() : js::Value();
     auto num = [&](const char* path, double def) { return root.numOr(path, def); };
@@ -881,7 +927,13 @@ void LiveService::loadSettings() {
     I.modelsRoot = lModelsRoot(cfg_);
     I.source = str("live.audio.source", "loopback");
     if (I.source != "loopback" && I.source != "mic") I.source = "loopback";
-    I.deviceName = lUtf8toW(str("live.audio.device", ""));
+    I.deviceName = lUtf8toW(str(liveDeviceKey(I.source).c_str(), ""));
+    // 系统声音优先跟随当前默认输出（本地软件音频）；旧配置里恰好保存的是默认设备时改为跟随
+    if (I.source == "loopback" && !I.deviceName.empty()) {
+        std::wstring defName = defaultAudioDeviceName(true);
+        std::wstring defId = defaultAudioDeviceId(true);
+        if (I.deviceName == defName || I.deviceName == defId) I.deviceName.clear();
+    }
     I.blockMs = (int)std::lround(num("live.audio.block_ms", 80));
     if (I.blockMs < 20) I.blockMs = 20;
     if (I.blockMs > 1000) I.blockMs = 1000;
@@ -1097,13 +1149,18 @@ std::wstring LiveService::defaultDeviceName(const std::string& source) {
 
 bool LiveService::modelsAvailable(std::wstring* detail) {
     std::wstring root = lModelsRoot(nullptr);
-    std::wstring model = root + L"\\parakeet-ja-0.6b-int8\\model.int8.onnx";
-    std::wstring tokens = root + L"\\parakeet-ja-0.6b-int8\\tokens.txt";
+    std::wstring dir = root + L"\\" + kHaasDir;
     std::wstring vad = root + L"\\silero_vad.onnx";
-    bool ok = lFileExists(model) && lFileExists(tokens) && lFileExists(vad);
+    bool enc = lFileExists(dir + L"\\encoder.int8.onnx");
+    bool dec = lFileExists(dir + L"\\decoder.int8.onnx");
+    bool joi = lFileExists(dir + L"\\joiner.int8.onnx");
+    bool tok = lFileExists(dir + L"\\tokens.txt");
+    bool ok = enc && dec && joi && tok && lFileExists(vad);
     if (detail) {
-        if (!lFileExists(model)) *detail = L"缺少模型文件 model.int8.onnx";
-        else if (!lFileExists(tokens)) *detail = L"缺少模型文件 tokens.txt";
+        if (!enc) *detail = L"缺少模型文件 encoder.int8.onnx";
+        else if (!dec) *detail = L"缺少模型文件 decoder.int8.onnx";
+        else if (!joi) *detail = L"缺少模型文件 joiner.int8.onnx";
+        else if (!tok) *detail = L"缺少模型文件 tokens.txt";
         else if (!lFileExists(vad)) *detail = L"缺少模型文件 silero_vad.onnx";
         else *detail = L"就绪";
     }
@@ -1115,13 +1172,15 @@ LiveModelInfo LiveService::modelInfo() const {
         const wchar_t* rel;
         long long size;
     };
-    static const MF kFiles[3] = {
+    static const MF kFiles[5] = {
         {L"silero_vad.onnx", 644000},
-        {L"parakeet-ja-0.6b-int8\\tokens.txt", 29000},
-        {L"parakeet-ja-0.6b-int8\\model.int8.onnx", 655542604},
+        {L"haas-ja-v1.0-int8\\tokens.txt", 28704},
+        {L"haas-ja-v1.0-int8\\decoder.int8.onnx", 3999407},
+        {L"haas-ja-v1.0-int8\\joiner.int8.onnx", 3057993},
+        {L"haas-ja-v1.0-int8\\encoder.int8.onnx", 652283116},
     };
     LiveModelInfo out;
-    out.totalMb = 656;
+    out.totalMb = 660;
     std::wstring root = lModelsRoot(cfg_);
     for (const auto& f : kFiles) {
         WIN32_FILE_ATTRIBUTE_DATA ad{};
@@ -1153,15 +1212,18 @@ void LiveService::preflight(LiveUiState& st) {
     if (devs.empty()) {
         st.audioCheck = src == "loopback" ? L"未找到系统声音设备" : L"未找到麦克风";
     } else {
-        std::string cur = root.strOr("live.audio.device", "");
+        std::string cur = root.strOr(liveDeviceKey(src).c_str(), "");
         std::wstring nm;
+        bool followDefault = cur.empty();
         if (!cur.empty()) {
             for (const auto& d : devs)
                 if (d.name == lUtf8toW(cur) || d.id == cur) nm = d.name;
+            if (nm.empty()) followDefault = true;  // 保存的设备已不存在，回退到当前系统默认
         }
         if (nm.empty()) nm = defaultAudioDeviceName(src != "mic");
         if (nm.empty() && !devs.empty()) nm = devs[0].name;
-        st.audioCheck = L"就绪（" + nm + L"）";
+        std::wstring prefix = followDefault ? (src == "loopback" ? L"跟随系统输出 · " : L"跟随系统输入 · ") : L"";
+        st.audioCheck = L"就绪（" + prefix + nm + L"）";
     }
     std::wstring detail;
     bool ok = modelsAvailable(&detail);
@@ -1204,15 +1266,28 @@ void LiveService::start() {
     if (worker_.joinable()) worker_.join();
     if (transThread_.joinable()) transThread_.join();
     auto devs = enumAudioDevices(impl_->source != "mic");
+    std::wstring audioName;
+    bool followDefault = impl_->deviceName.empty();
+    if (!followDefault) {
+        for (const auto& d : devs) {
+            if (d.name == impl_->deviceName || lUtf8toW(d.id) == impl_->deviceName) {
+                audioName = d.name;
+                break;
+            }
+        }
+        if (audioName.empty()) followDefault = true;
+    }
+    if (audioName.empty()) {
+        audioName = defaultAudioDeviceName(impl_->source != "mic");
+        if (audioName.empty() && !devs.empty()) audioName = devs[0].name;
+    }
+    std::wstring audioPrefix = followDefault ? (impl_->source == "loopback" ? L"跟随系统输出 · " : L"跟随系统输入 · ") : L"";
     {
         std::lock_guard<std::mutex> lk(uiMx_);
         ui_.error.clear();
         ui_.status = L"正在加载日语识别模型…";
         ui_.audioCheck = devs.empty() ? (impl_->source == "mic" ? L"未找到麦克风" : L"未找到系统声音设备")
-                                      : (L"就绪（" + ([&]() {
-                                            std::wstring dn = defaultAudioDeviceName(impl_->source != "mic");
-                                            return dn.empty() ? devs[0].name : dn;
-                                        })() + L"）");
+                                      : (L"就绪（" + audioPrefix + audioName + L"）");
         ui_.modelCheck = L"加载中…";
         ui_.transCheck = key_.empty() ? L"未配置 API Key" : L"就绪";
         ui_.partial.clear();
@@ -1293,15 +1368,19 @@ void LiveService::startDownload() {
         const char* name;
         long long approx;
     };
-    static const DlF kFiles[3] = {
+    static const DlF kFiles[5] = {
         {L"silero_vad.onnx", "R4kSo1997/sherpa-onnx-silero-vad-v5", "silero_vad.onnx", 644000},
-        {L"parakeet-ja-0.6b-int8\\tokens.txt",
-         "csukuangfj/sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8", "tokens.txt", 29000},
-        {L"parakeet-ja-0.6b-int8\\model.int8.onnx",
-         "csukuangfj/sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8", "model.int8.onnx", 655542604},
+        {L"haas-ja-v1.0-int8\\tokens.txt", "csukuangfj/sherpa-onnx-nemo-haas-ja-v1.0-int8",
+         "tokens.txt", 28704},
+        {L"haas-ja-v1.0-int8\\decoder.int8.onnx", "csukuangfj/sherpa-onnx-nemo-haas-ja-v1.0-int8",
+         "decoder.int8.onnx", 3999407},
+        {L"haas-ja-v1.0-int8\\joiner.int8.onnx", "csukuangfj/sherpa-onnx-nemo-haas-ja-v1.0-int8",
+         "joiner.int8.onnx", 3057993},
+        {L"haas-ja-v1.0-int8\\encoder.int8.onnx", "csukuangfj/sherpa-onnx-nemo-haas-ja-v1.0-int8",
+         "encoder.int8.onnx", 652283116},
     };
     std::vector<int> todo;
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < (int)(sizeof(kFiles) / sizeof(kFiles[0])); ++i)
         if (!lFileExists(root + L"\\" + kFiles[i].rel)) todo.push_back(i);
     if (todo.empty()) return;
     long long total = 0;
@@ -1569,8 +1648,11 @@ void LiveService::runWorker() {
         return;
     }
     I.vadPath = I.modelsRoot + L"\\silero_vad.onnx";
-    I.modelPath = I.modelsRoot + L"\\parakeet-ja-0.6b-int8\\model.int8.onnx";
-    I.tokensPath = I.modelsRoot + L"\\parakeet-ja-0.6b-int8\\tokens.txt";
+    bool useHaas = lHasHaas(I.modelsRoot);
+    std::wstring haasDir = I.modelsRoot + L"\\" + kHaasDir;
+    std::wstring legacyDir = I.modelsRoot + L"\\" + kLegacyDir;
+    I.modelPath = useHaas ? (haasDir + L"\\encoder.int8.onnx") : (legacyDir + L"\\model.int8.onnx");
+    I.tokensPath = useHaas ? (haasDir + L"\\tokens.txt") : (legacyDir + L"\\tokens.txt");
     if (!lFileExists(I.vadPath) || !lFileExists(I.modelPath) || !lFileExists(I.tokensPath)) {
         setDiag(L"", L"缺少", transOn_ ? L"" : L"未配置 API Key", L"队列空闲");
         setError(L"缺少实时字幕模型文件：" + I.modelsRoot);
@@ -1580,6 +1662,10 @@ void LiveService::runWorker() {
         return;
     }
     std::string vadU = lWtoUtf8(I.vadPath), modelU = lWtoUtf8(I.modelPath), tokU = lWtoUtf8(I.tokensPath);
+    std::wstring encPath = haasDir + L"\\encoder.int8.onnx";
+    std::wstring decPath = haasDir + L"\\decoder.int8.onnx";
+    std::wstring joiPath = haasDir + L"\\joiner.int8.onnx";
+    std::string encU = lWtoUtf8(encPath), decU = lWtoUtf8(decPath), joiU = lWtoUtf8(joiPath);
     SherpaOnnxVadModelConfig vc{};
     vc.silero_vad.model = vadU.c_str();
     vc.silero_vad.threshold = I.vadThreshold;
@@ -1604,7 +1690,14 @@ void LiveService::runWorker() {
     SherpaOnnxOfflineRecognizerConfig rc{};
     rc.feat_config.sample_rate = 16000;
     rc.feat_config.feature_dim = 80;
-    rc.model_config.nemo_ctc.model = modelU.c_str();
+    if (useHaas) {
+        rc.model_config.transducer.encoder = encU.c_str();
+        rc.model_config.transducer.decoder = decU.c_str();
+        rc.model_config.transducer.joiner = joiU.c_str();
+        rc.model_config.model_type = "nemo_transducer";
+    } else {
+        rc.model_config.nemo_ctc.model = modelU.c_str();
+    }
     rc.model_config.tokens = tokU.c_str();
     rc.model_config.num_threads = I.finalThreads;
     rc.model_config.debug = 0;
@@ -1697,7 +1790,25 @@ void LiveService::runWorker() {
 
     std::thread capTh([&] {
         std::vector<float> b;
+        ULONGLONG nextFollowCheck = GetTickCount64() + 2500;
         while (!stop_.load()) {
+            // 系统音频跟随当前默认输出设备：在控制中心/系统里切换耳机、显示器后自动重开采集
+            if (loopback && I.deviceName.empty() && GetTickCount64() >= nextFollowCheck) {
+                nextFollowCheck = GetTickCount64() + 2500;
+                std::wstring defId = defaultAudioDeviceId(true);
+                if (!defId.empty() && defId != cap.devId) {
+                    std::wstring reopenErr;
+                    cap.close();
+                    if (cap.open(true, L"", reopenErr)) {
+                        setDiag(L"就绪（跟随系统输出 · " + cap.devName + L"）", L"就绪",
+                                transOn_ ? (transLive_ ? L"就绪（实时）" : L"就绪") : L"未配置 API Key",
+                                L"队列空闲");
+                    } else {
+                        Sleep(200);
+                        continue;
+                    }
+                }
+            }
             if (!cap.readBlock(blockSamples, b, stop_)) break;
             {
                 std::lock_guard<std::mutex> lk(capMx);

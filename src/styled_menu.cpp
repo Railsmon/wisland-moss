@@ -5,9 +5,12 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace {
+
+std::atomic<bool> g_menuCaptureBlocked{false};
 
 const wchar_t* kMenuClass = L"WislandStyledMenu";
 constexpr float kPad = 6.0f;
@@ -77,6 +80,10 @@ void menuColors(Color& bg, Color& fg, Color& sel, Color& dis) {
 }
 
 }  // namespace
+
+bool styledMenuCaptureBlocked() {
+    return g_menuCaptureBlocked.load(std::memory_order_relaxed);
+}
 
 StyledMenu& StyledMenu::instance() {
     static StyledMenu* s = new StyledMenu();
@@ -281,6 +288,7 @@ bool StyledMenu::open(HWND owner, std::vector<StyledMenuItem> items, int screenX
     if (by < work_.top + 4) by = work_.top + 4;
     bodyScreenX_ = bx;
     bodyScreenY_ = by;
+    g_menuCaptureBlocked.store(true, std::memory_order_relaxed);
     layoutWindow();
     render();
     SetCapture(hwnd_);
@@ -365,6 +373,7 @@ void StyledMenu::render() {
 
 void StyledMenu::close() {
     if (!hwnd_) return;
+    g_menuCaptureBlocked.store(false, std::memory_order_relaxed);
     if (!IsWindowVisible(hwnd_)) {
         if (GetCapture() == hwnd_) ReleaseCapture();
         return;
@@ -533,6 +542,7 @@ LRESULT StyledMenu::handle(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ACTIVATEAPP:
             return 0;
         case WM_DESTROY:
+            g_menuCaptureBlocked.store(false, std::memory_order_relaxed);
             hwnd_ = nullptr;
             return 0;
     }

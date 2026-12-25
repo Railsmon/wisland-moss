@@ -93,6 +93,7 @@ private:
         KToggle,
         KToggleNum,  // 数值开关（>0 / <=阈值 / >=阈值 视为开，切换写入 onVal/offVal）
         KModelRow,    // 日语识别模型：状态文字 + 检测 + 下载/取消
+        KLhmRow,      // CPU 温度组件 LibreHardwareMonitor：状态 + 下载/启动
         KAnkiStatus,  // Anki 连接与推送：数量状态 + 测试连接 + 推送未同步
         KSeg,
         KField,

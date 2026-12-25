@@ -1680,24 +1680,17 @@ void Island::notifyTick() {
         bool copy = cfg_ ? cfg_->root.boolOr("mail.auto_copy_code", true) : true;
         std::wstring sub;
         if (copy) {
-            if (hwnd_ && OpenClipboard(hwnd_)) {
-                EmptyClipboard();
-                size_t bytes = (ve.code.size() + 1) * sizeof(wchar_t);
-                HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
-                if (h) {
-                    void* ptr = GlobalLock(h);
-                    if (ptr) memcpy(ptr, ve.code.c_str(), bytes);
-                    GlobalUnlock(h);
-                    if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
-                }
-                CloseClipboard();
-            }
-            sub = L"已复制到剪贴板，直接粘贴";
+            if (copyClipboardText(ve.code))
+                sub = L"已复制到剪贴板，直接粘贴";
+            else
+                sub = L"复制失败，点击重试";
         } else {
-            sub = ve.subject.empty() ? L"验证码" : ve.subject;
+            sub = L"点击复制到剪贴板";
         }
         Color c = rgba(notifyTint(L"mail"), 1.0f);
-        showActivity(6, L"验证码 " + ve.code, sub, 6.0, 0.0f, false, &c, L"\uE715", true);
+        std::wstring title = L"验证码 " + ve.code;
+        showActivity(6, title, sub, 6.0, 0.0f, false, &c, L"\uE715", true);
+        if (act_.active && act_.title == title) act_.copyCode = ve.code;
     }
 }
 
@@ -3708,7 +3701,8 @@ void Island::relayout() {
                                bgDstX_ != dx0 || bgDstY_ != dy0 || bgDstW_ != dxw || bgDstH_ != dyh);
         // 对齐原版 island.glass_dynamic：关闭时只在展开/切页/换形状等尺寸或位置变化时采一帧，
         // 不随 blur_fps 周期刷新，省掉后台持续截屏与模糊开销
-        if (blur_.empty() || movedOrResized || (glassDyn && now - lastCapture_ >= capGap)) {
+        if ((blur_.empty() || movedOrResized || (glassDyn && now - lastCapture_ >= capGap)) &&
+            !styledMenuCaptureBlocked()) {
             requestBackdrop(bpx, bpy, bpw, bph, dx0, dy0, dxw, dyh);
             lastCapture_ = now;
             blurX_ = bpx;
@@ -4926,6 +4920,7 @@ struct BackdropOut {
 // 后台线程专用：把身后屏幕区域缩成 1/5 小图 → 盒式模糊 → 饱和度回补（对齐 glass.py 后台采样线程）
 bool grabBackdropTiny(HWND hwnd, bool excludeSet, int px, int py, int pw, int ph, BackdropOut& out) {
     if (pw <= 0 || ph <= 0) return false;
+    if (styledMenuCaptureBlocked()) return false;
     int tw = (std::max)(2, pw / 5), th = (std::max)(2, ph / 5);
     static HBITMAP capBmp = nullptr;
     static void* capBits = nullptr;
@@ -4953,6 +4948,10 @@ bool grabBackdropTiny(HWND hwnd, bool excludeSet, int px, int py, int pw, int ph
     // 自拍排除：等待 DWM 生效只在后台线程，主线程动画/渲染不再被 30ms 阻塞
     bool tmpEx = !excludeSet && hwnd;
     if (tmpEx) { SetWindowDisplayAffinity(hwnd, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */); Sleep(30); }
+    if (styledMenuCaptureBlocked()) {
+        if (tmpEx) SetWindowDisplayAffinity(hwnd, 0 /* WDA_NONE */);
+        return false;
+    }
     HDC screen = GetDC(nullptr);
     SetStretchBltMode(capDc, HALFTONE);
     SetBrushOrgEx(capDc, 0, 0, nullptr);
@@ -5315,6 +5314,7 @@ void Island::showActivity(int kind, const std::wstring& title, const std::wstrin
     if (color) { act_.hasColor = true; act_.color = *color; }
     else act_.hasColor = false;
     act_.wasNotice = notice;
+    act_.copyCode.clear();
     geomDirty_ = true;
     if (!expanded_) compactA_.to(1.0f, 200, 1.0f);
 }
@@ -8740,7 +8740,7 @@ void Island::drawMsg(float alpha) {
             gfx_.fillEllipse(listX + 10.0f, y + 15.0f, 4.0f, 4.0f, rgba(notifyTint(r.kind), alpha));
             gfx_.text(r.name, listX + 24.0f, y, 76.0f, 30.0f, 12.5f, 500, t1, 0, 1);
             std::wstring desc = r.kind == L"mail"
-                                    ? L"新邮件"
+                                    ? (!r.code.empty() ? L"验证码 " + r.code + L" · 点击复制" : L"新邮件")
                                     : (!r.sender.empty() ? r.sender + L" 发来消息" : L"新消息");
             float dw = listW - 170.0f;
             desc = actEllipsis(gfx_, desc, dw, 12.5f, 400);
@@ -10295,22 +10295,30 @@ void Island::drawTransLive(const TransLayout& L, float alpha) {
         bool hov = liveHover_ == 5;
         gfx_.fillRounded(L.lvDevX, L.lvDevY, L.lvDevW, L.lvDevH, L.lvDevH / 2.0f,
                          hov ? theme().hover_c(alpha) : theme().card(alpha));
-        std::wstring name = L"默认设备";
-        std::wstring cur = utf8toW(liveCfgStr("live.audio.device", ""));
-        bool matched = false;
-        if (!liveDevs_.empty()) {
+        std::wstring name;
+        std::string devSrc = liveCfgStr("live.audio.source", "loopback");
+        if (devSrc != "mic") devSrc = "loopback";
+        const char* devKey = devSrc == "mic" ? "live.audio.mic_device" : "live.audio.device";
+        std::wstring cur = utf8toW(liveCfgStr(devKey, ""));
+        if (!cur.empty()) {
             for (const auto& d : liveDevs_) {
-                if (d.name == cur || d.id == wToUtf8(cur)) { name = d.name; matched = true; break; }
+                if (d.name == cur || d.id == wToUtf8(cur)) { name = d.name; break; }
             }
         }
-        if (!matched) {
+        if (name.empty()) {
+            // 跟随当前系统默认输出（本地软件音频）/ 默认输入
             size_t p = liveSt_.audioCheck.find(L"就绪（");
             size_t e = liveSt_.audioCheck.rfind(L"）");
             if (p != std::wstring::npos && e != std::wstring::npos && e > p + 3) {
-                name = liveSt_.audioCheck.substr(p + 3, e - (p + 3));
-            } else if (!liveDevs_.empty()) {
-                name = liveDevs_[0].name;
+                std::wstring inner = liveSt_.audioCheck.substr(p + 3, e - (p + 3));
+                const std::wstring pfOut = L"跟随系统输出 · ", pfIn = L"跟随系统输入 · ";
+                if (inner.rfind(pfOut, 0) == 0) inner = inner.substr(pfOut.size());
+                else if (inner.rfind(pfIn, 0) == 0) inner = inner.substr(pfIn.size());
+                if (!inner.empty()) {
+                    name = (devSrc == "mic" ? L"跟随系统输入 · " : L"跟随系统输出 · ") + inner;
+                }
             }
+            if (name.empty()) name = devSrc == "mic" ? L"跟随系统输入" : L"跟随系统输出";
         }
         float tw = L.lvDevW - 34.0f;
         std::wstring shown = name;
@@ -10655,7 +10663,9 @@ void Island::drawPerf(float alpha) {
         else wcscpy_s(vb, L"--");
         cpuChipsV.push_back({L"温度", vb, tempCol(s.cpuTemp, s.cpuTempOk)});
     }
-    std::wstring hint1 = (fCpuT && !s.cpuTempOk) ? L"CPU 温度需 LibreHardwareMonitor（免费开源）运行后才显示" : L"";
+    std::wstring hint1 = (fCpuT && !s.cpuTempOk)
+                             ? L"CPU 温度可在 设置 → 性能 中下载并启动 LibreHardwareMonitor 后显示"
+                             : L"";
     drawDevice(y, hCpu, L"CPU", true, s.cpu, sub1, hc, cInfo, cpuChipsV, hint1);
     y += hCpu + gap;
 
@@ -13331,6 +13341,23 @@ void Island::clipCapture() {
     }
 }
 
+bool Island::copyClipboardText(const std::wstring& text) {
+    if (!hwnd_ || text.empty() || !OpenClipboard(hwnd_)) return false;
+    bool ok = false;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (h) {
+        void* ptr = GlobalLock(h);
+        if (ptr) memcpy(ptr, text.c_str(), bytes);
+        GlobalUnlock(h);
+        if (SetClipboardData(CF_UNICODETEXT, h)) ok = true;
+        else GlobalFree(h);
+    }
+    CloseClipboard();
+    return ok;
+}
+
 void Island::clipCopyItem(int idx) {
     if (idx < 0 || idx >= (int)clips_.size()) return;
     ClipItem it = clips_[idx];
@@ -13737,6 +13764,18 @@ std::string Island::liveCfgStr(const char* key, const char* def) const {
 
 void Island::livePreflight() {
     livePreflightDone_ = true;
+    if (cfg_) {
+        std::string src = liveCfgStr("live.audio.source", "loopback");
+        if (src != "mic") src = "loopback";
+        if (src == "loopback") {
+            std::string cur = liveCfgStr("live.audio.device", "");
+            std::wstring defName = LiveService::defaultDeviceName("loopback");
+            if (!cur.empty() && !defName.empty() && utf8toW(cur) == defName) {
+                cfg_->root.set("live.audio.device", js::Value::string(""));
+                cfg_->save();
+            }
+        }
+    }
     liveSt_.running = live_.running();
     live_.preflight(liveSt_);
     liveDevsSrc_ = liveCfgStr("live.audio.source", "loopback");
@@ -13785,10 +13824,49 @@ void Island::liveToggleSource(const std::string& src) {
     if (page_ == PAGE_TRANS && transMode_ == 1) paint();
 }
 
-void Island::liveSetDevice(const std::wstring& name) {
+void Island::liveDeviceMenu(float anchorX, float anchorY) {
     if (!cfg_) return;
-    std::string u8 = wToUtf8(name);
-    cfg_->root.set("live.audio.device", js::Value::string(u8));
+    std::string src = liveCfgStr("live.audio.source", "loopback");
+    if (src != "mic") src = "loopback";
+    if (liveDevsSrc_ != src || liveDevs_.empty()) {
+        liveDevsSrc_ = src;
+        liveDevs_ = LiveService::listDevices(src);
+    }
+    const char* key = src == "mic" ? "live.audio.mic_device" : "live.audio.device";
+    std::wstring cur = utf8toW(liveCfgStr(key, ""));
+    std::vector<StyledMenuItem> items;
+    StyledMenuItem autoIt;
+    std::wstring def = LiveService::defaultDeviceName(src);
+    autoIt.text = std::wstring(cur.empty() ? L"✓ " : L"   ") +
+                  (src == "mic" ? L"跟随系统输入" : L"跟随系统输出") +
+                  (def.empty() ? L"" : L"（" + def + L"）");
+    autoIt.action = [this]() { liveSetDevice(std::wstring()); };
+    items.push_back(std::move(autoIt));
+    for (const auto& d : liveDevs_) {
+        bool sel = !cur.empty() && (d.name == cur || d.id == wToUtf8(cur));
+        StyledMenuItem it;
+        it.text = (sel ? L"✓ " : L"   ") + d.name;
+        std::wstring id = utf8toW(d.id);
+        it.action = [this, id]() { liveSetDevice(id); };
+        items.push_back(std::move(it));
+    }
+    if (liveDevs_.empty()) {
+        StyledMenuItem none;
+        none.text = L"   未检测到可用音频设备";
+        none.disabled = true;
+        items.push_back(std::move(none));
+    }
+    int sx = (int)std::lround(posX_ + anchorX * dpi_);
+    int sy = (int)std::lround(posY_ + anchorY * dpi_);
+    styledMenu().open(hwnd_, std::move(items), sx, sy);
+}
+
+void Island::liveSetDevice(const std::wstring& devIdOrName) {
+    if (!cfg_) return;
+    std::string src = liveCfgStr("live.audio.source", "loopback");
+    if (src != "mic") src = "loopback";
+    const char* key = src == "mic" ? "live.audio.mic_device" : "live.audio.device";
+    cfg_->root.set(key, js::Value::string(wToUtf8(devIdOrName)));
     cfg_->save();
     bool was = live_.running();
     if (was) live_.stop();
@@ -13801,19 +13879,22 @@ void Island::liveSetDevice(const std::wstring& name) {
 void Island::liveCycleDevice() {
     std::string src = liveCfgStr("live.audio.source", "loopback");
     if (src != "mic") src = "loopback";
+    const char* key = src == "mic" ? "live.audio.mic_device" : "live.audio.device";
     if (liveDevsSrc_ != src || liveDevs_.empty()) {
         liveDevsSrc_ = src;
         liveDevs_ = LiveService::listDevices(src);
     }
     if (liveDevs_.empty()) return;
-    std::wstring cur = utf8toW(liveCfgStr("live.audio.device", ""));
-    if (cur.empty()) cur = LiveService::defaultDeviceName(src);
-    int idx = 0;
-    for (int i = 0; i < (int)liveDevs_.size(); ++i) {
-        if (liveDevs_[i].name == cur || liveDevs_[i].id == wToUtf8(cur)) { idx = i; break; }
+    std::wstring cur = utf8toW(liveCfgStr(key, ""));
+    int idx = -1;
+    if (!cur.empty()) {
+        for (int i = 0; i < (int)liveDevs_.size(); ++i) {
+            if (liveDevs_[i].name == cur || liveDevs_[i].id == wToUtf8(cur)) { idx = i; break; }
+        }
     }
-    idx = (idx + 1) % (int)liveDevs_.size();
-    liveSetDevice(liveDevs_[idx].name);
+    // 顺序：跟随系统默认（本地软件音频/默认输入） → 各具体设备 → 回到跟随系统默认
+    int next = (idx + 1 < (int)liveDevs_.size()) ? idx + 1 : -1;
+    liveSetDevice(next < 0 ? std::wstring() : utf8toW(liveDevs_[next].id));
 }
 
 std::wstring Island::liveSubJp() const { return liveSt_.subJp; }
@@ -15406,6 +15487,19 @@ LRESULT Island::handle(UINT msg, WPARAM wp, LPARAM lp) {
                     mediaCommand(1);
                     return 0;
                 }
+                // 验证码活动提示：收起态单击直接手动复制（自动复制关闭时作为主操作入口）
+                if (act_.active && act_.kind == 6 && !act_.copyCode.empty() &&
+                    GetTickCount64() < act_.until) {
+                    std::wstring code = act_.copyCode;
+                    bool ok = copyClipboardText(code);
+                    capClickPending_ = false;
+                    Color c = rgba(notifyTint(L"mail"), 1.0f);
+                    showActivity(6, L"验证码 " + code, ok ? L"已复制到剪贴板，直接粘贴" : L"复制失败，点击重试",
+                                 4.0, 0.0f, false, &c, L"\uE715", false);
+                    act_.copyCode = code;
+                    paint();
+                    return 0;
+                }
                 ULONGLONG nowMs = GetTickCount64();
                 UINT dbl = GetDoubleClickTime();
                 if (capClickPending_ && nowMs - lastCapUpMs_ <= dbl) {
@@ -15500,6 +15594,19 @@ LRESULT Island::handle(UINT msg, WPARAM wp, LPARAM lp) {
                     // 对齐原版 MessagesPage._read_all：全部已读（计数清零，历史保留）
                     msgClearAll();
                     return 0;
+                }
+                if (lx >= lX && lx <= lX + lW && ly >= lY && ly <= lY + lH) {
+                    const auto hist = notify_.history();
+                    int idx = (int)((ly - lY + msgScroll_) / 30.0f);
+                    if (idx >= 0 && idx < (int)hist.size() && !hist[idx].code.empty()) {
+                        const std::wstring& code = hist[idx].code;
+                        if (copyClipboardText(code)) {
+                            Color c = rgba(notifyTint(L"mail"), 1.0f);
+                            showActivity(6, L"验证码 " + code, L"已复制到剪贴板，直接粘贴", 3.0, 0.0f, false,
+                                         &c, L"\uE715", true);
+                        }
+                        return 0;
+                    }
                 }
                 return 0;
             }
@@ -16179,8 +16286,7 @@ LRESULT Island::handle(UINT msg, WPARAM wp, LPARAM lp) {
                         return 0;
                     }
                     if (in(L.lvDevX, L.lvDevY, L.lvDevW, L.lvDevH)) {
-                        liveCycleDevice();
-                        paint();
+                        liveDeviceMenu(L.lvDevX, L.lvDevY + L.lvDevH + 4.0f);
                         return 0;
                     }
                     if (liveScroll_ > 4.0f && in(L.lvJumpX, L.lvJumpY, L.lvJumpW, L.lvJumpH)) {

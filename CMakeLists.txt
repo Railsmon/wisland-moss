@@ -45,6 +45,7 @@ src/camera.cpp
     src/overlay.cpp
     src/redact.cpp
     src/proc_util.cpp
+    src/lhm.cpp
 )
 
 target_compile_definitions(wisland PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)

@@ -274,7 +274,7 @@ const char* wislandDefaultsJson() {
       "draft_mode": "rolling",
       "draft_interval_ms": 500,
       "draft_threads": 4,
-      "final_engine": "parakeet",
+      "final_engine": "haas",
       "final_threads": 6,
       "max_segment_s": 10,
       "context_prompt": false

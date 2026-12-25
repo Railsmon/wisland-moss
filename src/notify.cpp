@@ -195,6 +195,58 @@ std::wstring toastFirstText(const std::string& payload) {
     return L"";
 }
 
+// 提取 toast XML 中所有非 attribution 文本节点，供邮件验证码识别使用。
+std::wstring toastAllText(const std::string& payload) {
+    std::wstring out;
+    size_t pos = 0;
+    while (pos < payload.size()) {
+        size_t t = findCI(payload, "<text", pos);
+        if (t == std::string::npos) break;
+        size_t nameEnd = t + 5;
+        if (nameEnd < payload.size()) {
+            char c = payload[nameEnd];
+            bool boundary = !(isalnum((unsigned char)c) || c == '_' || c == '-');
+            if (!boundary) {
+                pos = t + 5;
+                continue;
+            }
+        }
+        size_t gt = payload.find('>', nameEnd);
+        if (gt == std::string::npos) break;
+        std::string attrs = payload.substr(nameEnd, gt - nameEnd);
+        std::string al = lowerAscii(attrs);
+        size_t lastNs = al.find_last_not_of(" \t\r\n");
+        if (lastNs != std::string::npos && al[lastNs] == '/') {
+            pos = gt + 1;
+            continue;
+        }
+        size_t close = findCI(payload, "</text>", gt + 1);
+        if (close == std::string::npos) break;
+        std::string body = payload.substr(gt + 1, close - (gt + 1));
+        pos = close + 7;
+        bool attribution = false;
+        size_t pl = al.find("placement");
+        while (pl != std::string::npos) {
+            size_t eq = al.find('=', pl + 9);
+            if (eq != std::string::npos) {
+                size_t v = eq + 1;
+                while (v < al.size() && (al[v] == ' ' || al[v] == '\t')) ++v;
+                char q = (v < al.size()) ? al[v] : 0;
+                if (q == '"' || q == '\'') ++v;
+                if (al.compare(v, 11, "attribution") == 0) { attribution = true; break; }
+            }
+            pl = al.find("placement", pl + 9);
+        }
+        if (attribution) continue;
+        std::wstring tw = trimW(htmlUnescape(toW(stripTags(body))));
+        if (!tw.empty()) {
+            if (!out.empty()) out.push_back(L'\n');
+            out += tw;
+        }
+    }
+    return out;
+}
+
 std::wstring toastLaunch(const std::string& payload) {
     size_t t = findCI(payload, "<toast", 0);
     if (t == std::string::npos) return L"";
@@ -879,14 +931,15 @@ void NotifyService::runMail() {
                 e.name = L"邮件";
                 e.source = L"imap";
                 e.time = epochNow();
-                emit(e);
                 for (auto& c : r.codes) {
                     VerifyEvent ve;
                     ve.code = toW(c.first);
                     ve.subject = toW(c.second);
+                    e.code = ve.code;
                     std::lock_guard<std::mutex> lk(mx_);
                     verifyEvents_.push_back(ve);
                 }
+                emit(e);
             }
         }
         int sec = (int)std::clamp(snap.numOr("mail.interval_s", 120.0), 30.0, 3600.0);
@@ -960,8 +1013,10 @@ void NotifyService::run() {
     // 首次立即建立基线（通知库 MAX(Id) 与邮箱文件大小），不把历史通知当新消息
     pollDb();
     scanMail();
+    scanMailMaster();
     lastMailScanMs_ = (long long)GetTickCount64();
-    long long lastPollMs = (long long)GetTickCount64();
+    lastMailMasterMs_ = lastMailScanMs_;
+    long long lastPollMs = lastMailScanMs_;
     while (running_) {
         bool woke = false;
         if (sub && wakeEv) {
@@ -985,6 +1040,10 @@ void NotifyService::run() {
         if (nowMs - lastMailScanMs_ >= 20000) {
             lastMailScanMs_ = nowMs;
             scanMail();
+        }
+        if (nowMs - lastMailMasterMs_ >= 1000) {
+            lastMailMasterMs_ = nowMs;
+            scanMailMaster();
         }
     }
     if (sub) EvtClose(sub);
@@ -1099,6 +1158,7 @@ void NotifyService::emit(const NotifyEntry& in) {
         if (!sameEvent) continue;
         if (!d.sender.empty() && item.sender.empty()) item.sender = d.sender;
         if (!d.launch.empty()) item.launch = d.launch;
+        if (!d.code.empty()) item.code = d.code;
         if (d.source == L"toast") item.source = L"toast";
         if (mergeOn) item.count = (item.count <= 0 ? 1 : item.count) + 1;
         item.time = now;
@@ -1316,7 +1376,165 @@ void NotifyService::pollDb() {
         e.launch = launch;
         e.source = L"toast";
         e.time = filetimeToEpoch(r.arrival);
+        if (kind == L"mail") {
+            // Windows 邮件通知（邮箱大师/Foxmail/Outlook/Thunderbird 等）同样识别验证码：
+            // 没有配置 IMAP 也能自动复制并在历史列表保留可点击复制的验证码。
+            std::wstring all = toastAllText(r.payload);
+            std::string code = extractMailCode(toU8(all));
+            if (!code.empty()) {
+                e.code = toW(code);
+                VerifyEvent ve;
+                ve.code = e.code;
+                std::wstring subj = toastFirstText(r.payload);
+                ve.subject = subj.empty() ? L"新邮件" : subj;
+                std::lock_guard<std::mutex> lk(mx_);
+                verifyEvents_.push_back(ve);
+            }
+        }
         emit(e);
+    }
+}
+
+// 邮箱大师（网易 MailMaster）使用自绘通知窗口，不写入 Windows 通知数据库；
+// 这里直接轮询其本地 mail.db 收件箱，发现新邮件后复用验证码识别与消息页逻辑。
+void NotifyService::scanMailMaster() {
+    SqApi& s = sq();
+    if (!s.ok() || !cfg_) return;
+    wchar_t lb[MAX_PATH * 2]{};
+    DWORD ln = GetEnvironmentVariableW(L"LOCALAPPDATA", lb, MAX_PATH * 2);
+    if (!ln) return;
+    fs::path base = fs::path(std::wstring(lb, ln)) / L"NetEase" / L"MailMaster" / L"data";
+    std::error_code ec;
+    fs::path appDb = base / L"app.db";
+    if (!fs::exists(appDb, ec)) return;
+
+    auto openUri = [&](const std::wstring& path, void** outDb) -> bool {
+        std::string u8 = toU8(path);
+        for (auto& c : u8)
+            if (c == '\\') c = '/';
+        std::string uri = "file:" + u8 + "?mode=ro";
+        void* db = nullptr;
+        int rc = s.open_v2(uri.c_str(), &db, 0x1 | 0x40, nullptr);  // READONLY | URI
+        if (rc != 0 || !db) {
+            if (db) s.close(db);
+            return false;
+        }
+        *outDb = db;
+        return true;
+    };
+
+    long long nowMs = (long long)GetTickCount64();
+    if (mailMasterDbs_.empty() || nowMs - lastMailMasterDiscoverMs_ >= 60000) {
+        lastMailMasterDiscoverMs_ = nowMs;
+        std::vector<std::wstring> dbs;
+        void* adb = nullptr;
+        if (openUri(appDb.wstring(), &adb)) {
+            void* st = nullptr;
+            const char* sql = "SELECT DataPath FROM Account WHERE IFNULL(Valid,1)=1";
+            if (s.prepare_v2(adb, sql, (int)std::strlen(sql), &st, nullptr) == 0 && st) {
+                while (s.step(st) == 100) {
+                    const unsigned char* p = s.column_text ? s.column_text(st, 0) : nullptr;
+                    if (!p) continue;
+                    std::wstring dp = toW((const char*)p);
+                    if (dp.empty()) continue;
+                    fs::path mp = fs::path(dp) / L"mail.db";
+                    if (fs::exists(mp, ec)) dbs.push_back(mp.wstring());
+                }
+                s.finalize(st);
+            }
+            s.close(adb);
+        }
+        std::sort(dbs.begin(), dbs.end());
+        dbs.erase(std::unique(dbs.begin(), dbs.end()), dbs.end());
+        mailMasterDbs_ = std::move(dbs);
+    }
+
+    for (const auto& dbp : mailMasterDbs_) {
+        if (!running_ || !cfg_) return;
+        if (!fs::exists(dbp, ec)) continue;
+        void* db = nullptr;
+        if (!openUri(dbp, &db)) continue;
+        long long curMax = 0;
+        void* st = nullptr;
+        const char* maxSql = "SELECT IFNULL(MAX(LocalId),0) FROM MailMeta";
+        if (s.prepare_v2(db, maxSql, (int)std::strlen(maxSql), &st, nullptr) != 0 || !st) {
+            s.close(db);
+            continue;
+        }
+        if (s.step(st) == 100) curMax = s.column_int64(st, 0);
+        s.finalize(st);
+
+        auto it = mailMasterMaxId_.find(dbp);
+        if (it == mailMasterMaxId_.end() || curMax < it->second) {
+            // 首次扫描只建立基线，不把历史邮件当成新通知；数据库重建时同样重置基线
+            mailMasterMaxId_[dbp] = curMax;
+            s.close(db);
+            continue;
+        }
+        long long last = it->second;
+        if (curMax <= last) {
+            s.close(db);
+            continue;
+        }
+
+        struct MRow {
+            long long id = 0;
+            std::wstring subject, summary;
+            double time = 0;
+        };
+        std::vector<MRow> rows;
+        std::string sql =
+            "SELECT m.LocalId, IFNULL(m.Subject,''), IFNULL(m.Summary,''), IFNULL(m.ReceivedDate,0) "
+            "FROM MailMeta m JOIN Mailbox b ON b.Id=m.Mailbox "
+            "WHERE m.LocalId > " +
+            std::to_string(last) +
+            " AND b.Type=1 AND IFNULL(m.Deleted,0)=0 ORDER BY m.LocalId ASC LIMIT 50";
+        bool queryOk = false;
+        if (s.prepare_v2(db, sql.c_str(), (int)sql.size(), &st, nullptr) == 0 && st) {
+            queryOk = true;
+            while (s.step(st) == 100) {
+                MRow r;
+                r.id = s.column_int64(st, 0);
+                const unsigned char* p1 = s.column_text ? s.column_text(st, 1) : nullptr;
+                const unsigned char* p2 = s.column_text ? s.column_text(st, 2) : nullptr;
+                if (p1) r.subject = toW((const char*)p1);
+                if (p2) r.summary = toW((const char*)p2);
+                long long rv = s.column_int64(st, 3);
+                r.time = rv > 0 ? (double)rv / 1000.0 : epochNow();
+                rows.push_back(std::move(r));
+            }
+            s.finalize(st);
+        }
+        s.close(db);
+        if (!queryOk) continue;
+
+        long long newMax = (std::max)(last, curMax);
+        for (const auto& r : rows) {
+            if (!running_ || !cfg_) return;
+            if (r.id > newMax) newMax = r.id;
+            std::wstring all = r.subject;
+            if (!r.summary.empty()) {
+                if (!all.empty()) all += L"\n";
+                all += r.summary;
+            }
+            std::string code = extractMailCode(toU8(all));
+            NotifyEntry e;
+            e.kind = L"mail";
+            e.name = L"邮箱大师";
+            e.source = L"mailmaster";
+            e.time = r.time;
+            e.eventId = L"mailmaster:" + dbp + L":" + std::to_wstring(r.id);
+            if (!code.empty()) {
+                e.code = toW(code);
+                VerifyEvent ve;
+                ve.code = e.code;
+                ve.subject = r.subject.empty() ? L"新邮件" : r.subject;
+                std::lock_guard<std::mutex> lk(mx_);
+                verifyEvents_.push_back(ve);
+            }
+            emit(e);
+        }
+        mailMasterMaxId_[dbp] = newMax;
     }
 }
 

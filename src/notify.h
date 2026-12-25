@@ -25,6 +25,7 @@ struct NotifyEntry {
     std::wstring launch;  // toast launch 深链（QQ ntqq-notification:// 等）
     std::wstring source;  // toast / flash / file / imap
     std::wstring eventId;
+    std::wstring code;    // 邮件验证码（识别到时填充，供历史列表点击复制）
     double time = 0.0;
     int count = 1;
 };
@@ -91,6 +92,7 @@ private:
     void run();
     void runMail();
     void pollDb();
+    void scanMailMaster();  // 邮箱大师本地收件箱兜底（自绘通知不进 Windows 通知库）
     bool scanMail();  // 返回是否有“新邮件”事件触发
     bool dndActive(const js::Value* root, double now) const;
     void emit(const NotifyEntry& in);
@@ -118,6 +120,10 @@ private:
     bool mailInit_ = false;
     std::map<std::wstring, long long> inboxSizes_;
     long long lastMailScanMs_ = 0;
+    long long lastMailMasterMs_ = 0;
+    long long lastMailMasterDiscoverMs_ = 0;
+    std::map<std::wstring, long long> mailMasterMaxId_;  // mail.db 路径 -> 已处理的最大 LocalId
+    std::vector<std::wstring> mailMasterDbs_;             // 缓存各账户 mail.db 路径
     std::map<std::wstring, std::set<std::string>> mailKnown_;  // 仅邮件线程访问
     std::atomic<bool> mailRunning_{false};
     std::atomic<bool> mailCancel_{false};  // 传给 mailcheck 的取消标志：socket 等待按 <=100ms 分片响应
