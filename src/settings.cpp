@@ -2745,6 +2745,63 @@ void Settings::dockLayoutAction(const std::string& action) {
         return;
     }
 }
+static bool diagSensitiveField(const std::string& key) {
+    std::string k;
+    for (char c : key) {
+        if (c == '_' || c == '-' || c == ' ' || c == '.') continue;
+        k.push_back((char)std::tolower((unsigned char)c));
+    }
+    static const char* kNames[] = {"apikey",    "password",  "passwd",   "pwd",         "secret",
+                                   "token",     "auth",      "authcode", "authorization", "cookie",
+                                   "credential", "privatekey", "accesskey", "sessionkey"};
+    for (const char* nm : kNames)
+        if (k == nm || (std::string(nm).size() >= 5 && k.find(nm) != std::string::npos)) return true;
+    return false;
+}
+
+static js::Value diagRedactedConfig(const js::Value& v, const std::string& keyHint) {
+    using T = js::Value::Type;
+    if (!keyHint.empty() && diagSensitiveField(keyHint) && v.type != T::Bool) return js::Value::string("***");
+    if (v.type == T::Obj) {
+        js::Value out;
+        out.type = T::Obj;
+        for (const auto& kv : v.obj) out.obj.emplace_back(kv.first, diagRedactedConfig(kv.second, kv.first));
+        return out;
+    }
+    if (v.type == T::Arr) {
+        js::Value out;
+        out.type = T::Arr;
+        for (const auto& it : v.arr) out.arr.push_back(diagRedactedConfig(it, keyHint));
+        return out;
+    }
+    return v;
+}
+
+static std::string buildDiagExportText(const Config& cfg, const std::wstring& report, const std::wstring& version,
+                                       const std::wstring& exportedAt) {
+    std::string out;
+    out += "灵动moss 诊断信息\r\n";
+    out += "程序版本：" + wtoUtf8(version) + "\r\n";
+    out += "导出时间：" + wtoUtf8(exportedAt) + "\r\n";
+    OSVERSIONINFOW osv{};
+    osv.dwOSVersionInfoSize = sizeof(osv);
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    if (auto fn = (RtlGetVersionFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")) fn(&osv);
+    char envBuf[256];
+    snprintf(envBuf, sizeof(envBuf), "Windows %lu.%lu.%lu · %s · 进程 PID=%lu\r\n", osv.dwMajorVersion,
+             osv.dwMinorVersion, osv.dwBuildNumber, sizeof(void*) == 8 ? "x64" : "x86", GetCurrentProcessId());
+    out += envBuf;
+    out += "配置路径：" + wtoUtf8(cfg.path) + "\r\n\r\n";
+    out += "==================== 功能运行状况 ====================\r\n";
+    out += wtoUtf8(report);
+    if (!out.empty() && out.back() != '\n') out += "\r\n";
+    out += "\r\n==================== 当前配置（敏感字段已脱敏） ====================\r\n";
+    js::Value safe = diagRedactedConfig(cfg.root, "");
+    out += safe.dump(2);
+    out += "\r\n";
+    return redact::text(out);
+}
+
 void Settings::refreshDiagnostics() {
     struct DRow {
         std::wstring name, status, detail, advice;
@@ -4249,25 +4306,26 @@ void Settings::layoutAndDraw() {
             gfx_.popClip();
             py += vh + CARD_GAP;
         } else if (b.kind == 13) {
-            // 诊断页顶栏卡片：左侧标题，右侧按钮组 + 最近刷新时间（对齐原版 act 行）
-            const float cardH = 58.f;
+            // 诊断页顶栏卡片：左侧标题+最近刷新时间，右侧按钮组
+            const float cardH = 62.f;
             drawCard(cx, py, cw, cardH);
             const float cy = py + cardH * 0.5f;
-            gfx_.text(L"运行状态总览", cx + ROW_PADX, cy - 10.f, cw * 0.4f, 20.f, 13.5f, 500, p.text1, 0, 1);
-            const std::wstring l1 = L"刷新诊断", l2 = diagCopied_ ? L"已复制" : L"复制诊断信息";
-            const float b1w = 96.f, b2w = (std::max)(110.f, gfx_.textWidth(l2, 12.f, 500) + 28.f);
-            const std::wstring tm = diagTime_.empty() ? L"" : diagTime_;
-            const float tmW = tm.empty() ? 0.f : gfx_.textWidth(tm, 11.5f, 400);
+            gfx_.text(L"运行状态总览", cx + ROW_PADX, py + 10.f, cw * 0.4f, 20.f, 13.5f, 500, p.text1, 0, 1);
+            if (!diagTime_.empty())
+                gfx_.text(diagTime_, cx + ROW_PADX, py + 35.f, 300.f, 18.f, 11.5f, 400, p.text3, 0, 1);
+            const std::wstring l1 = L"刷新诊断", l2 = diagCopied_ ? L"已复制" : L"复制诊断信息",
+                              l3 = L"导出诊断信息";
+            const float b1w = 96.f;
+            const float b2w = (std::max)(110.f, gfx_.textWidth(L"复制诊断信息", 12.f, 500) + 28.f);
+            const float b3w = (std::max)(110.f, gfx_.textWidth(l3, 12.f, 500) + 28.f);
             const float gapb = 8.f;
-            float total = b1w + gapb + b2w + (tm.empty() ? 0.f : gapb + tmW);
-            float sx = cx + cw - ROW_PADX - total;
+            float sx = cx + cw - ROW_PADX - (b1w + gapb + b2w + gapb + b3w);
             int id1 = addAct(KBtns, "diag_refresh", 0, 0, 0, 1);
             drawButton(sx, cy - 15.f, b1w, 30.f, l1, false, id1);
             int id2 = addAct(KBtns, "diag_copy", 0, 0, 0, 1);
             drawButton(sx + b1w + gapb, cy - 15.f, b2w, 30.f, l2, true, id2);
-            if (!tm.empty())
-                gfx_.text(tm, sx + b1w + gapb + b2w + gapb, cy - 9.f, tmW + 2.f, 18.f, 11.5f, 400,
-                          p.text3, 0, 1);
+            int id3 = addAct(KBtns, "diag_export", 0, 0, 0, 1);
+            drawButton(sx + b1w + gapb + b2w + gapb, cy - 15.f, b3w, 30.f, l3, true, id3);
             py += cardH + CARD_GAP;
         } else if (b.kind == 12) {
             // 摄像头检测状态卡（原版 status_wrap：状态 / 最近检测 / 检测方式说明 / 立即检测，单卡片无行分隔线）
@@ -5920,6 +5978,52 @@ void Settings::onClick(int id) {
                 }
                 diagCopied_ = copied;
                 if (copied) SetTimer(hwnd_, 3, 1400, nullptr);
+                paint();
+            } else if (a->key == "diag_export") {
+                // 导出诊断：功能运行状况 + 当前完整配置（敏感字段已脱敏），UTF-8 文本
+                refreshDiagnostics();
+                SYSTEMTIME st{};
+                GetLocalTime(&st);
+                std::wstring defPath;
+                wchar_t up[MAX_PATH]{};
+                if (GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH)) {
+                    defPath = std::wstring(up) + L"\\Desktop";
+                    DWORD attr = GetFileAttributesW(defPath.c_str());
+                    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) defPath = up;
+                    wchar_t nm[128];
+                    swprintf(nm, 128, L"\\灵动moss-诊断信息-%04d%02d%02d-%02d%02d%02d.txt", st.wYear, st.wMonth,
+                             st.wDay, st.wHour, st.wMinute, st.wSecond);
+                    defPath += nm;
+                }
+                wchar_t file[MAX_PATH * 2]{};
+                wcsncpy_s(file, defPath.c_str(), _TRUNCATE);
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd_;
+                ofn.lpstrFilter = L"诊断信息文本 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0";
+                ofn.lpstrFile = file;
+                ofn.nMaxFile = MAX_PATH * 2;
+                ofn.lpstrDefExt = L"txt";
+                ofn.lpstrTitle = L"导出 灵动moss 诊断信息";
+                ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                if (GetSaveFileNameW(&ofn)) {
+                    wchar_t tb[64];
+                    swprintf(tb, 64, L"%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour,
+                             st.wMinute, st.wSecond);
+                    std::string text = buildDiagExportText(*cfg_, diagReport_, updater::appVersion(), tb);
+                    std::wstring out = file;
+                    if (writeExportAtomic(out, std::string("\xEF\xBB\xBF") + text)) {
+                        ui::messageBox(hwnd_,
+                                       (L"诊断信息已导出至：\n" + out +
+                                        L"\n\n包含功能运行状况与当前配置，API Key、密码等敏感信息已脱敏。")
+                                           .c_str(),
+                                       L"导出成功", MB_OK | MB_ICONINFORMATION);
+                    } else {
+                        ui::messageBox(hwnd_,
+                                       L"无法导出诊断信息：写入目标文件失败（可检查目录权限或磁盘空间）。",
+                                       L"导出失败", MB_OK | MB_ICONWARNING);
+                    }
+                }
                 paint();
             } else if (a->key == "prov_add") {
                 if (editId_) commitField();
