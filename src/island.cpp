@@ -45,6 +45,24 @@
 static class Island* g_mouseHookIsland = nullptr;
 static class Island* g_kbdHookIsland = nullptr;
 
+// 全局 UI 设计规范：所有页面共用同一套圆角/按钮/图标尺寸
+namespace ui {
+constexpr float kPagePadX = 12.0f;
+constexpr float kPageTop = 54.0f;
+constexpr float kCardR = 16.0f;          // 主要卡片、面板
+constexpr float kRowR = 14.0f;           // 列表行、输入框、次级容器
+constexpr float kPillH = 30.0f;          // 标准胶囊按钮 / 页签高度
+constexpr float kPillR = kPillH * 0.5f;  // 胶囊全圆角
+constexpr float kIconBtnR = 14.0f;       // 28×28 顶级图标按钮
+constexpr float kInlineBtnR = 11.0f;     // 22×22 行内紧凑图标按钮
+constexpr float kSmallBtnR = 12.0f;      // 24px 次级胶囊
+}  // namespace ui
+
+// 顶级圆形图标按钮的标准底：常驻浅色圆底，悬停加深（与刷新按钮一致）
+static void drawIconButtonBg(Gfx& gfx, float cx, float cy, float alpha, bool hov) {
+    gfx.fillCircle(cx, cy, ui::kIconBtnR, theme().hover_c(alpha * (hov ? 1.0f : 0.72f)));
+}
+
 // 岛内全局后台任务（无线扫描 / AI 用量 / 股票）：统一有界线程池，退出时先统一发停止信号再 join。
 // g_islandBgStop 同时让这些任务里的 WinHTTP 请求在分块/下一请求前尽快退出。
 static std::atomic<bool> g_islandBgStop{false};
@@ -1697,20 +1715,20 @@ void Island::notifyTick() {
 void Island::msgLayout(const Box& b, float* tileX, float* tileY, float& tileW, float& tileH,
                        float& clearX, float& clearY, float& clearW, float& clearH,
                        float& listX, float& listY, float& listW, float& listH) const {
-    const float lx = b.x + 12.0f, top = b.y + 54.0f;
+    const float lx = b.x + ui::kPagePadX, top = b.y + ui::kPageTop;
     const float gap = 8.0f;
-    tileW = (b.w - 24.0f - gap * 2.0f) / 3.0f;
+    tileW = (b.w - ui::kPagePadX * 2.0f - gap * 2.0f) / 3.0f;
     tileH = 84.0f;
     if (tileX)
         for (int i = 0; i < 3; ++i) tileX[i] = lx + (float)i * (tileW + gap);
     if (tileY) *tileY = top;
-    clearW = 96.0f;
-    clearH = 26.0f;
-    clearX = b.x + b.w - 12.0f - clearW;
+    clearW = 104.0f;
+    clearH = ui::kPillH;
+    clearX = b.x + b.w - ui::kPagePadX - clearW;
     clearY = top + tileH + 8.0f;
     listX = lx;
     listY = clearY + clearH + 8.0f;
-    listW = b.w - 24.0f;
+    listW = b.w - ui::kPagePadX * 2.0f;
     listH = (std::max)(0.0f, b.y + b.h - 12.0f - listY);
 }
 
@@ -2387,6 +2405,10 @@ bool Island::create(HINSTANCE inst, Config* cfg) {    inst_ = inst;
                             L"Wisland", WS_POPUP, 0, 0, 200, 40, nullptr, nullptr, inst, this);
     if (!hwnd_) return false;
     DragAcceptFiles(hwnd_, TRUE);
+    // 以管理员身份运行或更高完整性级别时，仍允许从普通权限的资源管理器拖入文件/文件夹
+    ChangeWindowMessageFilterEx(hwnd_, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(hwnd_, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(hwnd_, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, nullptr);
 
     // 调试：WISLAND_CAP=pet/music 指定收起态视图
     if (char* cap = getenv("WISLAND_CAP")) {
@@ -4390,6 +4412,12 @@ void Island::tick(bool fromPace) {
     const bool weatherBusyNow = expanded_ && page_ == PAGE_WEATHER && weather_.refreshing();
     const bool weatherBusyDone = weatherWasBusy_ && !weatherBusyNow;
     weatherWasBusy_ = weatherBusyNow;
+    const bool stockBusyNow = expanded_ && page_ == PAGE_STOCK && !stockAddMode_ && g_stockBusy.load();
+    const bool stockBusyDone = stockWasBusy_ && !stockBusyNow;
+    stockWasBusy_ = stockBusyNow;
+    const bool usageBusyNow = expanded_ && page_ == PAGE_USAGE && usagePending_ > 0;
+    const bool usageBusyDone = usageWasBusy_ && !usageBusyNow;
+    usageWasBusy_ = usageBusyNow;
     if (animBusy || geomDirty_ || navMoving || (act_.active && !expanded_)) {
         repaint = true;
     } else if (expanded_) {
@@ -4406,6 +4434,7 @@ void Island::tick(bool fromPace) {
         bool mediaLive = (mediaSt_.playing && mediaSt_.has && page_ == PAGE_HOME);
         bool mediaDue = mediaLive && lastPaint_ > 0 && (now - lastPaint_ >= 0.48);
         repaint = live || petLive || mediaDue || homeHoverAnim || perfFresh || weatherBusyNow || weatherBusyDone ||
+                  stockBusyNow || stockBusyDone || usageBusyNow || usageBusyDone ||
                   (now - lastPaint_ >= 1.0);
         liteFrame = !live;   // 内容帧：不重算几何/不触发捉屏，直接用已缓存玻璃层贴背景
     } else if (camTxt) {
@@ -5198,7 +5227,7 @@ void Island::drawCapVertical(float left, float top, float w, float h, float a, c
             y += 18.0f;
         }
         float pCy = y + 13.0f;
-        if (mediaHoverCap_ > 0.01f) gfx_.fillCircle(cx, pCy, 13.0f, theme().hover_c(a * mediaHoverCap_));
+        if (mediaHoverCap_ > 0.01f) gfx_.fillCircle(cx, pCy, ui::kIconBtnR, theme().hover_c(a * mediaHoverCap_));
         if (mediaSt_.playing) {
             gfx_.fillRounded(cx - 4.6f, pCy - 6.5f, 3.2f, 13.0f, 1.2f, theme().text(a));
             gfx_.fillRounded(cx + 1.4f, pCy - 6.5f, 3.2f, 13.0f, 1.2f, theme().text(a));
@@ -5884,7 +5913,7 @@ void Island::paint() {
                     pCx = left + w - 32.0f - 13.0f * (float)nb;
                 }
             }
-            if (mediaHoverCap_ > 0.01f) gfx_.fillCircle(pCx, pCy, 13.0f, theme().hover_c(a * mediaHoverCap_));
+            if (mediaHoverCap_ > 0.01f) gfx_.fillCircle(pCx, pCy, ui::kIconBtnR, theme().hover_c(a * mediaHoverCap_));
             if (mediaSt_.playing) {
                 gfx_.fillRounded(pCx - 4.6f, pCy - 6.5f, 3.2f, 13.0f, 1.2f, theme().text(a));
                 gfx_.fillRounded(pCx + 1.4f, pCy - 6.5f, 3.2f, 13.0f, 1.2f, theme().text(a));
@@ -6927,7 +6956,7 @@ Island::LaunchUi Island::launchUi(Box b) const {
     L.x0 = b.x + 12.0f;
     L.x1 = b.x + b.w - 12.0f;
     L.top = b.y + 54.0f;
-    L.toolbarH = 28.0f;
+    L.toolbarH = ui::kPillH;
     L.gap = 8.0f;
     L.ch = 84.0f;
     L.dockOn = cfgB("dock.enabled", false);
@@ -6954,8 +6983,7 @@ void Island::launchAddPath(const std::wstring& npIn, bool folderIn) {
 void Island::launchAddPaths(const std::vector<std::wstring>& paths) {
     if (paths.empty() || !cfg_) return;
     js::Value* ln = cfg_->root.path("launcher");
-    if (!ln) return;
-    if (ln->type != js::Value::Type::Arr) {
+    if (!ln || ln->type != js::Value::Type::Arr) {
         js::Value a;
         a.type = js::Value::Type::Arr;
         cfg_->root.set("launcher", a);
@@ -7192,7 +7220,7 @@ void Island::drawLaunch(float alpha) {
             } else {
                 fg = theme().text(0.92f * alpha);
             }
-            gfx_.fillRounded(x + 1.0f, by + 1.0f, w - 2.0f, bh - 2.0f, (bh - 2.0f) / 2.0f, bg);
+            gfx_.fillRounded(x, by, w, bh, ui::kPillR, bg);
             float tx = x + 1.0f + 13.0f;
             const float cy = by + bh * 0.5f;
             if (glyph == 0) {  // apps：PillButton icon_font(13) G.APPS
@@ -7219,7 +7247,8 @@ void Island::drawLaunch(float alpha) {
         // Dock 设置齿轮（IconButton 28×28，glyph 12）
         {
             float cx = L.gearX + 14.0f, cy = by + bh * 0.5f;
-            if (launchHover_ == 1) gfx_.fillCircle(cx, cy, 14.0f, theme().hover_c(alpha));
+            if (launchHover_ == 1) drawIconButtonBg(gfx_, cx, cy, alpha, true);
+            else drawIconButtonBg(gfx_, cx, cy, alpha, false);
             drawGearIcon(gfx_, cx, cy, 12.0f, theme().text(0.9f * alpha));
         }
         pill(L.addAppX, L.addAppW, L"添加应用", 1, false, launchHover_ == 2);
@@ -7244,7 +7273,7 @@ void Island::drawLaunch(float alpha) {
         float hv = launchHoverA_[i % 64];
         // 卡片底：圆角 14，常驻 card(0.7)，悬停增亮 +0.7
         float tx = x + 1.0f, ty = y + 1.0f, tw = cw - 2.0f, th = ch - 2.0f;
-        gfx_.fillRounded(tx, ty, tw, th, 14.0f, theme().card((0.7f + 0.7f * hv) * alpha));
+        gfx_.fillRounded(tx, ty, tw, th, ui::kCardR, theme().card((0.7f + 0.7f * hv) * alpha));
         LaunchEntry& e = launchItems_[i];
         if (!e.bmp && e.ico) e.bmp = gfx_.iconBitmap(e.ico, 96);
         const float ic = 38.0f;
@@ -8547,7 +8576,7 @@ void Island::drawCtl(float alpha) {
     // ---- Clash 卡片（仅 Clash Verge 运行时显示）----
     if (cs.ok) {
         float cy = vy + 118.0f;
-        gfx_.fillRounded(lx, cy, leftW, 82.0f, 18.0f, card);
+        gfx_.fillRounded(lx, cy, leftW, 82.0f, ui::kCardR, card);
         const std::wstring ct = L"Clash Verge";
         gfx_.text(ct, lx + 14.0f, cy + 10.0f, 100.0f, 28.0f, 13.0f, 600, t1, 0, 1);
         // 速度（标题与打开按钮之间，随宽度右对齐省略，不再和标题重叠）
@@ -8690,7 +8719,7 @@ void Island::drawMsg(float alpha) {
     for (int i = 0; i < 3; ++i) {
         float x = tileX[i], y = tileY;
         bool hov = (msgHover_ == i);
-        gfx_.fillRounded(x, y, tileW, tileH, 18, theme().card(alpha * (1.0f + (hov ? 0.6f : 0.0f))));
+        gfx_.fillRounded(x, y, tileW, tileH, ui::kCardR, theme().card(alpha * (1.0f + (hov ? 0.6f : 0.0f))));
         unsigned tint = notifyTint(kinds[i]);
         gfx_.fillCircle(x + 27, y + 27, 15, rgba(tint, alpha));
         gfx_.icon(glyphs[i], x + 27, y + 27, 14.0f, white(alpha));
@@ -8715,13 +8744,13 @@ void Island::drawMsg(float alpha) {
             gfx_.text(when, x + 14, y + 52, tileW - 26, 24, 11.0f, 400, t3, 2, 1);
     }
 
-    // 全部已读按钮（原版 PillButton height=26，右对齐）
+    // 全部已读按钮（标准胶囊：高 30，12.5 Medium）
     {
         bool hov = (msgHover_ == 3);
-        gfx_.fillRounded(clearX, clearY, clearW, clearH, clearH / 2, theme().hover_c(alpha * (hov ? 1.3f : 1.0f)));
+        gfx_.fillRounded(clearX, clearY, clearW, clearH, ui::kPillR, theme().hover_c(alpha * (hov ? 1.3f : 1.0f)));
         Color tc = t2;
-        gfx_.icon(L"\uE73E", clearX + 19.0f, clearY + clearH / 2.0f, 10.5f, tc);
-        gfx_.text(L"全部已读", clearX + 29.0f, clearY, clearW - 36.0f, clearH, 11.5f, 600, tc, 0, 1);
+        gfx_.icon(L"\uE73E", clearX + 20.0f, clearY + clearH / 2.0f, 11.0f, tc);
+        gfx_.text(L"全部已读", clearX + 32.0f, clearY, clearW - 42.0f, clearH, 12.5f, 500, tc, 0, 1);
     }
 
     // 历史列表（每行 30px）：彩色圆点 + 应用名 + 描述 + HH:MM（对齐原版 HistoryList）
@@ -8928,9 +8957,47 @@ void Island::weatherChipMenu(int idx) {
     styledMenu().open(hwnd_, std::move(items), pt.x, pt.y);
 }
 
+// 天气 / 股票 / 额度共用的右上角刷新按钮：圆形浅底 + 开口环形箭头，刷新时持续旋转
+static void drawRefreshButton(Gfx& gfx_, float cx, float cy, float alpha, bool hov, bool busy,
+                              ULONGLONG& spinAt) {
+    Theme& th = theme();
+    // 圆形按钮底：常驻浅色圆底，悬停时加深
+    drawIconButtonBg(gfx_, cx, cy, alpha, hov);
+    float ang = 0.0f;
+    if (busy) {
+        ULONGLONG nowMs = GetTickCount64();
+        if (!spinAt) spinAt = nowMs;
+        ang = (float)((nowMs - spinAt) % 900ULL) / 900.0f * 6.28318530718f;
+    } else {
+        spinAt = 0;
+    }
+    Color rc = th.text(alpha);
+    const float iR = 8.2f, iSw = 1.65f;
+    // 开口环形箭头（圆环留出右上缺口 + 顺时针箭头），刷新时整体持续旋转
+    const float a0 = 0.56f + ang;   // 约 32°，右下
+    const float a1 = 5.72f + ang;   // 约 328°，右上，缺口约 64°
+    std::vector<D2D1_POINT_2F> arc;
+    arc.reserve(44);
+    for (int i = 0; i <= 40; ++i) {
+        float t = (float)i / 40.0f;
+        float a = a0 + (a1 - a0) * t;
+        arc.push_back(D2D1_POINT_2F{cx + iR * std::cos(a), cy + iR * std::sin(a)});
+    }
+    gfx_.strokePath(arc, iSw, rc);
+    // 箭头：沿弧终点切线方向，尖端朝顺时针方向
+    const float cs = std::cos(a1), sn = std::sin(a1);
+    const float tx = -sn, ty = cs;
+    const float nx = cs, ny = sn;
+    const float ex = cx + iR * cs, ey = cy + iR * sn;
+    D2D1_POINT_2F tip{ex + tx * 4.6f, ey + ty * 4.6f};
+    D2D1_POINT_2F b1{ex - tx * 0.8f + nx * 3.2f, ey - ty * 0.8f + ny * 3.2f};
+    D2D1_POINT_2F b2{ex - tx * 0.8f - nx * 3.2f, ey - ty * 0.8f - ny * 3.2f};
+    gfx_.fillPolygon({tip, b1, b2}, rc);
+}
+
 void Island::drawWeather(float alpha) {
     Box b = islandBox();
-    const float lx = b.x + 12.0f, top = b.y + 54.0f;
+    const float lx = b.x + ui::kPagePadX, top = b.y + ui::kPageTop;
     const float leftW = 250.0f;
     const float rx = lx + leftW + 12.0f;
     const float rightW = b.w - 24.0f - leftW - 12.0f;
@@ -8948,19 +9015,18 @@ void Island::drawWeather(float alpha) {
         float x = hd.cx[i], cw = hd.cw[i];
         bool sel = (int)i == citySel_;
         if (sel) {
-            gfx_.fillRounded(x, top + 1.0f, cw, 28.0f, 14.0f, theme().active_pill(alpha));
-        }
-        else if (weatherHover_ == (int)i)
-            gfx_.fillRounded(x, top + 1.0f, cw, 28.0f, 14.0f, theme().hover_c(alpha));
+            gfx_.fillRounded(x, top, cw, ui::kPillH, ui::kPillR, theme().active_pill(alpha));
+        } else if (weatherHover_ == (int)i)
+            gfx_.fillRounded(x, top, cw, ui::kPillH, ui::kPillR, theme().hover_c(alpha));
         std::wstring name = elideChipName(gfx_, c.city.empty() ? L"城市" : c.city, 96.0f);
         wchar_t tb[16];
         if (c.ok) swprintf(tb, 16, L"%.0f°", c.temp);
         else wcscpy_s(tb, L"--°");
         drawWeatherIcon(gfx_, c.ok ? c.code : 3, c.ok ? c.isDay : true, x + 17.0f, top + 15.0f, 16.0f, sel ? t1 : t2);
         float nw = gfx_.textWidth(name, 11.5f, 600);
-        gfx_.text(name, x + 27.0f, top + 1.0f, nw + 4.0f, 28.0f, 11.5f, 600,
+        gfx_.text(name, x + 27.0f, top, nw + 4.0f, ui::kPillH, 11.5f, 600,
                   sel ? theme().pill_text(alpha) : theme().text(0.86f * alpha), 0, 1);
-        gfx_.text(tb, x + 27.0f + nw + 5.0f, top + 1.0f, 44.0f, 28.0f, 11.0f, 500, sel ? t2 : t3, 0, 1);
+        gfx_.text(tb, x + 27.0f + nw + 5.0f, top, 44.0f, ui::kPillH, 11.0f, 500, sel ? t2 : t3, 0, 1);
         if (i == 0) gfx_.fillCircle(x + cw - 9.0f, top + 8.0f, 2.4f, theme().on_color(alpha));
     }
     if (addCityMode_) {
@@ -8978,46 +9044,13 @@ void Island::drawWeather(float alpha) {
     } else {
         float ax = hd.addX + 14.0f, ay = top + 15.0f;
         bool hov = weatherHover2_ == 1;
-        if (hov) gfx_.fillCircle(ax, ay, 13.0f, theme().hover_c(alpha));
+        drawIconButtonBg(gfx_, ax, ay, alpha, hov);
         gfx_.strokePath({{ax - 5.0f, ay}, {ax + 5.0f, ay}}, 1.6f, hov ? t1 : t2);
         gfx_.strokePath({{ax, ay - 5.0f}, {ax, ay + 5.0f}}, 1.6f, hov ? t1 : t2);
     }
     {
         float rcx = hd.refreshX, rcy = top + 15.0f;
-        bool hov = weatherHover2_ == 2;
-        const bool busy = weather_.refreshing();
-        // 圆形按钮底：常驻浅色圆底，悬停时加深（参考图样式）
-        gfx_.fillCircle(rcx, rcy, 14.0f, theme().hover_c(alpha * (hov ? 1.0f : 0.72f)));
-        float ang = 0.0f;
-        if (busy) {
-            ULONGLONG nowMs = GetTickCount64();
-            if (!weatherSpinAt_) weatherSpinAt_ = nowMs;
-            ang = (float)((nowMs - weatherSpinAt_) % 900ULL) / 900.0f * 6.28318530718f;
-        } else {
-            weatherSpinAt_ = 0;
-        }
-        Color rc = t1;
-        const float iR = 8.2f, iSw = 1.65f;
-        // 开口环形箭头（圆环留出右上缺口 + 顺时针箭头），刷新时整体持续旋转
-        const float a0 = 0.56f + ang;   // 约 32°，右下
-        const float a1 = 5.72f + ang;   // 约 328°，右上，缺口约 64°
-        std::vector<D2D1_POINT_2F> arc;
-        arc.reserve(44);
-        for (int i = 0; i <= 40; ++i) {
-            float t = (float)i / 40.0f;
-            float a = a0 + (a1 - a0) * t;
-            arc.push_back(D2D1_POINT_2F{rcx + iR * std::cos(a), rcy + iR * std::sin(a)});
-        }
-        gfx_.strokePath(arc, iSw, rc);
-        // 箭头：沿弧终点切线方向，尖端朝顺时针方向
-        const float cs = std::cos(a1), sn = std::sin(a1);
-        const float tx = -sn, ty = cs;      // 顺时针切线
-        const float nx = cs, ny = sn;       // 径向
-        const float ex = rcx + iR * cs, ey = rcy + iR * sn;
-        D2D1_POINT_2F tip{ex + tx * 4.6f, ey + ty * 4.6f};
-        D2D1_POINT_2F b1{ex - tx * 0.8f + nx * 3.2f, ey - ty * 0.8f + ny * 3.2f};
-        D2D1_POINT_2F b2{ex - tx * 0.8f - nx * 3.2f, ey - ty * 0.8f - ny * 3.2f};
-        gfx_.fillPolygon({tip, b1, b2}, rc);
+        drawRefreshButton(gfx_, rcx, rcy, alpha, weatherHover2_ == 2, weather_.refreshing(), weatherSpinAt_);
     }
     // 状态提示（「正在查找 X…」/「已添加 X」/「找不到城市」），显示 5 秒，占底部一行
     {
@@ -9284,8 +9317,8 @@ void Island::drawClip(float alpha) {
     {
         bool hov = (clipHoverN_ == -2);
         Color bg = theme().card(alpha * (1.0f + 0.6f * (hov ? 1.0f : 0.0f)));
-        gfx_.fillRounded(L.clearX, L.clearY, L.clearW, L.clearH, 14.0f, bg);
-        drawTrashGlyph(gfx_, L.clearX + 21.0f, L.clearY + 14.0f, 8.0f, theme().text(0.92f * alpha));
+        gfx_.fillRounded(L.clearX, L.clearY, L.clearW, L.clearH, ui::kPillR, bg);
+        drawTrashGlyph(gfx_, L.clearX + 21.0f, L.clearY + L.clearH * 0.5f, 8.0f, theme().text(0.92f * alpha));
         gfx_.text(L"清空", L.clearX + 34.0f, L.clearY, L.clearW - 44.0f, L.clearH, 12.5f, 500,
                   theme().text(0.92f * alpha), 0, 1);
     }
@@ -9302,7 +9335,7 @@ void Island::drawClip(float alpha) {
         bool flash = (clipFlashId_ == it.id && now < clipFlashUntil_);
         float w = L.colW, h = L.rowH;
         Color bg = flash ? theme().active_pill(alpha) : theme().card((hov ? 1.55f : 0.75f) * alpha);
-        gfx_.fillRounded(x, y, w, h, 18.0f, bg);
+        gfx_.fillRounded(x, y, w, h, ui::kCardR, bg);
         float rx = x + 1.0f, ry = y + 1.0f, rw = w - 2.0f, rh = h - 2.0f;
         float bx = rx + 12.0f, by = ry + 12.0f, bw = rw - 24.0f, bh = rh - 48.0f;
         if (flash) {
@@ -9386,7 +9419,7 @@ Island::TransLayout Island::transLayout(Box b) {
     L.segX = L.x;
     L.segY = L.top;
     L.segW = 240.0f;
-    L.segH = 28.0f;
+    L.segH = ui::kPillH;
     L.bodyY = L.top + L.segH + 8.0f;
     L.bodyH = (std::max)(120.0f, 330.0f - L.segH - 8.0f);
     L.inX = L.x;
@@ -9509,7 +9542,7 @@ void Island::drawTrans(float alpha) {
         gfx_.fillRounded(sx, L.segY + 2.0f, cw - 4.0f, L.segH - 4.0f, (L.segH - 4.0f) / 2.0f, theme().active_pill(alpha));
         for (int i = 0; i < 3; ++i) {
             bool sel = (i == transMode_);
-            gfx_.text(items[i], L.segX + cw * (float)i, L.segY, cw, L.segH, 12.0f, 500,
+            gfx_.text(items[i], L.segX + cw * (float)i, L.segY, cw, L.segH, 11.5f, 600,
                       sel ? theme().pill_text(alpha) : theme().text(0.6f * alpha), 1, 1);
         }
     }
@@ -9555,7 +9588,7 @@ void Island::drawTrans(float alpha) {
     if (hasIn) {
         bool hov = transHover_ == 7;
         float ccx = L.inClearX + 12.0f, ccy = L.inClearY + 12.0f;
-        if (hov) gfx_.fillCircle(ccx, ccy, 12.0f, theme().hover_c(alpha));
+        drawIconButtonBg(gfx_, ccx, ccy, alpha, hov);
         drawXGlyph(gfx_, ccx, ccy, 5.8f, theme().text((hov ? 0.95f : 0.55f) * alpha));
     }
     // 按钮行
@@ -9581,7 +9614,7 @@ void Island::drawTrans(float alpha) {
     {
         bool hov = transHover_ == 6;
         float ccx = L.copyX + 15.0f, ccy = L.copyY + 15.0f;
-        if (hov) gfx_.fillCircle(ccx, ccy, 15.0f, theme().hover_c(alpha));
+        drawIconButtonBg(gfx_, ccx, ccy, alpha, hov);
         drawCopyGlyph(gfx_, ccx, ccy, 6.0f, theme().text((hov ? 0.98f : 0.72f) * alpha));
     }
     // 译文
@@ -10028,7 +10061,7 @@ void Island::drawLookup() {
     Color hoverBg = dk ? Color{1, 1, 1, 0.10f} : Color{0, 0, 0, 0.06f};
     float x0 = lkX_, y0 = lkY_;
     // 弹窗底
-    gfx_.fillRounded(x0, y0, LK_W, LK_H, 18.0f, bg);
+    gfx_.fillRounded(x0, y0, LK_W, LK_H, ui::kCardR, bg);
     gfx_.strokeRounded(x0, y0, LK_W, LK_H, 18.0f, 1.0f, border);
     // header
     float wordW = (std::min)(LK_W - 120.0f, gfx_.textWidth(lkWord_, 22.0f, 600));
@@ -10711,7 +10744,7 @@ void Island::drawPerf(float alpha) {
 
     // 网络与磁盘
     if (netCard) {
-        gfx_.fillRounded(x, y, w, 40.0f, 14.0f, theme().card(alpha));
+        gfx_.fillRounded(x, y, w, 40.0f, ui::kCardR, theme().card(alpha));
         std::vector<Chip> chips;
         if (fNet) {
             chips.push_back({L"下载", fmtBytes((unsigned long long)s.netDown, true), theme().text(0.9f * alpha)});
@@ -10930,10 +10963,10 @@ void Island::drawTodo(float alpha) {
                 bool hovPin = (todoHover_ == (int)row * 4 + 1);
                 bool hovRm = (todoHover_ == (int)row * 4 + 2);
                 bool hovTimer = (todoHover_ == (int)row * 4 + 3);
-                if (hovPin) gfx_.fillCircle(pinCx, ccy, 11.0f, white(0.12f * alpha));
-                if (hovRm) gfx_.fillCircle(trashCx, ccy, 11.0f, white(0.12f * alpha));
-                if (hovTimer && !it.done) gfx_.fillCircle(timerCx, ccy, 11.0f, white(0.12f * alpha));
-                if (it.pinned) gfx_.fillCircle(pinCx, ccy, 11.0f, theme().fill_c(alpha));
+                if (hovPin) gfx_.fillCircle(pinCx, ccy, ui::kInlineBtnR, theme().hover_c(alpha));
+                if (hovRm) gfx_.fillCircle(trashCx, ccy, ui::kInlineBtnR, theme().hover_c(alpha));
+                if (hovTimer && !it.done) gfx_.fillCircle(timerCx, ccy, ui::kInlineBtnR, theme().hover_c(alpha));
+                if (it.pinned) gfx_.fillCircle(pinCx, ccy, ui::kInlineBtnR, theme().fill_c(alpha));
                 drawPinGlyph(gfx_, pinCx, ccy, 8.0f,
                              it.pinned ? rgba(0x141418, alpha) : theme().text((hovPin ? 0.85f : 0.42f) * alpha));
                 drawTrashGlyph(gfx_, trashCx, ccy, 8.5f, theme().text((hovRm ? 0.9f : 0.42f) * alpha));
@@ -11316,8 +11349,8 @@ void Island::drawSchedule(float alpha) {
         else p = {{cx + s * 0.5f, cy - s}, {cx - s * 0.5f, cy}, {cx + s * 0.5f, cy + s}};
         gfx_.polyline(p, 1.6f, c);
     };
-    if (schedHoverBtn_ == 0) gfx_.fillCircle(L.prevX + 14.0f, cy, 14.0f, theme().hover_c(alpha));
-    if (schedHoverBtn_ == 1) gfx_.fillCircle(L.nextX + 14.0f, cy, 14.0f, theme().hover_c(alpha));
+    drawIconButtonBg(gfx_, L.prevX + 14.0f, cy, alpha, schedHoverBtn_ == 0);
+    drawIconButtonBg(gfx_, L.nextX + 14.0f, cy, alpha, schedHoverBtn_ == 1);
     chevron(L.prevX + 14.0f, false, theme().text(0.9f * alpha));
     chevron(L.nextX + 14.0f, true, theme().text(0.9f * alpha));
     {
@@ -11407,7 +11440,7 @@ void Island::drawSchedule(float alpha) {
                 float tw = trCx - 11.0f - 4.0f - tx;
                 gfx_.text(todoElide(gfx_, ev.title, 13.0f, 500, tw), tx, y, tw, rh, 13.0f, 500, t1, 0, 1);
                 bool hovRm = (schedHoverBtn_ == 5 + (int)row);
-                if (hovRm) gfx_.fillCircle(trCx, y + rh / 2.0f, 11.0f, white(0.12f * alpha));
+                if (hovRm) gfx_.fillCircle(trCx, y + rh / 2.0f, ui::kInlineBtnR, theme().hover_c(alpha));
                 drawTrashGlyph(gfx_, trCx, y + rh / 2.0f, 8.5f, theme().text((hovRm ? 0.9f : 0.42f) * alpha));
             }
             y += rh + 6.0f;
@@ -12052,7 +12085,7 @@ void Island::drawFocusPresetList(float alpha, Box b) {
     const float y0 = b.y + 54.0f;
     const float x1 = x0 + w;
     // 头部：返回 + 标题
-    if (focusPresetBackHot_) gfx_.fillCircle(x0 + 14.0f, y0 + 14.0f, 14.0f, theme().hover_c(alpha));
+    drawIconButtonBg(gfx_, x0 + 14.0f, y0 + 14.0f, alpha, focusPresetBackHot_);
     drawChevronLeftG(gfx_, x0 + 14.0f, y0 + 14.0f, 5.0f, theme().text(0.9f * alpha));
     gfx_.text(L"番茄钟预设", x0 + 32.0f, y0, w - 32.0f, 28.0f, 14.5f, 600, t1, 0, 1);
     // 底部：添加按钮 + 说明
@@ -12256,11 +12289,11 @@ void Island::drawFocusPresetEdit(float alpha, Box b) {
     Color t1 = theme().text(alpha), t3 = theme().text3(alpha);
     const bool isNew = focusPresetEdit_ < 0;
     // 头部：返回 + 标题
-    if (focusPresetHoverBtn_ == 1) gfx_.fillCircle(L.x0 + 14.0f, L.hdrY + 14.0f, 14.0f, theme().hover_c(alpha));
+    drawIconButtonBg(gfx_, L.x0 + 14.0f, L.hdrY + 14.0f, alpha, focusPresetHoverBtn_ == 1);
     drawChevronLeftG(gfx_, L.x0 + 14.0f, L.hdrY + 14.0f, 5.0f, theme().text(0.9f * alpha));
     gfx_.text(isNew ? L"新建预设" : L"编辑预设", L.x0 + 32.0f, L.hdrY, L.w - 32.0f, 28.0f, 14.5f, 600, t1, 0, 1);
     // 表单卡片
-    gfx_.fillRounded(L.formX, L.formY, L.formW, L.formH, 14.0f, theme().card(alpha));
+    gfx_.fillRounded(L.formX, L.formY, L.formW, L.formH, ui::kCardR, theme().card(alpha));
     gfx_.text(L"名称", L.fieldX, L.formY + 10.0f, L.fieldW, 16.0f, 10.5f, 400, t3, 0, 1);
     // 名称输入框（LineEdit：圆角 16、高 32、内边距 14）
     gfx_.fillRounded(L.fieldX, L.fieldY, L.fieldW, L.fieldH, 16.0f, theme().card(alpha * 1.6f));
@@ -12313,7 +12346,7 @@ void Island::drawFocus(float alpha) {
     ULONGLONG nowMs = (ULONGLONG)focusMs();
 
     // ---- 左：番茄钟卡片 ----
-    gfx_.fillRounded(L.pomoX, L.top, L.pomoW, L.h, 18.0f, theme().card(alpha));
+    gfx_.fillRounded(L.pomoX, L.top, L.pomoW, L.h, ui::kCardR, theme().card(alpha));
     gfx_.strokeCircle(L.ringCx, L.ringCy, L.ringR, 6.0f, theme().track_c(alpha));
     float frac = 0.0f;
     if (focusPhase_ != 0) frac = 1.0f - (float)focusRemaining_ / (float)(std::max)(1, focusTotal_);
@@ -12352,10 +12385,10 @@ void Island::drawFocus(float alpha) {
         gfx_.text(focusRunning_ ? L"暂停" : (focusPhase_ == 0 ? L"开始专注" : L"继续"), L.btnToggleX + 13.0f + 20.0f, by,
                   L.btnToggleW - 26.0f - 20.0f, bh, 12.5f, 500, fg, 0, 1);
         // 重置
-        if (focusHover_ == 1) gfx_.fillCircle(L.btnResetX + 15.0f, bcy, 15.0f, theme().hover_c(alpha));
+        drawIconButtonBg(gfx_, L.btnResetX + 15.0f, bcy, alpha, focusHover_ == 1);
         drawRefreshGlyph(gfx_, L.btnResetX + 15.0f, bcy, 4.6f, theme().text(0.9f * alpha));
         // 切换专注/休息
-        if (focusHover_ == 2) gfx_.fillCircle(L.btnSkipX + 15.0f, bcy, 15.0f, theme().hover_c(alpha));
+        drawIconButtonBg(gfx_, L.btnSkipX + 15.0f, bcy, alpha, focusHover_ == 2);
         {
             // 原版 G.NEXT：向右箭头 + 竖杠（下一阶段）
             Color sc = theme().text(0.9f * alpha);
@@ -12400,7 +12433,7 @@ void Island::drawFocus(float alpha) {
             tt = std::to_wstring(ps[ai].focus) + L"/" + std::to_wstring(ps[ai].brk);
         }
         Color bg = focusPresetBarHot_ ? theme().hover_c(alpha) : theme().card(alpha * 1.6f);
-        gfx_.fillRounded(L.presetX, L.presetY, L.presetW, L.presetH, 11.0f, bg);
+        gfx_.fillRounded(L.presetX, L.presetY, L.presetW, L.presetH, ui::kPillR, bg);
         drawSlidersGlyphF(gfx_, L.presetX + 18.0f, L.presetY + L.presetH * 0.5f, 7.5f, theme().text(0.88f * alpha));
         float tw = tt.empty() ? 0.0f : gfx_.textWidth(tt, 11.0f, 600);
         drawChevronRight(gfx_, L.presetX + L.presetW - 13.0f, L.presetY + L.presetH * 0.5f, 4.2f, theme().text(0.58f * alpha));
@@ -12416,7 +12449,7 @@ void Island::drawFocus(float alpha) {
     // ---- 右上：喝水提醒卡片 ----
     {
         const float wy = L.waterY, wh = L.waterH;
-        gfx_.fillRounded(L.rightX, wy, L.rightW, wh, 18.0f, theme().card(alpha));
+        gfx_.fillRounded(L.rightX, wy, L.rightW, wh, ui::kCardR, theme().card(alpha));
         float extra = (std::max)(0.0f, wh - 88.0f);
         float row1H = 20.0f + extra * 0.5f, row3H = 28.0f + extra * 0.5f;
         float cy1 = wy + 10.0f + row1H * 0.5f;
@@ -12469,7 +12502,7 @@ void Island::drawFocus(float alpha) {
     // ---- 右下：久坐提醒卡片 ----
     {
         const float sy = L.sitY, sh = L.sitH;
-        gfx_.fillRounded(L.rightX, sy, L.rightW, sh, 18.0f, theme().card(alpha));
+        gfx_.fillRounded(L.rightX, sy, L.rightW, sh, ui::kCardR, theme().card(alpha));
         float extra = (std::max)(0.0f, sh - 88.0f);
         float row1H = 20.0f + extra * 0.5f, row3H = 28.0f + extra * 0.5f;
         float cy1 = sy + 10.0f + row1H * 0.5f;
@@ -13020,7 +13053,7 @@ Island::ClipLayout Island::clipLayout(Box b) {
     L.top = b.y + 54.0f;
     float H = clipContentHeight();
     L.clearW = gfx_.textWidth(L"清空", 12.5f, 500) + 46.0f;
-    L.clearH = 28.0f;
+    L.clearH = ui::kPillH;
     L.clearX = L.x + L.w - 14.0f - L.clearW;
     L.clearY = L.top;
     L.areaY = L.top + L.clearH + 6.0f;
@@ -14829,7 +14862,7 @@ LRESULT Island::handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (page_ == PAGE_USAGE && t_ > 0.9f) {
                 const float lx0 = b.x + 12.0f, top = b.y + 54.0f;
                 int h = -1;
-                float dx = lx - (b.x + b.w - 30.0f), dy = ly - (top + 14.0f);
+                float dx = lx - (b.x + b.w - 30.0f), dy = ly - (top + 15.0f);
                 if (dx * dx + dy * dy <= 15.0f * 15.0f) h = 0;
                 (void)lx0;
                 if (h != usageHover_) {
@@ -15801,7 +15834,7 @@ LRESULT Island::handle(UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (page_ == PAGE_USAGE) {
                 const float top = b.y + 54.0f;
-                float dx = lx - (b.x + b.w - 30.0f), dy = ly - (top + 14.0f);
+                float dx = lx - (b.x + b.w - 30.0f), dy = ly - (top + 15.0f);
                 if (dx * dx + dy * dy <= 15.0f * 15.0f) {
                     if (usagePending_ == 0) usageRefresh(true);
                     paint();
@@ -17451,7 +17484,7 @@ void Island::drawStockSearch(float alpha) {
         float y = listY + (float)ii * rowH - stockScroll_;
         if (y + rowH < listY - 2.0f || y > listY + viewH + 2.0f) continue;
         bool hov = (stockHover_ == 5 + (int)ii);
-        if (hov) gfx_.fillRounded(lx0, y, W, rowH - 6.0f, 12.0f, theme().hover_c(alpha * 0.75f));
+        if (hov) gfx_.fillRounded(lx0, y, W, rowH - 6.0f, ui::kRowR, theme().hover_c(alpha * 0.75f));
         const auto& it = stockSearchRes_[ii];
         gfx_.text(it.second, lx0 + 14.0f, y + 6.0f, W - 28.0f, 20.0f, 13.0f, 600, t1, 0, 1);
         gfx_.text(it.first, lx0 + 14.0f, y + 25.0f, W - 28.0f, 16.0f, 10.5f, 400, t3, 0, 1);
@@ -17476,11 +17509,11 @@ void Island::drawStock(float alpha) {
         float x = tabX + i * 54.0f;
         bool sel = (stockMarket_ == i);
         if (sel) {
-            gfx_.fillRounded(x, top + 1.0f, tabW, 28.0f, 14.0f, theme().active_pill(alpha));
+            gfx_.fillRounded(x, top, tabW, ui::kPillH, ui::kPillR, theme().active_pill(alpha));
         } else if (stockHover_ == i) {
-            gfx_.fillRounded(x, top + 1.0f, tabW, 28.0f, 14.0f, theme().hover_c(alpha));
+            gfx_.fillRounded(x, top, tabW, ui::kPillH, ui::kPillR, theme().hover_c(alpha));
         }
-        gfx_.text(mkt[i], x, top + 1.0f, tabW, 28.0f, 11.5f, 600, sel ? theme().pill_text(alpha) : t2, 1, 1);
+        gfx_.text(mkt[i], x, top, tabW, ui::kPillH, 11.5f, 600, sel ? theme().pill_text(alpha) : t2, 1, 1);
     }
     const float addX = lx0 + 172.0f, refX = b.x + b.w - 30.0f;
     if (stockAddMode_) {
@@ -17496,17 +17529,13 @@ void Island::drawStock(float alpha) {
     } else {
         float acx = addX + 14.0f, acy = top + 15.0f;
         bool hov = stockHover_ == 3;
-        if (hov) gfx_.fillCircle(acx, acy, 13.0f, theme().hover_c(alpha));
+        drawIconButtonBg(gfx_, acx, acy, alpha, hov);
         gfx_.strokePath({{acx - 5.0f, acy}, {acx + 5.0f, acy}}, 1.6f, hov ? t1 : t2);
         gfx_.strokePath({{acx, acy - 5.0f}, {acx, acy + 5.0f}}, 1.6f, hov ? t1 : t2);
     }
     {
-        bool hov = stockHover_ == 4;
         float rcy = top + 15.0f;
-        if (hov) gfx_.fillCircle(refX, rcy, 13.0f, theme().hover_c(alpha));
-        gfx_.strokeCircle(refX, rcy, 8.5f, 1.4f, hov ? t1 : t3);
-        gfx_.fillPolygon({{refX + 6.0f, rcy - 8.0f}, {refX + 12.5f, rcy - 6.0f}, {refX + 7.0f, rcy - 2.0f}},
-                         hov ? t1 : t3);
+        drawRefreshButton(gfx_, refX, rcy, alpha, stockHover_ == 4, g_stockBusy.load(), stockSpinAt_);
     }
 
     // 当前市场自选列表
@@ -17534,7 +17563,7 @@ void Island::drawStock(float alpha) {
         else q.code = asciiLowerW(stockWatch_[wi]);
         bool hov = (stockHover_ == 5 + (int)ii);
         bool sel = (stockSel_ == wi);
-        if (sel || hov) gfx_.fillRounded(lx0, y, W, rowH - 6.0f, 12.0f, theme().hover_c(alpha * (sel ? 1.0f : 0.75f)));
+        if (sel || hov) gfx_.fillRounded(lx0, y, W, rowH - 6.0f, ui::kRowR, theme().hover_c(alpha * (sel ? 1.0f : 0.75f)));
         std::wstring nm = q.name.empty() ? q.code : q.name;
         gfx_.text(nm, lx0 + 14.0f, y + 6.0f, W - 128.0f, 20.0f, 13.0f, 600, t1, 0, 1);
         std::wstring sub = q.code;
@@ -17704,12 +17733,8 @@ void Island::drawUsage(float alpha) {
     Color t1 = theme().text(alpha), t2 = theme().text2(alpha), t3 = theme().text3(alpha);
     const float refX = b.x + b.w - 30.0f;
     {
-        bool hov = usageHover_ == 0 && usagePending_ == 0;
-        float rcy = top + 14.0f;
-        if (hov) gfx_.fillCircle(refX, rcy, 13.0f, theme().hover_c(alpha));
-        Color rc = usagePending_ > 0 ? t3 : (hov ? t1 : t3);
-        gfx_.strokeCircle(refX, rcy, 8.5f, 1.4f, rc);
-        gfx_.fillPolygon({{refX + 6.0f, rcy - 8.0f}, {refX + 12.5f, rcy - 6.0f}, {refX + 7.0f, rcy - 2.0f}}, rc);
+        float rcy = top + 15.0f;
+        drawRefreshButton(gfx_, refX, rcy, alpha, usageHover_ == 0, usagePending_ > 0, usageSpinAt_);
         std::wstring st;
         if (usagePending_ > 0) {
             st = L"正在刷新…";
@@ -17726,7 +17751,7 @@ void Island::drawUsage(float alpha) {
     }
     const float listY = top + 36.0f;
     const float viewH = (std::max)(40.0f, 330.0f - 36.0f - 6.0f);
-    const float cardW = W, cardR = 14.0f, padX = 14.0f, padY = 10.0f, gap = 8.0f;
+    const float cardW = W, cardR = ui::kCardR, padX = 14.0f, padY = 10.0f, gap = 8.0f;
     const float innerW = cardW - padX * 2.0f;
     // 计算每张卡片高度与总内容高度
     struct CL {

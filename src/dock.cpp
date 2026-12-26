@@ -450,6 +450,10 @@ bool Dock::create(Config* cfg) {
     // Dock 的提示沿用原版 QtWidgets.QToolTip：浅色小提示，而非灵动岛导航气泡
     tip_.setStyle(HintWindow::QtToolTip);
     DragAcceptFiles(hwnd_, TRUE);
+    // 以管理员身份运行时允许普通权限的资源管理器继续向 Dock 拖放
+    ChangeWindowMessageFilterEx(hwnd_, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(hwnd_, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(hwnd_, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, nullptr);
     dropTarget_ = new DockDropTarget(this);
     if (FAILED(RegisterDragDrop(hwnd_, dropTarget_))) {
         dropTarget_->Release();

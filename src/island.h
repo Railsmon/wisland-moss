@@ -250,6 +250,8 @@ private:
     int stockMarket_ = 0;
     int stockSel_ = -1;
     int stockHover_ = -1;
+    ULONGLONG stockSpinAt_ = 0;
+    bool stockWasBusy_ = false;
     bool stockAddMode_ = false;
     std::wstring stockAddText_;
     std::vector<std::pair<std::wstring, std::wstring>> stockSearchRes_;
@@ -269,6 +271,8 @@ private:
     bool usageLoaded_ = false;
     int usageHover_ = -1;
     int usagePending_ = 0;
+    ULONGLONG usageSpinAt_ = 0;
+    bool usageWasBusy_ = false;
     ULONGLONG usageUpdatedAt_ = 0;   // time() 秒级，对应 Python UsagePage.updated
     float stockScroll_ = 0.f, stockMaxScroll_ = 0.f;
     float usageScroll_ = 0.f, usageMaxScroll_ = 0.f;

@@ -125,7 +125,7 @@ bool Onboarding::create(HINSTANCE inst, Config* cfg, std::function<void()> onApp
     if (edge_ != "top" && edge_ != "bottom" && edge_ != "left" && edge_ != "right") edge_ = "top";
     theme_ = cfg_ ? cfg_->root.strOr("island.theme", "auto") : "auto";
     if (theme_ != "auto" && theme_ != "dark" && theme_ != "light") theme_ = "auto";
-    dockOn_ = cfg_ ? cfg_->root.boolOr("dock.enabled", true) : true;
+    dockOn_ = cfg_ ? cfg_->root.boolOr("dock.enabled", false) : false;
     autoOn_ = auto0_ = autostartEnabled();
     step_ = 0;
     if (wchar_t* sp = _wgetenv(L"WISLAND_ONBOARD_STEP")) {

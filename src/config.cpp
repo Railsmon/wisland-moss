@@ -263,6 +263,7 @@ bool Config::load() {
     const std::string text = readFile(path);
     const std::string prevDump = root.type == js::Value::Type::Obj ? root.dump(2) : std::string();
     std::string err;
+    bool pagesMigratedChanged = false;
     bool parseError = true;
     js::Value v;
     if (!text.empty()) {
@@ -328,8 +329,63 @@ bool Config::load() {
                 arr.type = js::Value::Type::Arr;
                 root.set("mail.imap", arr);
             }
+            // 旧配置没有 dock.enabled 时按关闭处理，避免升级后自动弹出 Dock 栏
+            if (!root.path("dock.enabled")) {
+                root.set("dock.enabled", js::Value::boolean(false));
+            }
+            // 旧配置可能没有 launcher 段：补齐为数组（默认含资源管理器），否则快速启动页拖入和「添加」都会静默失败
+            const js::Value* ladder = root.path("launcher");
+            if (!ladder || ladder->type != js::Value::Type::Arr) {
+                js::Value defs = defaultRoot();
+                const js::Value* dl = defs.path("launcher");
+                if (dl && dl->type == js::Value::Type::Arr) {
+                    root.set("launcher", *dl);
+                } else {
+                    js::Value arr;
+                    arr.type = js::Value::Type::Arr;
+                    root.set("launcher", arr);
+                }
+            }
+            // 旧版本（C++ 移植早期 / Python 旧版）的 island.tab_order 只记录了当时启用的页面，
+            // 升级后 buildNavOrder 会把缺失的页面按默认列表补回，导致“所有页面都被塞进灵动岛”。
+            // 首次加载旧配置时，把 tab_order 中未出现的已知页面并入 hidden_pages，保留旧版的页面设置；
+            // 迁移后写入 ui.pages_migrated，之后用户手动启用页面不会再被重复隐藏。
+            if (!root.path("ui.pages_migrated")) {
+                static const char* kAllPages[] = {"home", "launch", "ctl", "msg", "weather", "clip", "trans",
+                                                  "perf", "todo", "schedule", "focus", "stock", "usage"};
+                const js::Value* tv = root.path("island.tab_order");
+                if (tv && tv->type == js::Value::Type::Arr && !tv->arr.empty()) {
+                    std::vector<std::string> listed;
+                    for (const auto& it : tv->arr)
+                        if (it.type == js::Value::Type::Str) listed.push_back(it.str);
+                    if (!listed.empty()) {
+                        js::Value hid;
+                        hid.type = js::Value::Type::Arr;
+                        auto hasHid = [&](const std::string& s) {
+                            for (const auto& h : hid.arr)
+                                if (h.str == s) return true;
+                            return false;
+                        };
+                        if (const js::Value* hv = root.path("island.hidden_pages"))
+                            if (hv->type == js::Value::Type::Arr)
+                                for (const auto& it : hv->arr)
+                                    if (it.type == js::Value::Type::Str && !hasHid(it.str))
+                                        hid.arr.push_back(js::Value::string(it.str));
+                        for (const char* page : kAllPages) {
+                            if (std::string(page) == "home") continue;
+                            if (std::find(listed.begin(), listed.end(), page) != listed.end()) continue;
+                            if (!hasHid(page)) hid.arr.push_back(js::Value::string(page));
+                        }
+                        root.set("island.hidden_pages", hid);
+                    }
+                }
+                root.set("ui.pages_migrated", js::Value::boolean(true));
+                pagesMigratedChanged = true;
+            }
         }
         lastSaved_ = nd;
+        // 页面设置迁移结果立即落盘，避免用户尚未改动配置就退出时反复重新推断
+        if (pagesMigratedChanged) save();
     } else {
         // 磁盘上有配置但解析失败：先原样备份一份（不覆盖用户原文件），再回退默认值
         if (existed && !text.empty()) backupRawFile(L"invalid");

@@ -386,7 +386,7 @@ const char* wislandDefaultsJson() {
     }
   ],
   "dock": {
-    "enabled": true,
+    "enabled": false,
     "edge": "bottom",
     "offset": 0.5,
     "edge_margin": 6,

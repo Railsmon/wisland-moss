@@ -128,7 +128,7 @@ private:
     bool isRunning(const std::wstring& exe) const;
 
     // 配置读取
-    bool enabled() const { return !cfg_ || cfg_->root.boolOr("dock.enabled", true); }
+    bool enabled() const { return !cfg_ || cfg_->root.boolOr("dock.enabled", false); }
     std::string edge() const {
         std::string e = cfg_ ? cfg_->root.strOr("dock.edge", "bottom") : "bottom";
         return (e == "left" || e == "right" || e == "top") ? e : "bottom";

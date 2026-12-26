@@ -72,7 +72,7 @@ private:
     int step_ = 0;
     std::string edge_ = "top";
     std::string theme_ = "auto";
-    bool dockOn_ = true;
+    bool dockOn_ = false;
     bool autoOn_ = false;
     bool auto0_ = false;
     bool trackingMouse_ = false;
