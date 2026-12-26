@@ -2,14 +2,17 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <wincrypt.h>
 #include <shlwapi.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <vector>
 
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "crypt32.lib")
 
 namespace {
 
@@ -190,6 +193,120 @@ std::wstring uniqueBackupPath(const std::wstring& dir, const std::wstring& tag) 
     return L"";
 }
 
+// ---------------- M-03：凭据字段 DPAPI 加密落盘 ----------------
+// 磁盘形态：translate.api_key / weather.api_key / mail.imap[].password / usage.providers[].key
+// 统一写成 "dpapi1:<hex>"（CryptProtectData，绑定当前 Windows 用户，禁止 UI 提示）；
+// 内存态（root / snapshot）仍是明文，旧版明文配置加载时自动重写为密文，保证向后兼容。
+constexpr const char* kSecretPrefix = "dpapi1:";
+const char kSecretEntropy[] = "WislandMoss.config.v1";
+
+std::string hexEncode(const unsigned char* data, size_t n) {
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        out.push_back(hex[data[i] >> 4]);
+        out.push_back(hex[data[i] & 0xF]);
+    }
+    return out;
+}
+
+bool hexDecode(const std::string& s, std::vector<unsigned char>& out) {
+    if (s.size() % 2 != 0) return false;
+    out.clear();
+    out.reserve(s.size() / 2);
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < s.size(); i += 2) {
+        int hi = nib(s[i]), lo = nib(s[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back((unsigned char)((hi << 4) | lo));
+    }
+    return true;
+}
+
+// 成功返回 "dpapi1:<hex>"；空输入返回 ""；加密失败返回 ""（调用方据此拒绝落盘，避免回退明文）
+std::string dpapiProtect(const std::string& plain) {
+    if (plain.empty()) return "";
+    DATA_BLOB in{(DWORD)plain.size(), (BYTE*)plain.data()};
+    DATA_BLOB ent{(DWORD)(sizeof(kSecretEntropy) - 1), (BYTE*)kSecretEntropy};
+    DATA_BLOB out{};
+    if (!CryptProtectData(&in, L"Wisland config secret", &ent, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN,
+                          &out))
+        return "";
+    std::string res = kSecretPrefix + hexEncode(out.pbData, out.cbData);
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return res;
+}
+
+// 非 dpapi1: 前缀 = 旧版明文，原样返回（兼容）；解密失败（换用户/换机器/损坏）返回空串
+std::string dpapiUnprotect(const std::string& stored) {
+    const size_t plen = strlen(kSecretPrefix);
+    if (stored.compare(0, plen, kSecretPrefix) != 0) return stored;
+    std::vector<unsigned char> raw;
+    if (!hexDecode(stored.substr(plen), raw) || raw.empty()) return "";
+    DATA_BLOB in{(DWORD)raw.size(), raw.data()};
+    DATA_BLOB ent{(DWORD)(sizeof(kSecretEntropy) - 1), (BYTE*)kSecretEntropy};
+    DATA_BLOB out{};
+    if (!CryptUnprotectData(&in, nullptr, &ent, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return "";
+    std::string res((const char*)out.pbData, out.cbData);
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return res;
+}
+
+// 遍历所有已知凭据字段并应用 fn；返回是否有字段被处理
+template <class Fn>
+void mapSecretFields(js::Value& root, Fn fn) {
+    auto applyTo = [&](js::Value& obj, const char* key) {
+        if (obj.type != js::Value::Type::Obj) return;
+        for (auto& kv : obj.obj) {
+            if (kv.first == key && kv.second.type == js::Value::Type::Str) kv.second.str = fn(kv.second.str);
+        }
+    };
+    if (auto* t = root.path("translate")) applyTo(*t, "api_key");
+    if (auto* w = root.path("weather")) applyTo(*w, "api_key");
+    if (auto* arr = root.path("mail.imap"); arr && arr->type == js::Value::Type::Arr)
+        for (auto& it : arr->arr) applyTo(it, "password");
+    if (auto* arr = root.path("usage.providers"); arr && arr->type == js::Value::Type::Arr)
+        for (auto& it : arr->arr) applyTo(it, "key");
+}
+
+// 内存明文 root → 磁盘密文副本；任何敏感字段加密失败即整体失败（fail-closed）
+bool encodeSecretsForDisk(const js::Value& memRoot, js::Value& diskOut) {
+    diskOut = memRoot;
+    bool fail = false;
+    mapSecretFields(diskOut, [&](const std::string& plain) -> std::string {
+        if (plain.empty()) return plain;
+        if (plain.compare(0, strlen(kSecretPrefix), kSecretPrefix) == 0) return plain;  // 已是密文
+        std::string enc = dpapiProtect(plain);
+        if (enc.empty()) fail = true;
+        return enc;
+    });
+    return !fail;
+}
+
+// 磁盘密文 root → 内存明文；hadPlaintext=true 表示检测到旧版明文或损坏密文，需要重写落盘
+void decodeSecretsInMemory(js::Value& root, bool* hadPlaintext = nullptr) {
+    bool migrated = false;
+    mapSecretFields(root, [&](const std::string& stored) -> std::string {
+        if (stored.empty()) return stored;
+        if (stored.compare(0, strlen(kSecretPrefix), kSecretPrefix) != 0) {
+            migrated = true;  // 旧版明文
+            return stored;
+        }
+        std::string plain = dpapiUnprotect(stored);
+        if (plain.empty()) migrated = true;  // 解密失败：清空该字段并重写，避免把密文当 Key 发送
+        return plain;
+    });
+    if (hadPlaintext) *hadPlaintext = migrated;
+}
+
 js::Value defaultRoot() {
     return js::Value::parse(R"({
   "island": {
@@ -271,6 +388,9 @@ bool Config::load() {
         if (v.type == js::Value::Type::Obj) parseError = false;
     }
     if (!parseError) {
+        // M-03：先把磁盘上的 DPAPI 密文解回内存明文（旧版明文值原样兼容），再参与比较/迁移
+        bool hadPlaintextSecret = false;
+        decodeSecretsInMemory(v, &hadPlaintextSecret);
         const std::string nd = v.dump(2);
         if (nd != prevDump) ++version_;  // 只有内容真的变了才升版本
         root = std::move(v);
@@ -383,9 +503,10 @@ bool Config::load() {
                 pagesMigratedChanged = true;
             }
         }
-        lastSaved_ = nd;
-        // 页面设置迁移结果立即落盘，避免用户尚未改动配置就退出时反复重新推断
-        if (pagesMigratedChanged) save();
+        // 旧版明文凭据：置空 lastSaved_ 强制 save() 以密文重写磁盘
+        lastSaved_ = hadPlaintextSecret ? std::string() : nd;
+        // 页面设置迁移结果 / 凭据加密迁移立即落盘，避免用户尚未改动配置就退出时反复重新推断
+        if (pagesMigratedChanged || hadPlaintextSecret) save();
     } else {
         // 磁盘上有配置但解析失败：先原样备份一份（不覆盖用户原文件），再回退默认值
         if (existed && !text.empty()) backupRawFile(L"invalid");
@@ -401,23 +522,36 @@ bool Config::load() {
 bool Config::save() {
     std::lock_guard<std::recursive_mutex> lk(mx_);
     if (path.empty()) path = pathFromEnv();
-    const std::string text = root.dump(2);
+    const std::string memText = root.dump(2);
     // 同值不写盘、不升版本（避免无意义的磁盘与刷新开销）
-    if (text == lastSaved_ && pathExists(path)) return true;
+    if (memText == lastSaved_ && pathExists(path)) return true;
+    js::Value disk;
+    if (!encodeSecretsForDisk(root, disk)) return false;  // 加密失败拒绝落盘明文
+    const std::string text = disk.dump(2);
     if (!atomicWrite(path, text)) return false;
-    lastSaved_ = text;
+    lastSaved_ = memText;
     ++version_;
     return true;
+}
+
+std::string Config::dumpEncrypted() const {
+    std::lock_guard<std::recursive_mutex> lk(mx_);
+    js::Value disk;
+    if (!encodeSecretsForDisk(root, disk)) return root.dump(2);
+    return disk.dump(2);
 }
 
 bool Config::backup(const std::wstring& tag, std::wstring* outPath) {
     std::lock_guard<std::recursive_mutex> lk(mx_);
     if (path.empty()) path = pathFromEnv();
-    const std::string text = root.dump(2);
+    js::Value disk;
+    if (!encodeSecretsForDisk(root, disk)) return false;
+    const std::string text = disk.dump(2);  // 备份与主配置同样只写 DPAPI 密文
     // 整个“快照 -> 写 config.json -> 写备份”动作都在锁内完成，避免并发 save() 被旧快照覆盖
     if (!atomicWrite(path, text)) return false;
-    if (text != lastSaved_) {
-        lastSaved_ = text;
+    const std::string memText = root.dump(2);
+    if (memText != lastSaved_) {
+        lastSaved_ = memText;
         ++version_;
     }
     const std::wstring dir = backupDir();
@@ -453,14 +587,22 @@ bool Config::applyValidated(const js::Value& merged) {
     if (path.empty()) path = pathFromEnv();
     js::Value old = root;
     std::string oldSaved = lastSaved_;
-    root = merged;
-    const std::string text = root.dump(2);
-    if (!atomicWrite(path, text)) {
+    js::Value next = merged;
+    decodeSecretsInMemory(next);  // 导入的配置可能带 DPAPI 密文，解回内存明文
+    root = std::move(next);
+    js::Value disk;
+    if (!encodeSecretsForDisk(root, disk)) {  // 加密失败：回滚，不落盘明文
+        root = old;
+        lastSaved_ = oldSaved;
+        return false;
+    }
+    const std::string memText = root.dump(2);
+    if (!atomicWrite(path, disk.dump(2))) {
         root = old;          // 保存失败回滚内存，确保不破坏当前配置
         lastSaved_ = oldSaved;
         return false;
     }
-    lastSaved_ = text;
+    lastSaved_ = memText;
     ++version_;
     return true;
 }

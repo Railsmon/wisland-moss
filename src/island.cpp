@@ -4,6 +4,7 @@
 #include "ipc.h"
 #include "settings.h"
 #include "redact.h"
+#include "urlpolicy.h"
 #include "proc_util.h"
 #include "styled_menu.h"
 #include "theme.h"
@@ -231,22 +232,30 @@ std::string httpGetEx(const std::wstring& url, const std::wstring& headers, DWOR
     HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
     if (con) {
         std::wstring fullPath = std::wstring(path) + extra;
-        HINTERNET req = WinHttpOpenRequest(con, L"GET", fullPath.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                           WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
-        if (req) {
-            DWORD sec = SECURITY_FLAG_IGNORE_REVOCATION;
-            WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec));
+        // L-04：默认保留证书吊销检查；只有遇到“吊销服务器不可达”的明确失败码才放宽重试一次
+        auto attempt = [&](bool relaxRevocation, DWORD& lastErr) -> bool {
+            lastErr = 0;
+            HINTERNET req = WinHttpOpenRequest(con, L"GET", fullPath.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                               WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
+            if (!req) {
+                lastErr = GetLastError();
+                return false;
+            }
+            if (relaxRevocation) {
+                DWORD sec = SECURITY_FLAG_IGNORE_REVOCATION;
+                WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec));
+            }
             std::wstring hdr = headers;
             while (!hdr.empty() && (hdr.back() == L'\r' || hdr.back() == L'\n')) hdr.pop_back();
             if (g_islandBgStop.load()) {
                 WinHttpCloseHandle(req);
-                WinHttpCloseHandle(con);
-                WinHttpCloseHandle(ses);
-                return out;
+                return false;
             }
+            bool ok = false;
             if (WinHttpSendRequest(req, hdr.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdr.c_str(),
                                    hdr.empty() ? 0 : (DWORD)hdr.size(), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(req, nullptr)) {
+                ok = true;
                 DWORD st = 0, sl = sizeof(st);
                 if (WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                         WINHTTP_HEADER_NAME_BY_INDEX, &st, &sl, WINHTTP_NO_HEADER_INDEX)) {
@@ -258,8 +267,17 @@ std::string httpGetEx(const std::wstring& url, const std::wstring& headers, DWOR
                     out.append(buf, rd);
                     if (out.size() > 512 * 1024) break;
                 }
+            } else {
+                lastErr = GetLastError();
             }
             WinHttpCloseHandle(req);
+            return ok;
+        };
+        DWORD e = 0;
+        bool sent = attempt(false, e);
+        if (!sent && https && e == 12175 /* ERROR_WINHTTP_SECURE_CERT_REV_FAILED */) {
+            out.clear();
+            sent = attempt(true, e);
         }
         WinHttpCloseHandle(con);
     }
@@ -991,12 +1009,17 @@ std::wstring probeCustomProvider(const UsageJob& job) {
     while (!url.empty() && url.back() == '/') url.pop_back();
     std::string key = trimA(uWtoUtf8(trimW(job.prov.key)));
     if (url.empty() || key.empty()) return L"未配置地址或 Key";
+    // M-01：自定义额度接口同样只允许 HTTPS；本机回环 http 可用但不发送 Key
+    urlpolicy::Kind uk = urlpolicy::classify(url);
+    if (uk == urlpolicy::Kind::Insecure || uk == urlpolicy::Kind::Invalid)
+        return L"接口地址必须使用 HTTPS（明文 HTTP 会泄露 API Key），请修改服务地址";
+    bool sendAuth = urlpolicy::maySendCredentials(uk);
     for (const char* ep : {"/user/balance", "/dashboard/billing/credit_grants"}) {
         DWORD st = 0;
-        std::string body = httpGetEx(utf8toW(url + ep),
-                                     L"Authorization: Bearer " + utf8toW(key) +
-                                         L"\r\nUser-Agent: wisland-moss/0.1.0\r\nAccept: application/json\r\n",
-                                     &st, 4000);
+        std::string hdr;
+        if (sendAuth) hdr += "Authorization: Bearer " + key + "\r\n";
+        hdr += "User-Agent: wisland-moss/0.1.0\r\nAccept: application/json\r\n";
+        std::string body = httpGetEx(utf8toW(url + ep), utf8toW(hdr), &st, 4000);
         if (st < 200 || st >= 300 || body.empty()) continue;
         js::Value d = js::Value::parse(body, nullptr);
         if (d.type != js::Value::Type::Obj) continue;
@@ -1020,13 +1043,13 @@ std::wstring probeCustomProvider(const UsageJob& job) {
         }
     }
     DWORD st = 0;
-    if (url.find("generativelanguage.googleapis.com") != std::string::npos) {
+    if (sendAuth && url.find("generativelanguage.googleapis.com") != std::string::npos) {
         httpGetEx(utf8toW(url + "/v1beta/models?key=" + key), L"User-Agent: wisland-moss/0.1.0\r\n", &st, 4000);
     } else {
-        httpGetEx(utf8toW(url + "/models"),
-                  L"Authorization: Bearer " + utf8toW(key) +
-                      L"\r\nUser-Agent: wisland-moss/0.1.0\r\nAccept: application/json\r\n",
-                  &st, 4000);
+        std::wstring hdr = sendAuth ? (L"Authorization: Bearer " + utf8toW(key) +
+                                        L"\r\nUser-Agent: wisland-moss/0.1.0\r\nAccept: application/json\r\n")
+                                     : std::wstring(L"User-Agent: wisland-moss/0.1.0\r\nAccept: application/json\r\n");
+        httpGetEx(utf8toW(url + "/models"), hdr, &st, 4000);
     }
     if (st >= 200 && st < 400) return L"接口正常（HTTP " + std::to_wstring(st) + L"）";
     return st ? (L"查询失败：HTTP " + std::to_wstring(st)) : L"查询失败：网络不可达";
@@ -7372,7 +7395,7 @@ static int metricBrightness() {
     static BOOL(WINAPI * pVcpGet)(HANDLE, BYTE, LPDWORD, LPDWORD, LPDWORD) = nullptr;
     static BOOL(WINAPI * pFree)(DWORD, PhysMon*) = nullptr;
     if (!dll) {
-        dll = LoadLibraryW(L"dxva2.dll");
+        dll = LoadLibraryExW(L"dxva2.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (dll) {
             pCount = (BOOL(WINAPI*)(HMONITOR, LPDWORD))GetProcAddress(dll, "GetNumberOfPhysicalMonitorsFromHMONITOR");
             pGet = (BOOL(WINAPI*)(HMONITOR, DWORD, PhysMon*))GetProcAddress(dll, "GetPhysicalMonitorsFromHMONITOR");
@@ -7431,7 +7454,7 @@ static bool metricSetBrightness(int pct, Config* cfg) {
     static BOOL(WINAPI * pVcpSet)(HANDLE, BYTE, DWORD) = nullptr;
     static BOOL(WINAPI * pFree)(DWORD, PhysMon*) = nullptr;
     if (!dll) {
-        dll = LoadLibraryW(L"dxva2.dll");
+        dll = LoadLibraryExW(L"dxva2.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (dll) {
             pCount = (BOOL(WINAPI*)(HMONITOR, LPDWORD))GetProcAddress(dll, "GetNumberOfPhysicalMonitorsFromHMONITOR");
             pGet = (BOOL(WINAPI*)(HMONITOR, DWORD, PhysMon*))GetProcAddress(dll, "GetPhysicalMonitorsFromHMONITOR");
@@ -14031,15 +14054,23 @@ void Island::transWorker(std::shared_ptr<TransCtx> ctx, int rid, std::string tex
             ctx->dirty.store(true);
         }
     };
-    if (key.empty()) {
+    // M-01：接口地址安全策略。明文 HTTP 会把 Bearer Key 暴露在网络上：
+    //   https 正常携带 Key；本机回环 http 仅用于本地模型，且不发送 Authorization；其余 http 直接拒绝。
+    std::string baseNorm = urlpolicy::normalizeBase(base);
+    urlpolicy::Kind uk = urlpolicy::classify(baseNorm);
+    if (uk == urlpolicy::Kind::Insecure || uk == urlpolicy::Kind::Invalid) {
+        fail("接口地址必须使用 HTTPS：明文 HTTP 会泄露 API Key，请在设置中修改接口地址");
+        return;
+    }
+    bool secure = (uk == urlpolicy::Kind::Https);
+    bool sendAuth = urlpolicy::maySendCredentials(uk);
+    if (sendAuth && key.empty()) {
         fail("未设置 DeepSeek API Key");
         return;
     }
     // 解析 base url
-    bool secure = true;
-    std::string u = base;
+    std::string u = baseNorm;
     if (u.rfind("http://", 0) == 0) {
-        secure = false;
         u = u.substr(7);
     } else if (u.rfind("https://", 0) == 0) {
         u = u.substr(8);
@@ -14106,8 +14137,9 @@ void Island::transWorker(std::shared_ptr<TransCtx> ctx, int rid, std::string tex
     std::string body = payload.dump();
 
     std::wstring hostW = utf8toW(host), pathW = utf8toW(endpoint);
-    std::wstring hdr = L"Content-Type: application/json\r\nAuthorization: Bearer " + utf8toW(key) +
-                       L"\r\nAccept: text/event-stream\r\n";
+    std::wstring hdr = L"Content-Type: application/json\r\n";
+    if (sendAuth) hdr += L"Authorization: Bearer " + utf8toW(key) + L"\r\n";
+    hdr += L"Accept: text/event-stream\r\n";
     HINTERNET hInet = InternetOpenW(L"Wisland/1.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
     if (!hInet) {
         fail("网络初始化失败");

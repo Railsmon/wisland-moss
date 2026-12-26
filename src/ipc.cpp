@@ -7,12 +7,48 @@
 #include <thread>
 #include <vector>
 
+#include <sddl.h>  // L-02：ConvertSidToStringSidW / ConvertStringSecurityDescriptorToSecurityDescriptorW
+
 #include "json.h"
 #include "redact.h"
+
+#pragma comment(lib, "advapi32.lib")
 
 namespace ipc {
 
 namespace {
+
+// L-02：命名管道显式 ACL，只允许 SYSTEM / Administrators / 当前用户
+std::wstring pipeSddl() {
+    static std::wstring cached;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+        HANDLE tok = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+            DWORD len = 0;
+            GetTokenInformation(tok, TokenUser, nullptr, 0, &len);
+            if (len > 0) {
+                std::vector<unsigned char> buf(len);
+                if (GetTokenInformation(tok, TokenUser, buf.data(), len, &len)) {
+                    auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+                    LPWSTR sidStr = nullptr;
+                    if (ConvertSidToStringSidW(tu->User.Sid, &sidStr) && sidStr) {
+                        sddl += L"(A;;GA;;;";
+                        sddl += sidStr;
+                        sddl += L")";
+                        LocalFree(sidStr);
+                    }
+                }
+            }
+            CloseHandle(tok);
+        }
+        // 兜底：无法取得用户 SID 时退化为“所有者拥有完全控制”（管道由当前用户创建）
+        if (sddl == L"D:P(A;;GA;;;SY)(A;;GA;;;BA)") sddl += L"(A;;GA;;;OW)";
+        cached = sddl;
+    });
+    return cached;
+}
 
 std::string trimAscii(const std::string& s) {
     size_t a = 0, b = s.size();
@@ -454,10 +490,20 @@ void Server::run() {
         }
         CloseHandle(h);
     };
+    std::wstring sddl = pipeSddl();
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) sd = nullptr;
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+
+    constexpr size_t kMaxRequestBytes = 64 * 1024;  // L-02：单次请求上限 64KB
     while (running_.load()) {
         HANDLE h = CreateNamedPipeW(path.c_str(), PIPE_ACCESS_DUPLEX,
-                                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES,
-                                    4096, 4096, 0, nullptr);
+                                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                    PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, sd ? &sa : nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             Sleep(100);
             continue;
@@ -486,6 +532,7 @@ void Server::run() {
         }
         // 读请求：非阻塞轮询，最多等 600ms（JSON 可能被拆成几段到达）
         std::string buf;
+        bool tooLarge = false;
         ULONGLONG t0 = GetTickCount64();
         while (running_.load() && GetTickCount64() - t0 < 600) {
             DWORD avail = 0;
@@ -495,6 +542,10 @@ void Server::run() {
                 DWORD got = 0;
                 DWORD want = avail < sizeof(tmp) ? avail : (DWORD)sizeof(tmp);
                 if (!ReadFile(h, tmp, want, &got, nullptr) || got == 0) break;
+                if (buf.size() + got > kMaxRequestBytes) {  // 超限请求：立即断开，不再读入
+                    tooLarge = true;
+                    break;
+                }
                 buf.append(tmp, got);
                 if (requestComplete(buf)) break;
             } else if (requestComplete(buf)) {
@@ -502,6 +553,10 @@ void Server::run() {
             } else {
                 Sleep(10);
             }
+        }
+        if (tooLarge) {
+            cleanupPipe(h);
+            continue;
         }
         Parsed req = parseRequest(buf);
 
@@ -622,6 +677,7 @@ void Server::run() {
         Sleep(req.legacy && okFinal ? 120 : 30);
         cleanupPipe(h);
     }
+    if (sd) LocalFree(sd);
     // 线程退出前清理当前管道句柄
     {
         std::lock_guard<std::mutex> lk(mx_);

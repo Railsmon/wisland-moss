@@ -1,7 +1,7 @@
 [Setup]
 AppId={{AC875173-B628-420D-9BD5-CE4CA81AF3F9}
 AppName=Wisland
-AppVersion=0.5.8
+AppVersion=0.5.9
 AppPublisher=Wisland
 AppPublisherURL=https://github.com/Railsmon/wisland-moss
 AppSupportURL=https://github.com/Railsmon/wisland-moss
@@ -14,7 +14,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir=D:\wisland-cpp\dist
-OutputBaseFilename=wsl-moss-0.5.8-windows-x64-setup
+OutputBaseFilename=wsl-moss-0.5.9-windows-x64-setup
 SetupIconFile=D:\wisland-cpp\src\app.ico
 UninstallDisplayIcon={app}\runtime\灵动moss.exe
 UninstallDisplayName=Wisland
@@ -26,12 +26,12 @@ RestartApplications=no
 AppMutex=WislandCpp.SingleInstance
 AllowNoIcons=yes
 SetupLogging=yes
-VersionInfoVersion=0.5.8.0
-VersionInfoTextVersion=0.5.8
-VersionInfoProductVersion=0.5.8.0
+VersionInfoVersion=0.5.9.0
+VersionInfoTextVersion=0.5.9
+VersionInfoProductVersion=0.5.9.0
 VersionInfoProductName=灵动moss
 VersionInfoCompany=Wisland
-VersionInfoDescription=灵动moss 0.5.8 安装程序
+VersionInfoDescription=灵动moss 0.5.9 安装程序
 
 [Languages]
 Name: "chinese"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"

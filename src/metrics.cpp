@@ -49,12 +49,13 @@ fnPower pPowerLimit = nullptr;
 fnMem pMem = nullptr;
 
 HMODULE loadNvml() {
-    HMODULE m = LoadLibraryW(L"nvml.dll");
+    // L-03：nvml.dll 只从 System32 加载，避免应用目录/当前目录同名 DLL 劫持
+    HMODULE m = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (m) return m;
     wchar_t sys[MAX_PATH]{};
     GetSystemDirectoryW(sys, MAX_PATH);
     std::wstring p = std::wstring(sys) + L"\\nvml.dll";
-    return LoadLibraryW(p.c_str());
+    return LoadLibraryExW(p.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
 double readFreqMHz() {

@@ -4,6 +4,7 @@
 #endif
 #include <winsock2.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <propsys.h>
@@ -27,8 +28,11 @@
 #include <cwchar>
 #include <fstream>
 #include <functional>
+#include <mutex>
+#include <vector>
 
 #pragma comment(lib, "wininet.lib")
+#pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "propsys.lib")
 #pragma comment(lib, "ole32.lib")
 
@@ -155,7 +159,8 @@ HMODULE lLoadSherpa() {
             if (m) return m;
         }
     }
-    return LoadLibraryW(L"sherpa-onnx-c-api.dll");
+    // L-03：兜底只从应用目录加载，不再按当前目录/默认搜索路径查找同名 DLL
+    return LoadLibraryExW(L"sherpa-onnx-c-api.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
 }
 
 struct Sherpa {
@@ -725,6 +730,111 @@ long long lFileSize(const std::wstring& p) {
     return ((long long)d.nFileSizeHigh << 32) | d.nFileSizeLow;
 }
 
+// ---------------- M-02：实时字幕模型固定校验表 ----------------
+// 5 个文件的大小与 SHA-256 均已对照上游 HuggingFace 仓库（LFS oid / 实际下载内容）核对。
+// 无论下载源是 huggingface / hf-mirror / 自定义 HF_ENDPOINT / GitHub 回退地址，落盘前与加载前都必须匹配。
+struct LiveModelPin {
+    const wchar_t* rel;
+    long long size;
+    const char* sha256;
+};
+const LiveModelPin kLivePins[5] = {
+    {L"silero_vad.onnx", 643854,
+     "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"},
+    {L"haas-ja-v1.0-int8\\tokens.txt", 28704,
+     "ec78b13c5d9f156cf0d5fdbd6b5aec5785680f319c92630c11d5d11b14b83a84"},
+    {L"haas-ja-v1.0-int8\\decoder.int8.onnx", 3999407,
+     "908f927904f173b887df5c8b856a0111b813371f92971084ec8bc1eaff996dfa"},
+    {L"haas-ja-v1.0-int8\\joiner.int8.onnx", 3057993,
+     "bbd7583a0cad71cc5314d2076057cf7a36de62f9298f708211d9584a6dbbf196"},
+    {L"haas-ja-v1.0-int8\\encoder.int8.onnx", 652283116,
+     "3c9223f05eb8fb24901709c8b56cfe56459fa01f6702c824085ca16fd979e16f"},
+};
+
+std::wstring lBaseName(const std::wstring& p) {
+    size_t s = p.find_last_of(L"\\/");
+    return s == std::wstring::npos ? p : p.substr(s + 1);
+}
+
+bool lSha256FileHex(const std::wstring& path, std::string& outHex) {
+    outHex.clear();
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    bool ok = false;
+    DWORD objLen = 0, cb = 0, hashLen = 0;
+    std::vector<unsigned char> obj;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) goto done;
+    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objLen, sizeof(objLen), &cb, 0) != 0) goto done;
+    if (BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, (PUCHAR)&hashLen, sizeof(hashLen), &cb, 0) != 0) goto done;
+    obj.resize(objLen);
+    if (BCryptCreateHash(alg, &hash, obj.data(), objLen, nullptr, 0, 0) != 0) goto done;
+    {
+        std::vector<unsigned char> buf(1 << 20);
+        DWORD got = 0;
+        while (ReadFile(f, buf.data(), (DWORD)buf.size(), &got, nullptr) && got > 0) {
+            if (BCryptHashData(hash, buf.data(), got, 0) != 0) goto done;
+        }
+        std::vector<unsigned char> dig(hashLen ? hashLen : 32);
+        if (BCryptFinishHash(hash, dig.data(), (DWORD)dig.size(), 0) != 0) goto done;
+        static const char* hex = "0123456789abcdef";
+        outHex.reserve(dig.size() * 2);
+        for (unsigned char b : dig) {
+            outHex.push_back(hex[b >> 4]);
+            outHex.push_back(hex[b & 0xF]);
+        }
+        ok = true;
+    }
+done:
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    CloseHandle(f);
+    return ok;
+}
+
+// 校验缓存：按 路径+大小+修改时间 缓存结果，避免每次 UI 刷新都重算 650MB 的大文件摘要
+struct LModelVerifyCache {
+    std::wstring path;
+    long long size = 0;
+    DWORD mtimeLo = 0, mtimeHi = 0;
+    bool ok = false;
+};
+std::mutex gModelVerifyMx;
+std::vector<LModelVerifyCache> gModelVerifyCache;
+
+bool lVerifyPinnedModel(const std::wstring& path, const LiveModelPin& pin) {
+    WIN32_FILE_ATTRIBUTE_DATA ad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &ad)) return false;
+    if (ad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+    long long sz = ((long long)ad.nFileSizeHigh << 32) | ad.nFileSizeLow;
+    if (sz != pin.size) return false;
+    {
+        std::lock_guard<std::mutex> lk(gModelVerifyMx);
+        for (const auto& c : gModelVerifyCache) {
+            if (c.path == path && c.size == sz && c.mtimeLo == ad.ftLastWriteTime.dwLowDateTime &&
+                c.mtimeHi == ad.ftLastWriteTime.dwHighDateTime)
+                return c.ok;
+        }
+    }
+    std::string hex;
+    bool ok = lSha256FileHex(path, hex) && hex == pin.sha256;
+    {
+        std::lock_guard<std::mutex> lk(gModelVerifyMx);
+        if (gModelVerifyCache.size() > 64) gModelVerifyCache.clear();
+        gModelVerifyCache.push_back(
+            LModelVerifyCache{path, sz, ad.ftLastWriteTime.dwLowDateTime, ad.ftLastWriteTime.dwHighDateTime, ok});
+    }
+    return ok;
+}
+
+bool lVerifyAllHaasModels(const std::wstring& root) {
+    for (const auto& pin : kLivePins)
+        if (!lVerifyPinnedModel(root + L"\\" + pin.rel, pin)) return false;
+    return true;
+}
+
 void lEnsureDir(const std::wstring& dir) {
     if (dir.empty()) return;
     std::wstring cur;
@@ -1149,50 +1259,36 @@ std::wstring LiveService::defaultDeviceName(const std::string& source) {
 
 bool LiveService::modelsAvailable(std::wstring* detail) {
     std::wstring root = lModelsRoot(nullptr);
-    std::wstring dir = root + L"\\" + kHaasDir;
-    std::wstring vad = root + L"\\silero_vad.onnx";
-    bool enc = lFileExists(dir + L"\\encoder.int8.onnx");
-    bool dec = lFileExists(dir + L"\\decoder.int8.onnx");
-    bool joi = lFileExists(dir + L"\\joiner.int8.onnx");
-    bool tok = lFileExists(dir + L"\\tokens.txt");
-    bool ok = enc && dec && joi && tok && lFileExists(vad);
-    if (detail) {
-        if (!enc) *detail = L"缺少模型文件 encoder.int8.onnx";
-        else if (!dec) *detail = L"缺少模型文件 decoder.int8.onnx";
-        else if (!joi) *detail = L"缺少模型文件 joiner.int8.onnx";
-        else if (!tok) *detail = L"缺少模型文件 tokens.txt";
-        else if (!lFileExists(vad)) *detail = L"缺少模型文件 silero_vad.onnx";
-        else *detail = L"就绪";
+    bool ok = true;
+    std::wstring why = L"就绪";
+    for (const auto& pin : kLivePins) {
+        std::wstring p = root + L"\\" + pin.rel;
+        if (!lFileExists(p)) {
+            ok = false;
+            why = L"缺少模型文件 " + lBaseName(pin.rel);
+            break;
+        }
+        // M-02：仅有文件不够，必须与固定 SHA-256/大小一致（截断、串包、被替换都视为未就绪）
+        if (!lVerifyPinnedModel(p, pin)) {
+            ok = false;
+            why = L"模型文件校验未通过（下载不完整或被替换）：" + lBaseName(pin.rel);
+            break;
+        }
     }
+    if (detail) *detail = why;
     return ok;
 }
 
 LiveModelInfo LiveService::modelInfo() const {
-    struct MF {
-        const wchar_t* rel;
-        long long size;
-    };
-    static const MF kFiles[5] = {
-        {L"silero_vad.onnx", 644000},
-        {L"haas-ja-v1.0-int8\\tokens.txt", 28704},
-        {L"haas-ja-v1.0-int8\\decoder.int8.onnx", 3999407},
-        {L"haas-ja-v1.0-int8\\joiner.int8.onnx", 3057993},
-        {L"haas-ja-v1.0-int8\\encoder.int8.onnx", 652283116},
-    };
     LiveModelInfo out;
     out.totalMb = 660;
     std::wstring root = lModelsRoot(cfg_);
-    for (const auto& f : kFiles) {
-        WIN32_FILE_ATTRIBUTE_DATA ad{};
-        bool ok = false;
-        std::wstring p = root + L"\\" + f.rel;
-        if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &ad)) {
-            long long sz = ((long long)ad.nFileSizeHigh << 32) | ad.nFileSizeLow;
-            ok = sz >= (long long)(f.size * 0.9);
-        }
+    for (const auto& pin : kLivePins) {
+        // M-02：按固定大小 + SHA-256 判定（带缓存），不再用“≥90% 大小”猜测
+        bool ok = lVerifyPinnedModel(root + L"\\" + pin.rel, pin);
         if (!ok) {
             out.missingCount++;
-            out.missingMb += (int)(f.size / 1000000);
+            out.missingMb += (int)(pin.size / 1000000);
         }
     }
     out.ready = out.missingCount == 0;
@@ -1369,7 +1465,7 @@ void LiveService::startDownload() {
         long long approx;
     };
     static const DlF kFiles[5] = {
-        {L"silero_vad.onnx", "R4kSo1997/sherpa-onnx-silero-vad-v5", "silero_vad.onnx", 644000},
+        {L"silero_vad.onnx", "R4kSo1997/sherpa-onnx-silero-vad-v5", "silero_vad.onnx", 643854},
         {L"haas-ja-v1.0-int8\\tokens.txt", "csukuangfj/sherpa-onnx-nemo-haas-ja-v1.0-int8",
          "tokens.txt", 28704},
         {L"haas-ja-v1.0-int8\\decoder.int8.onnx", "csukuangfj/sherpa-onnx-nemo-haas-ja-v1.0-int8",
@@ -1380,8 +1476,10 @@ void LiveService::startDownload() {
          "encoder.int8.onnx", 652283116},
     };
     std::vector<int> todo;
-    for (int i = 0; i < (int)(sizeof(kFiles) / sizeof(kFiles[0])); ++i)
-        if (!lFileExists(root + L"\\" + kFiles[i].rel)) todo.push_back(i);
+    for (int i = 0; i < (int)(sizeof(kFiles) / sizeof(kFiles[0])); ++i) {
+        // M-02：已存在但大小/摘要不符（截断、串包、被替换）也视为缺失，重新下载
+        if (!lVerifyPinnedModel(root + L"\\" + kFiles[i].rel, kLivePins[i])) todo.push_back(i);
+    }
     if (todo.empty()) return;
     long long total = 0;
     for (int i : todo) total += kFiles[i].approx;
@@ -1428,7 +1526,8 @@ void LiveService::startDownload() {
         if (const char* he = getenv("HF_ENDPOINT")) {
             std::string e = lTrimAscii(he);
             while (!e.empty() && e.back() == '/') e.pop_back();
-            if (!e.empty()) eps.push_back(e);
+            // M-02：自定义镜像只接受 HTTPS，避免下载过程被篡改（摘要校验仍是最终防线）
+            if (e.rfind("https://", 0) == 0) eps.push_back(e);
         }
         const char* order[2] = {prox ? "https://huggingface.co" : "https://hf-mirror.com",
                                 prox ? "https://hf-mirror.com" : "https://huggingface.co"};
@@ -1485,16 +1584,30 @@ void LiveService::startDownload() {
                     return;
                 }
                 if (r == 2) {
-                    DeleteFileW(dest.c_str());
-                    if (MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING)) got = true;
-                    else code = GetLastError();
+                    // M-02：416 仅在分片确实完整且摘要匹配时才接受（服务器可能把残缺分片当成完整）
+                    if (lVerifyPinnedModel(part, kLivePins[idx])) {
+                        DeleteFileW(dest.c_str());
+                        if (MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING)) got = true;
+                        else code = GetLastError();
+                    } else {
+                        DeleteFileW(part.c_str());
+                        code = 0;
+                        lastErr = "模型文件校验失败，已丢弃损坏分片";
+                    }
                 } else if (r == 0) {
-                    DeleteFileW(dest.c_str());
-                    if (MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING)) got = true;
-                    else code = GetLastError();
+                    // M-02：下载完成后必须大小 + SHA-256 匹配固定值，否则删除分片并换下一个源重试
+                    if (lVerifyPinnedModel(part, kLivePins[idx])) {
+                        DeleteFileW(dest.c_str());
+                        if (MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING)) got = true;
+                        else code = GetLastError();
+                    } else {
+                        DeleteFileW(part.c_str());
+                        code = 0;
+                        lastErr = "模型文件校验失败，已丢弃损坏分片";
+                    }
                 }
                 if (got) break;
-                lastErr = std::string("网络错误 ") + std::to_string((unsigned long)code);
+                if (code != 0) lastErr = std::string("网络错误 ") + std::to_string((unsigned long)code);
             }
             if (!got) {
                 finishFail(lastErr);
@@ -1653,7 +1766,17 @@ void LiveService::runWorker() {
     std::wstring legacyDir = I.modelsRoot + L"\\" + kLegacyDir;
     I.modelPath = useHaas ? (haasDir + L"\\encoder.int8.onnx") : (legacyDir + L"\\model.int8.onnx");
     I.tokensPath = useHaas ? (haasDir + L"\\tokens.txt") : (legacyDir + L"\\tokens.txt");
-    if (!lFileExists(I.vadPath) || !lFileExists(I.modelPath) || !lFileExists(I.tokensPath)) {
+    if (useHaas) {
+        // M-02：启动加载前校验全部固定摘要，避免加载被替换/损坏的模型
+        if (!lVerifyAllHaasModels(I.modelsRoot) || !lFileExists(I.vadPath)) {
+            setDiag(L"", L"模型校验失败", transOn_ ? L"" : L"未配置 API Key", L"队列空闲");
+            setError(L"实时字幕模型文件缺失或校验未通过，请重新下载模型：" + I.modelsRoot);
+            setStatus(L"启动失败");
+            running_.store(false);
+            stop_.store(true);
+            return;
+        }
+    } else if (!lFileExists(I.vadPath) || !lFileExists(I.modelPath) || !lFileExists(I.tokensPath)) {
         setDiag(L"", L"缺少", transOn_ ? L"" : L"未配置 API Key", L"队列空闲");
         setError(L"缺少实时字幕模型文件：" + I.modelsRoot);
         setStatus(L"启动失败");

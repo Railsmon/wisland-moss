@@ -45,6 +45,7 @@ src/camera.cpp
     src/overlay.cpp
     src/redact.cpp
     src/proc_util.cpp
+    src/urlpolicy.cpp
     src/lhm.cpp
 )
 

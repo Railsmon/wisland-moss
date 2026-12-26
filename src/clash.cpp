@@ -106,7 +106,18 @@ struct HttpResult {
     int status = 0;
     std::string body;
     bool transportOk = false;
+    std::wstring error;
 };
+
+// L-01：Clash 外部控制器含 secret，非回环地址禁止明文 HTTP；https 自签不做豁免（失败即视为未运行）
+bool clashLoopbackHost(const std::wstring& hIn) {
+    std::wstring h;
+    for (wchar_t c : hIn) h.push_back((c >= L'A' && c <= L'Z') ? (wchar_t)(c - L'A' + L'a') : c);
+    if (h.rfind(L"[::1]", 0) == 0 || h == L"::1") return true;
+    if (h.rfind(L"localhost", 0) == 0) return true;
+    if (h.rfind(L"127.", 0) == 0) return true;
+    return false;
+}
 
 std::wstring findPipe(const std::wstring& configured) {
     std::wstring wantBase;
@@ -262,16 +273,50 @@ HttpResult httpRequest(const std::wstring& hostPort, const std::wstring& secret,
                        const std::string& path, const std::string* body, int timeoutMs) {
     HttpResult res;
     std::wstring host = hostPort;
-    if (host.rfind(L"http://", 0) == 0) host = host.substr(7);
+    bool secure = false, explicitScheme = false;
+    if (host.rfind(L"https://", 0) == 0) {
+        secure = true;
+        explicitScheme = true;
+        host = host.substr(8);
+    } else if (host.rfind(L"http://", 0) == 0) {
+        explicitScheme = true;
+        host = host.substr(7);
+    }
     if (!host.empty() && host.back() == '/') host.pop_back();
-    INTERNET_PORT port = 80;
-    size_t c = host.rfind(L':');
-    if (c != std::wstring::npos) {
-        int p = _wtoi(host.substr(c + 1).c_str());
-        if (p > 0) port = (INTERNET_PORT)p;
-        host = host.substr(0, c);
+    INTERNET_PORT port = secure ? 443 : 80;
+    bool explicitPort = false;
+    std::wstring portPart;
+    if (!host.empty() && host.front() == L'[') {
+        // IPv6 字面量：[::1]:9090
+        size_t rb = host.find(L']');
+        if (rb != std::wstring::npos && rb + 1 < host.size() && host[rb + 1] == L':') {
+            portPart = host.substr(rb + 2);
+            host = host.substr(0, rb + 1);
+        }
+    } else {
+        size_t c = host.rfind(L':');
+        if (c != std::wstring::npos) {
+            portPart = host.substr(c + 1);
+            host = host.substr(0, c);
+        }
+    }
+    if (!portPart.empty()) {
+        int p = _wtoi(portPart.c_str());
+        if (p > 0) {
+            port = (INTERNET_PORT)p;
+            explicitPort = true;
+        }
     }
     if (host.empty()) return res;
+    // L-01：显式 http:// 仅允许本机回环；非回环无协议头按 HTTPS；显式 http:// 远程地址直接拒绝
+    if (!secure && !clashLoopbackHost(host)) {
+        if (explicitScheme) {
+            res.error = L"已拒绝明文 HTTP 远程控制器（会泄露 secret），请使用 https:// 或本机地址";
+            return res;
+        }
+        secure = true;
+        if (!explicitPort) port = 443;
+    }
     HINTERNET ses = WinHttpOpen(L"Wisland/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
                                 WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return res;
@@ -283,7 +328,7 @@ HttpResult httpRequest(const std::wstring& hostPort, const std::wstring& secret,
     }
     std::wstring wpath = utf8ToW(path);
     HINTERNET req = WinHttpOpenRequest(con, method.c_str(), wpath.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                       WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+                                       WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
     if (!req) {
         WinHttpCloseHandle(con);
         WinHttpCloseHandle(ses);
@@ -519,7 +564,7 @@ struct ClashService::Impl {
             if (!h.empty() && h[0] == L':') h = L"127.0.0.1" + h;
             size_t p;
             while ((p = h.find(L"0.0.0.0")) != std::wstring::npos) h.replace(p, 7, L"127.0.0.1");
-            if (h.rfind(L"http://", 0) == 0) h = h.substr(7);
+            // L-01：保留协议头交给 httpRequest 判定（远程 http:// 会被拒绝，非回环缺省按 https）
             HttpResult r = httpRequest(h, secret, L"GET", "/version", nullptr, 1000);
             if (r.transportOk && r.status < 500) {
                 hostPort = h;
@@ -561,7 +606,7 @@ struct ClashService::Impl {
         if (!h.transportOk) {
             transport = false;
             pipeMode = false;
-            r.error = L"Clash 未运行";
+            r.error = h.error.empty() ? L"Clash 未运行" : h.error;
             return r;
         }
         r.status = h.status;

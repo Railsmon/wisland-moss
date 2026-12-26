@@ -31,7 +31,23 @@ void resetBackgroundChecks();
 
 std::wstring sha256File(const std::wstring& path);
 bool verifySha256(const std::wstring& path, const std::wstring& expected);
+
+// H-01：更新链路 fail-closed 校验（供单测与下载前检查复用）
+bool isHexSha256(const std::wstring& s);                // 必须恰好 64 位十六进制
+std::wstring normalizeSha256(const std::wstring& raw);  // 去空白/小写/去 "sha256:" 前缀，非法返回空
+bool isTrustedAssetUrl(const std::wstring& url);        // 仅官方仓库 releases/download 的 https 地址
 std::wstring userDownloadDir();
+
+// 离线公钥签名清单（ECDSA P-256 / SHA-256，公钥内嵌于程序，私钥仅保存在本机离线目录）
+struct SignedAsset {
+    std::wstring name, url, sha256;
+    long long size = 0;
+};
+// 校验 manifestBytes 上的 ECDSA P-256 签名（sigHex 为 64 字节 r||s 的十六进制文本）
+bool verifyManifestSignature(const std::string& manifestBytes, const std::string& sigHex);
+// 校验签名并解析更新清单，返回与 tag 匹配的受信资产（名称/哈希/大小均来自已签名清单）
+bool resolveSignedUpdateAsset(const std::string& manifestBytes, const std::string& sigHex,
+                              const std::wstring& tag, SignedAsset& out);
 
 class Download {
 public:

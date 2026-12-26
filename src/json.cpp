@@ -10,9 +10,15 @@ namespace js {
 namespace {
 
 struct Parser {
+    // M-04：限制嵌套深度 / 节点总数 / 字符串长度，恶意 JSON 不能打爆线程栈或内存
+    static constexpr int kMaxDepth = 128;
+    static constexpr size_t kMaxNodes = 200000;
+    static constexpr size_t kMaxStringBytes = 8u << 20;
+
     const char* p;
     const char* end;
     std::string err;
+    size_t nodes = 0;
 
     void ws() {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
@@ -35,6 +41,7 @@ struct Parser {
         ++p;
         out.clear();
         while (p < end && *p != '"') {
+            if (out.size() >= kMaxStringBytes) return fail("字符串过长");
             char c = *p++;
             if (c == '\\') {
                 if (p >= end) return fail("字符串转义截断");
@@ -89,7 +96,9 @@ struct Parser {
         return true;
     }
 
-    bool parseValue(Value& v) {
+    bool parseValue(Value& v, int depth) {
+        if (depth > kMaxDepth) return fail("嵌套过深");
+        if (++nodes > kMaxNodes) return fail("节点过多");
         ws();
         if (p >= end) return fail("意外结尾");
         char c = *p;
@@ -106,7 +115,7 @@ struct Parser {
                 if (p >= end || *p != ':') return fail("缺少冒号");
                 ++p;
                 Value child;
-                if (!parseValue(child)) return false;
+                if (!parseValue(child, depth + 1)) return false;
                 v.obj.emplace_back(std::move(key), std::move(child));
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -121,7 +130,7 @@ struct Parser {
             if (p < end && *p == ']') { ++p; return true; }
             while (true) {
                 Value child;
-                if (!parseValue(child)) return false;
+                if (!parseValue(child, depth + 1)) return false;
                 v.arr.push_back(std::move(child));
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -248,9 +257,9 @@ std::vector<std::string> splitPath(const std::string& dotted) {
 }  // namespace
 
 Value Value::parse(const std::string& text, std::string* err) {
-    Parser ps{text.data(), text.data() + text.size(), {}};
+    Parser ps{text.data(), text.data() + text.size(), {}, 0};
     Value v;
-    if (!ps.parseValue(v)) {
+    if (!ps.parseValue(v, 0)) {
         if (err) *err = ps.err;
         return Value();
     }

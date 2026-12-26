@@ -55,6 +55,8 @@ bool sensitiveKey(const std::string& key) {
     std::string k2;
     for (char c : k)
         if (c != '_' && c != '-' && c != ' ') k2.push_back(c);
+    // 凭据字段等值匹配（H-03）：自定义供应商把 API Key 存在裸字段名 "key" 下
+    if (k2 == "key") return true;
     static const char* names[] = {"apikey", "password", "passwd", "pwd",    "secret",      "token",
                                   "authcode", "authorization", "accesstoken", "refreshtoken", "clientsecret"};
     for (const char* nm : names) {
@@ -144,6 +146,10 @@ std::string text(const std::string& in) {
                       "([^\"',\\s}&]+)",
                       std::regex::icase);
         s = std::regex_replace(s, r3, "$1***");
+
+        // 裸 "key" 字段（自定义额度供应商 usage.providers[].key，H-03）：只匹配带引号的 JSON 字段名
+        std::regex r3b("([\"']key[\"'][ \\t]*:[ \\t]*[\"']?)([^\"',\\s}&]+)");
+        s = std::regex_replace(s, r3b, "$1***");
 
         // URL 查询参数
         std::regex r4("([?&](?:api[_-]?key|key|token|secret|password|passwd|pwd|code|sign|signature|sig|auth|"

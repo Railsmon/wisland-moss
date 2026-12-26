@@ -21,6 +21,8 @@ struct Config {
     bool backup(const std::wstring& tag, std::wstring* outPath = nullptr);
     bool backupRawFile(const std::wstring& tag, std::wstring* outPath = nullptr);
     bool applyValidated(const js::Value& merged);
+    // M-03：返回可安全写入磁盘/导出的 JSON 文本（敏感字段为 DPAPI 密文）
+    std::string dumpEncrypted() const;
     bool setWeatherCities(const js::Value& cities);
     int version() const;
     std::wstring backupDir() const;

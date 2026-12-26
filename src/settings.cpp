@@ -1,6 +1,7 @@
 #include "settings.h"
 #include "owned_message.h"
 #include "redact.h"
+#include "urlpolicy.h"
 #include "camera.h"
 #include "dialog.h"
 #include "lhm.h"
@@ -2355,6 +2356,13 @@ static FetchModelsResult fetchModelsHttp(const std::wstring& key, const std::wst
     std::wstring base = rawBase.empty() ? L"https://api.deepseek.com" : rawBase;
     while (!base.empty() && (base.back() == L'/' || base.back() == L' ')) base.pop_back();
     if (base.rfind(L"http://", 0) != 0 && base.rfind(L"https://", 0) != 0) base = L"https://" + base;
+    // M-01：抓取模型列表会携带 API Key，只允许 HTTPS；本机回环 http 可用但不带 Key
+    urlpolicy::Kind uk = urlpolicy::classifyW(base);
+    if (uk == urlpolicy::Kind::Insecure || uk == urlpolicy::Kind::Invalid) {
+        out.error = L"接口地址必须使用 HTTPS（明文 HTTP 会泄露 API Key）";
+        return out;
+    }
+    bool sendAuth = urlpolicy::maySendCredentials(uk);
     std::wstring url = base + L"/models";
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
@@ -2391,7 +2399,8 @@ static FetchModelsResult fetchModelsHttp(const std::wstring& key, const std::wst
         out.error = L"无法创建请求";
         return out;
     }
-    std::wstring hdr = L"Authorization: Bearer " + key + L"\r\nAccept: application/json\r\n";
+    std::wstring hdr = sendAuth ? (L"Authorization: Bearer " + key + L"\r\nAccept: application/json\r\n")
+                                : std::wstring(L"Accept: application/json\r\n");
     std::string resp;
     DWORD status = 0;
     bool ok = WinHttpSendRequest(req, hdr.c_str(), (DWORD)hdr.size(), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
@@ -2754,6 +2763,8 @@ static bool diagSensitiveField(const std::string& key) {
     static const char* kNames[] = {"apikey",    "password",  "passwd",   "pwd",         "secret",
                                    "token",     "auth",      "authcode", "authorization", "cookie",
                                    "credential", "privatekey", "accesskey", "sessionkey"};
+    // H-03：自定义额度供应商把 API Key 直接存成 usage.providers[].key，裸字段名 key 也必须脱敏
+    if (k == "key") return true;
     for (const char* nm : kNames)
         if (k == nm || (std::string(nm).size() >= 5 && k.find(nm) != std::string::npos)) return true;
     return false;
@@ -5303,6 +5314,22 @@ void Settings::commitField() {
             temp_[editKey_] = editBuf_;
         }
     } else {
+        // M-01：保存前校验自定义接口地址，明文 HTTP（非本机回环）一律拒绝
+        if (editKey_ == "translate.base_url") {
+            std::wstring v = editBuf_;
+            size_t a = v.find_first_not_of(L" \t\r\n"), b = v.find_last_not_of(L" \t\r\n");
+            v = a == std::wstring::npos ? L"" : v.substr(a, b - a + 1);
+            if (!v.empty() && urlpolicy::classifyW(v) == urlpolicy::Kind::Insecure) {
+                ui::messageBox(hwnd_,
+                               L"接口地址必须使用 HTTPS。\n明文 http:// 会把 API Key 以未加密形式发到网络，已拒绝保存。",
+                               L"不安全的接口地址", MB_OK | MB_ICONWARNING);
+                editId_ = 0;
+                editKey_.clear();
+                editBuf_.clear();
+                paint();
+                return;
+            }
+        }
         setStr(editKey_.c_str(), editBuf_, false);
     }
     editId_ = 0;
@@ -5761,7 +5788,8 @@ void Settings::onClick(int id) {
                     if (secret) {
                         int r = ui::messageBox(hwnd_,
                                             L"当前配置包含翻译/天气 API Key 或邮箱密码等敏感信息。\n"
-                                            L"导出的 JSON 文件会以明文保存这些内容，请妥善保管，不要发给他人。\n\n是否继续导出？",
+                                            L"导出的 JSON 中这些字段会用 Windows DPAPI 加密（仅当前 Windows 用户可在本机解密），\n"
+                                            L"其它机器/用户无法直接复用，请妥善保管，不要发给他人。\n\n是否继续导出？",
                                             L"导出包含敏感信息", MB_YESNO | MB_ICONQUESTION);
                         if (r != IDYES) {
                             paint();
@@ -5769,7 +5797,8 @@ void Settings::onClick(int id) {
                         }
                     }
                     cfg_->save();
-                    std::string text = cfg_->root.dump(2);
+                    // M-03：导出与磁盘一致，凭据字段只写 DPAPI 密文，不落明文
+                    std::string text = cfg_->dumpEncrypted();
                     std::wstring out = file;
                     if (writeExportAtomic(out, text)) {
                         ui::messageBox(hwnd_, (L"配置已导出至：\n" + out).c_str(), L"导出成功",
@@ -6035,7 +6064,16 @@ void Settings::onClick(int id) {
                 if (editId_) commitField();
                 std::wstring n = temp_["@prov.name"], u = temp_["@prov.url"],
                              k = temp_["@prov.key"];
-                if (!n.empty() && !u.empty() && !k.empty()) {
+                // M-01：额度查询接口会携带 Key，保存前校验必须为 HTTPS（本机回环除外）
+                std::wstring uu = u;
+                size_t ua = uu.find_first_not_of(L" \t\r\n"), ub = uu.find_last_not_of(L" \t\r\n");
+                if (ua != std::wstring::npos) uu = uu.substr(ua, ub - ua + 1);
+                bool insecure = !uu.empty() && urlpolicy::classifyW(uu) == urlpolicy::Kind::Insecure;
+                if (insecure) {
+                    ui::messageBox(hwnd_,
+                                   L"服务地址必须使用 HTTPS。\n明文 http:// 会把 API Key 以未加密形式发到网络，已拒绝保存。",
+                                   L"不安全的接口地址", MB_OK | MB_ICONWARNING);
+                } else if (!n.empty() && !u.empty() && !k.empty()) {
                     addProvider(n, u, k);
                     addingProv_ = false;
                     temp_.clear();

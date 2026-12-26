@@ -453,7 +453,7 @@ SqApi& sq() {
     static bool tried = false;
     if (!tried) {
         tried = true;
-        a.dll = (void*)LoadLibraryW(L"winsqlite3.dll");
+        a.dll = (void*)LoadLibraryExW(L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (a.dll) {
             a.open_v2 = (decltype(a.open_v2))GetProcAddress((HMODULE)a.dll, "sqlite3_open_v2");
             a.prepare_v2 = (decltype(a.prepare_v2))GetProcAddress((HMODULE)a.dll, "sqlite3_prepare_v2");

@@ -11,6 +11,7 @@
 #include <regex>
 
 #include "json.h"
+#include "update_pubkey.h"
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -38,6 +39,17 @@ std::wstring lowerW(std::wstring s) {
     for (auto& c : s) c = (wchar_t)towlower(c);
     return s;
 }
+// 版本标签 / 资产文件名只允许安全字符，避免路径穿越与 URL 拼接注入
+bool isSafeNamePart(const std::wstring& s) {
+    if (s.empty() || s.size() > 128) return false;
+    if (s == L"." || s == L".." || s.find(L"..") != std::wstring::npos) return false;
+    for (wchar_t c : s) {
+        bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
+                  c == L'.' || c == L'_' || c == L'-';
+        if (!ok) return false;
+    }
+    return true;
+}
 std::wstring exeDir() {
     wchar_t p[MAX_PATH]{};
     GetModuleFileNameW(nullptr, p, MAX_PATH);
@@ -53,9 +65,15 @@ std::wstring selfExe() {
 
 const wchar_t* kMirrors[] = {L"https://ghfast.top/", L"https://gh-proxy.com/", L"https://mirror.ghproxy.com/"};
 
-std::vector<std::wstring> candidates(const std::wstring& url) {
+// H-01：只有本仓库的 releases 路径才允许走第三方镜像；元数据请求一律直连官方
+bool isOfficialRepoUrl(const std::wstring& url) {
+    return url.rfind(L"https://github.com/Railsmon/wisland-moss/releases/", 0) == 0 ||
+           url.rfind(L"https://api.github.com/repos/Railsmon/wisland-moss/", 0) == 0;
+}
+
+std::vector<std::wstring> candidates(const std::wstring& url, bool allowMirrors = false) {
     std::vector<std::wstring> out{url};
-    if (url.rfind(L"https://github.com/", 0) == 0 || url.rfind(L"https://api.github.com/", 0) == 0) {
+    if (allowMirrors && isOfficialRepoUrl(url)) {
         for (auto* m : kMirrors) out.push_back(std::wstring(m) + url);
     }
     std::vector<std::wstring> uniq;
@@ -133,6 +151,10 @@ bool httpGetOnce(const std::wstring& url, const std::vector<std::wstring>& heade
         out.err = L"无法创建请求";
         return false;
     }
+    // GitHub 的 releases/download 与 latest/download 会 302 到 CDN，需允许跟随重定向
+    // （仅用于 HTTPS 元数据/清单请求；下载内容另有 SHA-256 与清单签名校验）
+    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
     std::wstring allHdr = L"Accept: application/vnd.github+json, application/atom+xml, text/html, */*\r\n";
     for (auto& h : headers) allHdr += h + L"\r\n";
     WinHttpAddRequestHeaders(req, allHdr.c_str(), (DWORD)allHdr.size(), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
@@ -222,30 +244,18 @@ UpdateInfo makeResult(const std::wstring& tag, const std::wstring& url, const st
     return r;
 }
 
-void pickAsset(const js::Value& data, std::wstring& name, std::wstring& url, std::wstring& sha, long long& size) {
-    const js::Value* assets = data.find("assets");
-    if (!assets || assets->type != js::Value::Type::Arr) return;
-    const wchar_t* exts[] = {L".exe", L".zip"};
-    for (auto* ext : exts) {
-        for (const auto& a : assets->arr) {
-            if (a.type != js::Value::Type::Obj) continue;
-            const js::Value* nm = a.find("name");
-            const js::Value* ul = a.find("browser_download_url");
-            if (!nm || nm->type != js::Value::Type::Str || !ul || ul->type != js::Value::Type::Str) continue;
-            std::wstring wname = widen(nm->str);
-            std::wstring ln = lowerW(wname);
-            if (ln.size() >= 4 && ln.compare(ln.size() - 4, 4, ext) == 0 && !ul->str.empty()) {
-                name = wname;
-                url = widen(ul->str);
-                if (const js::Value* d = a.find("digest"); d && d->type == js::Value::Type::Str) {
-                    std::wstring dg = lowerW(widen(d->str));
-                    if (dg.rfind(L"sha256:", 0) == 0) sha = dg.substr(7);
-                }
-                if (const js::Value* s = a.find("size"); s && s->type == js::Value::Type::Num) size = (long long)s->num;
-                return;
-            }
-        }
-    }
+// “1/2 用签名解决”：不再信任 GitHub API 返回的 digest，改为下载同一 Release 下的
+// wisland-moss-update.json 及其 .sig，先用内嵌离线公钥验签，再从已签名清单取资产名/大小/哈希。
+bool trySignedManifest(const std::wstring& tag, int timeoutMs, SignedAsset& out) {
+    if (!isSafeNamePart(tag)) return false;
+    std::wstring base = L"https://github.com/Railsmon/wisland-moss/releases/download/" + tag + L"/";
+    std::wstring manUrl = base + L"wisland-moss-update.json";
+    std::wstring sigUrl = manUrl + L".sig";
+    // 元数据请求一律直连官方（不走镜像）
+    Resp man, sig;
+    if (!httpGet(manUrl, {}, timeoutMs, 256000, man) || man.status != 200 || man.body.empty()) return false;
+    if (!httpGet(sigUrl, {}, timeoutMs, 4096, sig) || sig.status != 200 || sig.body.empty()) return false;
+    return resolveSignedUpdateAsset(man.body, sig.body, tag, out);
 }
 
 UpdateInfo checkViaApi(int timeoutMs) {
@@ -275,7 +285,14 @@ UpdateInfo checkViaApi(int timeoutMs) {
     }
     std::wstring an, au, asha;
     long long asz = 0;
-    pickAsset(data, an, au, asha, asz);
+    SignedAsset sa;
+    if (trySignedManifest(tag, timeoutMs, sa)) {
+        an = sa.name;
+        au = sa.url;
+        asha = sa.sha256;
+        asz = sa.size;
+    }
+    // 无签名清单 / 验签失败 / 清单与版本不匹配时不提供自动下载，界面退回“打开发布页手动下载”
     return makeResult(tag, url, notes, an, au, asha, asz);
 }
 
@@ -386,7 +403,7 @@ std::wstring appVersion() {
             if (!((c >= '0' && c <= '9') || c == '.')) ok = false;
         if (ok) return widen(s);
     }
-    return L"0.5.8";
+    return L"0.5.9";
 }
 
 namespace {
@@ -471,13 +488,161 @@ std::wstring sha256File(const std::wstring& path) {
     return hex;
 }
 
+bool isHexSha256(const std::wstring& s) {
+    if (s.size() != 64) return false;
+    for (wchar_t c : s) {
+        bool ok = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::wstring normalizeSha256(const std::wstring& raw) {
+    std::wstring want = lowerW(raw);
+    auto trim = [](std::wstring& s) {
+        while (!s.empty() && iswspace(s.front())) s.erase(s.begin());
+        while (!s.empty() && iswspace(s.back())) s.pop_back();
+    };
+    trim(want);
+    if (want.rfind(L"sha256:", 0) == 0) want = want.substr(7);
+    trim(want);
+    return isHexSha256(want) ? want : L"";
+}
+
+bool isTrustedAssetUrl(const std::wstring& url) {
+    static const std::wstring kPrefix = L"https://github.com/Railsmon/wisland-moss/releases/download/";
+    if (url.rfind(kPrefix, 0) != 0 || url.size() <= kPrefix.size()) return false;
+    // 不允许路径穿越、反斜杠、空白、@、百分号编码的路径混淆
+    for (wchar_t c : url) {
+        if (c == L'\\' || c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'@' || c == L'%') return false;
+    }
+    if (url.find(L"..") != std::wstring::npos) return false;
+    const std::wstring rest = url.substr(kPrefix.size());
+    size_t slash = rest.find(L'/');
+    if (slash == std::wstring::npos || slash == 0 || slash + 1 >= rest.size()) return false;
+    // 仅允许 https://github.com/<官方仓库>/releases/download/<tag>/<file>
+    return rest.find(L'/') == rest.rfind(L'/');
+}
+
+namespace {
+bool hexDecodeBytes(const std::string& s, std::vector<unsigned char>& out) {
+    out.clear();
+    if (s.size() % 2 != 0) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < s.size(); i += 2) {
+        int a = nib(s[i]), b = nib(s[i + 1]);
+        if (a < 0 || b < 0) return false;
+        out.push_back((unsigned char)((a << 4) | b));
+    }
+    return true;
+}
+std::wstring stripTagV(std::wstring v) {
+    if (!v.empty() && (v[0] == L'v' || v[0] == L'V')) v = v.substr(1);
+    return lowerW(v);
+}
+}  // namespace
+
+bool verifyManifestSignature(const std::string& manifestBytes, const std::string& sigHexRaw) {
+    std::string sigHex = sigHexRaw;
+    while (!sigHex.empty() && (sigHex.back() == '\n' || sigHex.back() == '\r' || sigHex.back() == ' ' ||
+                               sigHex.back() == '\t'))
+        sigHex.pop_back();
+    size_t start = 0;
+    while (start < sigHex.size() && (sigHex[start] == ' ' || sigHex[start] == '\t' || sigHex[start] == '\r' ||
+                                     sigHex[start] == '\n'))
+        ++start;
+    sigHex = sigHex.substr(start);
+    std::vector<unsigned char> sig;
+    if (!hexDecodeBytes(sigHex, sig) || sig.size() != 64) return false;  // ECDSA P-256: r||s = 64 字节
+    if (manifestBytes.empty() || manifestBytes.size() > 1024 * 1024) return false;
+
+    unsigned char hash[32]{};
+    BCRYPT_ALG_HANDLE halg = nullptr;
+    BCRYPT_HASH_HANDLE hh = nullptr;
+    bool hashed = false;
+    if (BCryptOpenAlgorithmProvider(&halg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+        if (BCryptCreateHash(halg, &hh, nullptr, 0, nullptr, 0, 0) == 0) {
+            if (BCryptHashData(hh, (PUCHAR)manifestBytes.data(), (ULONG)manifestBytes.size(), 0) == 0 &&
+                BCryptFinishHash(hh, hash, sizeof(hash), 0) == 0)
+                hashed = true;
+            BCryptDestroyHash(hh);
+        }
+        BCryptCloseAlgorithmProvider(halg, 0);
+    }
+    if (!hashed) return false;
+
+    BCRYPT_ALG_HANDLE ealg = nullptr;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&ealg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) == 0) {
+        if (BCryptImportKeyPair(ealg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &key,
+                                const_cast<PUCHAR>(update_sign::kPublicKeyBlob), update_sign::kPublicKeyBlobLen,
+                                0) == 0) {
+            ok = BCryptVerifySignature(key, nullptr, hash, sizeof(hash), sig.data(), (ULONG)sig.size(), 0) == 0;
+            BCryptDestroyKey(key);
+        }
+        BCryptCloseAlgorithmProvider(ealg, 0);
+    }
+    return ok;
+}
+
+bool resolveSignedUpdateAsset(const std::string& manifestBytes, const std::string& sigHex,
+                              const std::wstring& tag, SignedAsset& out) {
+    out = SignedAsset{};
+    if (!isSafeNamePart(tag)) return false;
+    if (!verifyManifestSignature(manifestBytes, sigHex)) return false;
+    js::Value v = js::Value::parse(manifestBytes);
+    if (v.type != js::Value::Type::Obj) return false;
+    const js::Value* schema = v.find("schema");
+    const js::Value* kind = v.find("kind");
+    const js::Value* ver = v.find("version");
+    const js::Value* assets = v.find("assets");
+    if (!schema || schema->type != js::Value::Type::Num || (int)schema->num != 1) return false;
+    if (!kind || kind->type != js::Value::Type::Str || kind->str != "update") return false;
+    if (!ver || ver->type != js::Value::Type::Str) return false;
+    if (stripTagV(widen(ver->str)) != stripTagV(tag)) return false;
+    if (!assets || assets->type != js::Value::Type::Arr) return false;
+
+    static const std::wstring kPrefix = L"https://github.com/Railsmon/wisland-moss/releases/download/";
+    const wchar_t* exts[] = {L".exe", L".zip"};
+    for (auto* ext : exts) {
+        for (const auto& a : assets->arr) {
+            if (a.type != js::Value::Type::Obj) continue;
+            const js::Value* nm = a.find("name");
+            const js::Value* sh = a.find("sha256");
+            const js::Value* sz = a.find("size");
+            if (!nm || nm->type != js::Value::Type::Str || !sh || sh->type != js::Value::Type::Str) continue;
+            if (!sz || sz->type != js::Value::Type::Num) continue;
+            std::wstring wname = widen(nm->str);
+            if (!isSafeNamePart(wname)) continue;
+            std::wstring ln = lowerW(wname);
+            if (ln.size() < 4 || ln.compare(ln.size() - 4, 4, ext) != 0) continue;
+            std::wstring normSha = normalizeSha256(widen(sh->str));
+            if (!isHexSha256(normSha)) continue;
+            double szd = sz->num;
+            if (!(szd >= 1.0 && szd <= 1024.0 * 1024.0 * 1024.0)) continue;
+            long long asz = (long long)szd;
+            std::wstring assetUrl = kPrefix + tag + L"/" + wname;
+            if (!isTrustedAssetUrl(assetUrl)) continue;
+            out.name = wname;
+            out.url = assetUrl;
+            out.sha256 = normSha;
+            out.size = asz;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool verifySha256(const std::wstring& path, const std::wstring& expected) {
-    std::wstring want = lowerW(expected);
-    if (!want.empty() && want.rfind(L"sha256:", 0) == 0) want = want.substr(7);
-    while (!want.empty() && iswspace(want.front())) want.erase(want.begin());
-    while (!want.empty() && iswspace(want.back())) want.pop_back();
-    if (want.empty()) return true;  // 上游没给摘要时只能做大小校验
-    if (want.size() != 64) return false;
+    // H-01：fail-closed —— 空摘要 / 格式非法 / 长度不对一律视为校验失败
+    std::wstring want = normalizeSha256(expected);
+    if (want.empty()) return false;
     return sha256File(path) == want;
 }
 
@@ -628,9 +793,21 @@ void Download::run(std::wstring url, std::wstring dest, std::wstring sha, long l
         std::wstring d = dest.substr(0, pos);
         if (d.size() > 2) CreateDirectoryW(d.c_str(), nullptr);
     }
+    // H-01：元数据可信性只在官方元数据环节建立；没有合法摘要/大小/官方地址就拒绝下载
+    std::wstring normSha = normalizeSha256(sha);
+    if (!isHexSha256(normSha) || size <= 0 || size > 1024LL * 1024 * 1024 || !isTrustedAssetUrl(url)) {
+        {
+            std::lock_guard<std::mutex> lk(mx);
+            error = L"更新包缺少可信校验信息（官方 SHA-256/大小）或下载地址不受信任，已拒绝下载";
+        }
+        result.store(3);
+        return;
+    }
+    sha = normSha;
     std::wstring temp = dest + L".download";
     std::wstring errs;
-    for (auto& cand : candidates(url)) {
+    // 镜像只用于下载“已由官方元数据给出摘要”的字节，落盘前仍用本地保存的摘要验证
+    for (auto& cand : candidates(url, true)) {
         bool done = false;
         for (int attempt = 0; attempt < 3; ++attempt) {
             if (cancel_.load()) {
@@ -654,7 +831,7 @@ void Download::run(std::wstring url, std::wstring dest, std::wstring sha, long l
             WIN32_FILE_ATTRIBUTE_DATA fa{};
             if (GetFileAttributesExW(temp.c_str(), GetFileExInfoStandard, &fa)) got = ((long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
         }
-        if (size > 0 && got != size) {
+        if (got != size) {  // H-01：大小必填，必须严格相等
             errs += L"大小不符；";
             DeleteFileW(temp.c_str());
             received.store(0);

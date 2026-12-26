@@ -97,7 +97,7 @@ bool sqLoad() {
     wchar_t sys[MAX_PATH]{};
     GetSystemDirectoryW(sys, MAX_PATH);
     std::wstring p = std::wstring(sys) + L"\\winsqlite3.dll";
-    HMODULE m = LoadLibraryW(p.c_str());
+    HMODULE m = LoadLibraryExW(p.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!m) return false;
 sq_open_v2 = reinterpret_cast<decltype(sq_open_v2)>(GetProcAddress(m, "sqlite3_open_v2"));
     sq_close = reinterpret_cast<decltype(sq_close)>(GetProcAddress(m, "sqlite3_close"));
