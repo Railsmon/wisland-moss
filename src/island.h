@@ -405,6 +405,7 @@ private:
         float inX = 0, inY = 0, inW = 0, inH = 86;
         float inClearX = 0, inClearY = 0;
         float goX = 0, goY = 0, goW = 0, clipX = 0, clipW = 0, btnH = 30;
+        float langX = 0, langY = 0, langW = 120, langH = 30;
         float cardX = 0, cardY = 0, cardW = 0, cardH = 0;
         float copyX = 0, copyY = 0;
         float outX = 0, outY = 0, outW = 0, outH = 0;
@@ -461,7 +462,7 @@ private:
     struct TransJob {
         std::shared_ptr<TransCtx> ctx;
         int rid = 0;
-        std::string text, key, base, model;
+        std::string text, key, base, model, lang;
     };
     static constexpr size_t kMaxTransWorkers = 2;
     static constexpr size_t kMaxTransQueue = 4;
@@ -496,6 +497,7 @@ private:
     void transEndEdit();
     void transStart(const std::wstring& text);
     void transTranslateClipboard();
+    void transLangMenu(float anchorX, float anchorY);
     void transCopyOut();
     void transClearAll();
     void transLoadHistory();
@@ -503,7 +505,7 @@ private:
     void transEnsureSettings(std::string& key, std::string& base, std::string& model);
     void transClampScroll();
     static void transWorker(std::shared_ptr<TransCtx> ctx, int rid, std::string text, std::string key,
-                            std::string base, std::string model);
+                            std::string base, std::string model, std::string lang);
     // 实时字幕（对齐原版 live/* + pages/tools.py LiveView）
     LiveService live_;
     LiveUiState liveSt_, liveSeen_;

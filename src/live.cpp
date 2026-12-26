@@ -1069,12 +1069,18 @@ void LiveService::loadSettings() {
     I.liveMinNewChars = (int)std::lround(num("live.translate.live_min_new_chars", 4));
     I.contextLines = (int)std::lround(num("live.translate.context_lines", 3));
     I.segCfg.enabled = bl("live.segment.enabled", true);
-    I.segCfg.pauseShortMs = (int)std::lround(num("live.segment.pause_short_ms", 450));
-    I.segCfg.pauseMediumMs = (int)std::lround(num("live.segment.pause_medium_ms", 800));
-    I.segCfg.pauseLongMs = (int)std::lround(num("live.segment.pause_long_ms", 1600));
+    // 低延迟断句：VAD 在 350ms 静音后已切出片段，这里不再额外等 1.6s 长停顿。
+    // 旧版默认值（450/800/1600/8000）自动迁移到新默认值，用户手动改过的其它值保持不变。
+    auto segInt = [&](const char* path, double def, int legacy, int fast) {
+        int v = (int)std::lround(num(path, def));
+        return v == legacy ? fast : v;
+    };
+    I.segCfg.pauseShortMs = segInt("live.segment.pause_short_ms", 250, 450, 250);
+    I.segCfg.pauseMediumMs = segInt("live.segment.pause_medium_ms", 400, 800, 400);
+    I.segCfg.pauseLongMs = segInt("live.segment.pause_long_ms", 500, 1600, 500);
     I.segCfg.maxSentenceChars = (int)std::lround(num("live.segment.max_sentence_chars", 60));
     I.segCfg.maxBufferChars = (int)std::lround(num("live.segment.max_buffer_chars", 180));
-    I.segCfg.maxWaitMs = (int)std::lround(num("live.segment.max_wait_ms", 8000));
+    I.segCfg.maxWaitMs = segInt("live.segment.max_wait_ms", 3000, 8000, 3000);
     I.segCfg = I.segCfg.normalized();
 
     key_ = lTrimAscii(str("translate.api_key", ""));
@@ -1677,7 +1683,13 @@ std::wstring LiveService::translateOne(const TransJob& job, bool& cancelled) {
     }
     std::function<void(const std::wstring&)> onDelta;
     if (job.final) {
-        onDelta = [&](const std::wstring&) {};
+        // 定稿也流式上屏：首 token 到达即显示，不等整句响应结束
+        std::wstring sid = job.sid;
+        std::shared_ptr<std::wstring> acc = std::make_shared<std::wstring>();
+        onDelta = [this, acc, sid](const std::wstring& piece) {
+            *acc += piece;
+            if (!stop_.load()) applyLiveZh(sid, lStrip(*acc));
+        };
     } else {
         int gen = job.gen;
         std::wstring sid = job.sid;
@@ -2189,7 +2201,8 @@ void LiveService::runWorker() {
             }
             curSid.clear();
             uttGen.fetch_add(1);      // 本段滚动草稿失效
-            liveGen_.fetch_add(1);    // 取消该句的草稿实时翻译（若有）
+            // 不在这里取消草稿实时翻译：让它继续跑完，定稿句子提交时会取消并改用最终译文；
+            // 若草稿译文先完成，addSegment 会把它作为该句的临时译文先显示出来。
             {
                 std::lock_guard<std::mutex> lk(finalMx);
                 finalBusy.store(true);   // 定稿排队/执行期间禁止再提交草稿，保证定稿优先占用识别器

@@ -46,6 +46,7 @@ src/camera.cpp
     src/redact.cpp
     src/proc_util.cpp
     src/urlpolicy.cpp
+    src/logcleanup.cpp
     src/lhm.cpp
 )
 

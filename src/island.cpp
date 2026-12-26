@@ -9433,6 +9433,30 @@ void Island::drawClip(float alpha) {
     }
 }
 
+// ---------- 文本翻译目标语言 ----------
+struct TransLangOption {
+    const char* code;
+    const wchar_t* label;
+    const char* promptName;  // nullptr = 自动（中文→英文，其他→简体中文）
+};
+static const TransLangOption kTransLangOptions[] = {
+    {"auto", L"自动（中↔英）", nullptr},
+    {"zh-CN", L"简体中文", "简体中文"},
+    {"zh-TW", L"繁體中文", "繁体中文（繁體中文）"},
+    {"en", L"English", "英语（English）"},
+    {"ja", L"日本語", "日语（日本語）"},
+    {"ko", L"한국어", "韩语（한국어）"},
+    {"fr", L"Français", "法语（Français）"},
+    {"de", L"Deutsch", "德语（Deutsch）"},
+    {"es", L"Español", "西班牙语（Español）"},
+    {"ru", L"Русский", "俄语（Русский）"},
+};
+static const TransLangOption& transLangOption(const std::string& code) {
+    for (const auto& o : kTransLangOptions)
+        if (code == o.code) return o;
+    return kTransLangOptions[0];
+}
+
 // ---------- 翻译页布局 ----------
 Island::TransLayout Island::transLayout(Box b) {
     TransLayout L;
@@ -9457,6 +9481,14 @@ Island::TransLayout Island::transLayout(Box b) {
     L.goX = L.x;
     L.clipW = gfx_.textWidth(L"翻译剪贴板", 12.5f, 500) + 46.0f;
     L.clipX = L.goX + L.goW + 6.0f;
+    {
+        std::string curLang = cfg_ ? cfg_->root.strOr("translate.target_lang", "auto") : "auto";
+        std::wstring langText = std::wstring(L"译为：") + transLangOption(curLang).label;
+        L.langW = (std::min)(gfx_.textWidth(langText, 12.0f, 500) + 38.0f, L.w * 0.55f);
+        L.langX = L.x + L.w - L.langW;
+        L.langY = L.goY;
+        L.langH = L.btnH;
+    }
     L.cardX = L.x;
     L.cardY = L.goY + L.btnH + 8.0f;
     L.cardW = L.w;
@@ -9589,7 +9621,7 @@ void Island::drawTrans(float alpha) {
         float tx = L.inX + 10.0f, tw = L.inW - 20.0f;
         int maxLines = (std::max)(1, (int)((L.inH - 14.0f) / lh));
         if (!hasIn && !transEditing_) {
-            gfx_.text(L"日语", tx, L.inY + 8.0f, tw, lh, px, 400, t3, 0, 1);
+            gfx_.text(L"输入要翻译的文字", tx, L.inY + 8.0f, tw, lh, px, 400, t3, 0, 1);
         } else {
             bool blink = transEditing_ && ((GetTickCount64() / 530ULL) % 2 == 0);
             std::wstring shown = transInput_;
@@ -9630,6 +9662,18 @@ void Island::drawTrans(float alpha) {
     };
     pill(L.goX, L.goW, L"翻译", 1, true, 4, !transBusy_);
     pill(L.clipX, L.clipW, L"翻译剪贴板", 2, false, 5, true);
+    // 目标语言下拉开关
+    {
+        bool hov = transHover_ == 8;
+        std::string curLang = cfg_ ? cfg_->root.strOr("translate.target_lang", "auto") : "auto";
+        std::wstring lbl = std::wstring(L"译为：") + transLangOption(curLang).label;
+        gfx_.fillRounded(L.langX, L.langY, L.langW, L.langH, L.langH / 2.0f,
+                         theme().card(alpha * (1.0f + 0.6f * (hov ? 1.0f : 0.0f))));
+        gfx_.text(lbl, L.langX + 13.0f, L.langY, L.langW - 34.0f, L.langH, 12.0f, 500,
+                  theme().text((hov ? 0.98f : 0.86f) * alpha), 0, 1);
+        gfx_.text(L"▾", L.langX + L.langW - 22.0f, L.langY, 14.0f, L.langH, 10.0f, 500,
+                  theme().text((hov ? 0.9f : 0.6f) * alpha), 1, 1);
+    }
     // 结果卡片
     gfx_.fillRounded(L.cardX, L.cardY, L.cardW, L.cardH, 16.0f, theme().card(alpha));
     gfx_.text(transState_, L.cardX + 14.0f, L.cardY + 6.0f, L.cardW - 14.0f - 8.0f - 30.0f - 8.0f, 32.0f, 11.0f,
@@ -13672,6 +13716,29 @@ void Island::transTranslateClipboard() {
     transStart(t);
 }
 
+void Island::transLangMenu(float anchorX, float anchorY) {
+    std::string cur = cfg_ ? cfg_->root.strOr("translate.target_lang", "auto") : "auto";
+    if (transLangOption(cur).code != cur) cur = "auto";
+    std::vector<StyledMenuItem> items;
+    for (const auto& o : kTransLangOptions) {
+        StyledMenuItem it;
+        it.text = std::wstring(cur == o.code ? L"✓ " : L"   ") + o.label;
+        std::string code = o.code;
+        it.action = [this, code]() {
+            if (cfg_) {
+                cfg_->root.set("translate.target_lang", js::Value::string(code));
+                cfg_->save();
+            }
+            if (page_ == PAGE_TRANS && transMode_ == 0) paint();
+        };
+        items.push_back(std::move(it));
+    }
+    int sx = (int)std::lround(posX_ + anchorX * dpi_);
+    int sy = (int)std::lround(posY_ + anchorY * dpi_);
+    SetForegroundWindow(hwnd_);
+    styledMenu().open(hwnd_, std::move(items), sx, sy);
+}
+
 void Island::transStart(const std::wstring& raw) {
     std::wstring t = strStrip(raw);
     if (t.empty()) {
@@ -13686,6 +13753,8 @@ void Island::transStart(const std::wstring& raw) {
     if (!trans_) trans_ = std::make_shared<TransCtx>();
     std::string key, base, model;
     transEnsureSettings(key, base, model);
+    std::string lang = cfg_ ? cfg_->root.strOr("translate.target_lang", "auto") : "auto";
+    lang = transLangOption(lang).code;
     int rid = ++transReq_;
     {
         std::lock_guard<std::mutex> lk(trans_->mu);
@@ -13711,7 +13780,7 @@ void Island::transStart(const std::wstring& raw) {
         if (transPoolStop_) return;
         // 有界队列：积压过多时丢弃最旧的过期请求（它已不是 active，不会影响当前结果）
         while (transJobs_.size() >= kMaxTransQueue) transJobs_.pop_front();
-        transJobs_.push_back(TransJob{ctx, rid, wToUtf8(t), key, base, model});
+        transJobs_.push_back(TransJob{ctx, rid, wToUtf8(t), key, base, model, lang});
     }
     transPoolCv_.notify_one();
     paint();
@@ -13736,7 +13805,7 @@ void Island::transPoolLoop() {
             transJobs_.pop_front();
         }
         transWorker(job.ctx, job.rid, std::move(job.text), std::move(job.key), std::move(job.base),
-                    std::move(job.model));
+                    std::move(job.model), std::move(job.lang));
     }
 }
 
@@ -14041,7 +14110,7 @@ void Island::liveTick() {
 }
 
 void Island::transWorker(std::shared_ptr<TransCtx> ctx, int rid, std::string text, std::string key,
-                         std::string base, std::string model) {
+                         std::string base, std::string model, std::string lang) {
     auto canceled = [&]() {
         std::lock_guard<std::mutex> lk(ctx->mu);
         return !ctx->alive.load() || ctx->active != rid;
@@ -14095,9 +14164,16 @@ void Island::transWorker(std::shared_ptr<TransCtx> ctx, int rid, std::string tex
     }
     std::string endpoint = pathPrefix + "/chat/completions";
     // 请求体
-    const char* kSystem =
-        "你是一个翻译引擎。把用户输入翻译成最自然、地道的目标语言（默认简体中文；若输入是中文则译为英文）。"
-        "只输出译文本身，不要解释、不要加引号。保留原文的换行与格式。";
+    const TransLangOption& langOpt = transLangOption(lang);
+    std::string sysPrompt = "你是一个翻译引擎。";
+    if (langOpt.promptName == nullptr) {
+        sysPrompt += "把用户输入翻译成最自然、地道的目标语言（默认简体中文；若输入是中文则译为英文）。";
+    } else {
+        sysPrompt += "把用户输入翻译成最自然、地道的";
+        sysPrompt += langOpt.promptName;
+        sysPrompt += "。若原文已经是该语言，则原样输出。";
+    }
+    sysPrompt += "只输出译文本身，不要解释、不要加引号。保留原文的换行与格式。";
     js::Value payload;
     payload.type = js::Value::Type::Obj;
     payload.set("model", js::Value::string(model));
@@ -14107,7 +14183,7 @@ void Island::transWorker(std::shared_ptr<TransCtx> ctx, int rid, std::string tex
         js::Value m1;
         m1.type = js::Value::Type::Obj;
         m1.set("role", js::Value::string("system"));
-        m1.set("content", js::Value::string(kSystem));
+        m1.set("content", js::Value::string(sysPrompt));
         msgs.arr.push_back(std::move(m1));
         js::Value m2;
         m2.type = js::Value::Type::Obj;
@@ -15141,6 +15217,9 @@ LRESULT Island::handle(UINT msg, WPARAM wp, LPARAM lp) {
                         ht = 4;
                     else if (ly >= L.goY && ly <= L.goY + L.btnH && lx >= L.clipX && lx <= L.clipX + L.clipW)
                         ht = 5;
+                    else if (ly >= L.langY && ly <= L.langY + L.langH && lx >= L.langX &&
+                             lx <= L.langX + L.langW)
+                        ht = 8;
                     else if (lx >= L.copyX && lx <= L.copyX + 30.0f && ly >= L.copyY && ly <= L.copyY + 30.0f)
                         ht = 6;
                 } else if (transMode_ == 2) {
@@ -16472,6 +16551,10 @@ LRESULT Island::handle(UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     if (lx >= L.clipX && lx <= L.clipX + L.clipW) {
                         transTranslateClipboard();
+                        return 0;
+                    }
+                    if (lx >= L.langX && lx <= L.langX + L.langW) {
+                        transLangMenu(L.langX, L.langY + L.langH + 4.0f);
                         return 0;
                     }
                 }

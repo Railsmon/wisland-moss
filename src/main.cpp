@@ -24,6 +24,7 @@
 #include "theme.h"
 #include "updater.h"
 #include "ipc.h"
+#include "logcleanup.h"
 
 namespace {
 
@@ -135,6 +136,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         ipc::notifyAlreadyRunning();
         return 2;
     }
+
+    // 启动时清理过期日志：data 下超过 10 天的 *.log / *.log.old，旧版本遗留调试日志，
+    // 以及 %LOCALAPPDATA%\Wisland\logs 下超过 10 天的日志。
+    logcleanup::cleanupOldLogs(10);
 
     enablePerMonitorDpi();
     // Windows 默认 15.6ms 定时器粒度会让 60fps 动画掉成 30fps；与原版 Qt 一样启用 1ms 多媒体定时器精度

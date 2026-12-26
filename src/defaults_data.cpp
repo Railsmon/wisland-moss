@@ -240,6 +240,7 @@ const char* wislandDefaultsJson() {
     "base_url": "https://api.deepseek.com",
     "model": "",
     "models": [],
+    "target_lang": "auto",
     "import_from": ""
   },
   "apps": {
@@ -288,12 +289,12 @@ const char* wislandDefaultsJson() {
     },
     "segment": {
       "enabled": true,
-      "pause_short_ms": 450,
-      "pause_medium_ms": 800,
-      "pause_long_ms": 1600,
+      "pause_short_ms": 250,
+      "pause_medium_ms": 400,
+      "pause_long_ms": 500,
       "max_sentence_chars": 60,
       "max_buffer_chars": 180,
-      "max_wait_ms": 8000
+      "max_wait_ms": 3000
     },
     "overlay": {
       "enabled": true,
