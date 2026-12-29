@@ -10,7 +10,9 @@
 
 inline bool wislandForegroundIsFullscreen(HWND self) {
     HWND fg = GetForegroundWindow();
-    if (!fg || fg == self || fg == GetShellWindow()) return false;
+    if (!fg || fg == self || fg == GetShellWindow() || fg == GetDesktopWindow()) return false;
+    // 最小化 / 尚未显示的窗口不可能铺满屏幕；前台检测偶尔会滞留在这类窗口上
+    if (!IsWindowVisible(fg) || IsIconic(fg)) return false;
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
     if (pid == GetCurrentProcessId()) return false;
@@ -24,15 +26,9 @@ inline bool wislandForegroundIsFullscreen(HWND self) {
         if (wcscmp(cls, c) == 0) return false;
     for (auto* c : kTransient)
         if (wcscmp(cls, c) == 0) return false;
-    // Windows 用户通知状态：D3D 独占全屏游戏 / 全屏应用 / 演示模式即使窗口样式特殊也按全屏处理
-    {
-        QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
-        if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
-            (quns == QUNS_BUSY || quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE))
-            return true;
-    }
     // 工具窗口 / 无激活覆盖层（Alt+Tab 切换器、截图遮罩、游戏内覆盖…）都不是用户正在用的全屏应用
     LONG_PTR ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+    if (ex & WS_EX_NOACTIVATE) return false;
     if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) return false;
     // 外壳进程（explorer / 开始菜单 / 搜索 / 输入体验 / 锁屏）
     {
@@ -69,5 +65,14 @@ inline bool wislandForegroundIsFullscreen(HWND self) {
     mi.cbSize = sizeof(mi);
     if (!hm || !GetMonitorInfoW(hm, &mi)) return false;
     const RECT& m = mi.rcMonitor;
-    return r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+    const bool covers = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+    if (covers) return true;
+    // 仅当 Windows 明确报告 D3D 独占全屏 / 演示模式时才不看窗口矩形。
+    // 注意桌面本身也会返回 QUNS_BUSY（实测为 2），所以 QUNS_BUSY 不能单独作为全屏依据，
+    // 否则桌面上打开任意非工具窗口的弹出菜单/浮层都会让灵动岛和 Dock 一起消失。
+    QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
+        (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE))
+        return true;
+    return false;
 }

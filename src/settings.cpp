@@ -72,7 +72,7 @@ struct NavDef {
 const NavDef kNav[16] = {
     {nullptr, L"通用"},        {nullptr, L"外观"},     {nullptr, L"位置"},
     {nullptr, L"页面管理"},    {nullptr, L"Dock 栏"},  {nullptr, L"专注与健康"},
-    {nullptr, L"无线设备"},    {nullptr, L"消息与通知"}, {nullptr, L"摄像头提醒"},
+    {nullptr, L"无线设备"},    {nullptr, L"媒体与通知"}, {nullptr, L"摄像头提醒"},
     {nullptr, L"性能"},        {nullptr, L"翻译与代理"}, {nullptr, L"天气与股票"},
     {nullptr, L"待办与日程"},  {nullptr, L"AI 额度"},   {nullptr, L"功能诊断"},
     {nullptr, L"关于与更新"},
@@ -1252,7 +1252,10 @@ Settings::Page Settings::makeAppearance() {
     Block c3;
     c3.kind = 1;
     c3.rows.push_back(rTog("island.compact_auto_cycle", L"自动轮播"));
-    c3.rows.push_back(rStep("island.auto_cycle_s", L"表情 / 信息轮换间隔", nullptr, 0, 600, 10, L"秒"));
+    c3.rows.push_back(rStep("island.cycle_pet_s", L"表情持续时间",
+                            L"点击数字可直接输入（1–3600 秒）", 1, 3600, 1, L"秒"));
+    c3.rows.push_back(rStep("island.cycle_info_s", L"信息持续时间",
+                            L"点击数字可直接输入（1–3600 秒）", 1, 3600, 1, L"秒"));
     c3.rows.push_back(rSeg("island.compact_default_view", L"默认展示内容",
                            {L"常驻信息", L"小形象", L"媒体"}, {L"clock", L"pet", L"music"}));
     c3.rows.push_back(rTog("island.always_show_pet", L"总是显示表情"));
@@ -2125,7 +2128,7 @@ Settings::Page Settings::makeCamera() {
 
 Settings::Page Settings::makeMedia() {
     Page pg;
-    pg.title = L"消息与通知";
+    pg.title = L"媒体与通知";
 
     Block lbl;
     lbl.kind = 0;
@@ -2138,6 +2141,9 @@ Settings::Page Settings::makeMedia() {
     card.rows.push_back(rTog("media.lyrics", L"收起态显示滚动歌词"));
     card.rows.push_back(rSeg("media.lyrics_mode", L"歌词显示模式",
                              {L"仅原文", L"原文 + 翻译", L"仅翻译"}, {L"orig", L"both", L"trans"}));
+    card.rows.push_back(rStep("media.lyrics_offset_ms", L"歌词微调",
+                              L"数值越大歌词越早显示",
+                              -2000, 2000, 50, L"ms"));
     pg.blocks.push_back(card);
 
     auto pathRow = [](const char* key, const wchar_t* title, const wchar_t* placeholder) {
@@ -3436,23 +3442,42 @@ void Settings::drawStepper(const Row& r, float xRight, float cy) {
     sideBtn(x + 28 + 6 + boxW + 6, L"+");
 
     float boxX = x + 34;
-    gfx_.fillRounded(boxX, y, boxW, h, 8, pal_.segBg);
-    gfx_.strokeRounded(boxX, y, boxW, h, 8, 1.0f, pal_.border);
+    int idBox = addAct(KField, r.key, r.lo, r.hi, 0, 1);
+    if (Act* ba = findAct(idBox)) ba->numeric = true;
+    bool focused = (editId_ == idBox);
+    gfx_.fillRounded(boxX, y, boxW, h, 8, focused ? pal_.input : pal_.segBg);
+    gfx_.strokeRounded(boxX, y, boxW, h, 8, 1.0f, focused ? pal_.accent : pal_.border);
 
-    wchar_t buf[32];
-    swprintf(buf, 32, L"%d", (int)llround(val));
-    std::wstring num = buf;
     float vt = r.suffix.empty() ? 0.f : gfx_.textWidth(r.suffix, 11.5f, 500);
     float areaX = boxX + 8;
     float areaW = boxW - 16;
-    if (r.suffix.empty()) {
-        gfx_.text(num, areaX, y, areaW, h, 12.5f, 500, pal_.text1, 1, 1);
+    if (focused) {
+        std::wstring text = editBuf_;
+        float numW = areaW;
+        if (!r.suffix.empty()) {
+            gfx_.text(r.suffix, boxX + boxW - 8 - vt, y, vt + 2, h, 11.5f, 500, pal_.text2, 0, 1);
+            numW = areaW - vt - 4;
+        }
+        gfx_.text(elide(text, numW - 4, 12.5f, 500), areaX, y, numW - 4, h, 12.5f, 500, pal_.text1, 2, 1);
+        if (caretOn_) {
+            float tw = (std::min)(gfx_.textWidth(text, 12.5f, 500), numW - 4);
+            float cx = boxX + boxW - 8 - (!r.suffix.empty() ? vt + 4 : 0) - tw;
+            gfx_.fillRect((std::max)(areaX, cx - 1), y + 7, 1.5f, h - 14, pal_.text1);
+        }
     } else {
-        float nw = (std::min)(gfx_.textWidth(num, 12.5f, 500), areaW - vt - 4);
-        gfx_.text(num, areaX, y, areaW - vt - 4, h, 12.5f, 500, pal_.text1, 2, 1);
-        gfx_.text(r.suffix, boxX + boxW - 8 - vt, y, vt + 2, h, 11.5f, 500, pal_.text2, 0, 1);
-        (void)nw;
+        wchar_t buf[32];
+        swprintf(buf, 32, L"%d", (int)llround(getNum(r.key.c_str(), r.lo)));
+        std::wstring num = buf;
+        if (r.suffix.empty()) {
+            gfx_.text(num, areaX, y, areaW, h, 12.5f, 500, pal_.text1, 1, 1);
+        } else {
+            float nw = (std::min)(gfx_.textWidth(num, 12.5f, 500), areaW - vt - 4);
+            gfx_.text(num, areaX, y, areaW - vt - 4, h, 12.5f, 500, pal_.text1, 2, 1);
+            gfx_.text(r.suffix, boxX + boxW - 8 - vt, y, vt + 2, h, 11.5f, 500, pal_.text2, 0, 1);
+            (void)nw;
+        }
     }
+    hit(boxX, y, boxW, h, idBox);
 
     int idDec = addAct(KStepper, r.key, r.lo, r.hi, -r.step, r.mult);
     int idInc = addAct(KStepper, r.key, r.lo, r.hi, r.step, r.mult);
@@ -5279,7 +5304,10 @@ void Settings::commitField() {
     bool numeric = a ? a->numeric : false;
     if (numeric) {
         std::wstring t = editBuf_;
-        setNum(editKey_.c_str(), (double)_wtoi(t.c_str()));
+        int v = _wtoi(t.c_str());
+        if (a && a->hi > a->lo)
+            v = (std::max)((int)llround(a->lo), (std::min)((int)llround(a->hi), v));
+        setNum(editKey_.c_str(), (double)v);
     } else if (!editKey_.empty() && editKey_[0] == '@') {
         int idx = -1;
         if (sscanf_s(editKey_.c_str(), "@preset:%d:name", &idx) == 1 && idx >= 0) {
@@ -5576,8 +5604,7 @@ void Settings::onClick(int id) {
             if (nv && a->key == "island.always_show_pet") setBool("island.always_show_info", false);
             else if (nv && a->key == "island.always_show_info") setBool("island.always_show_pet", false);
             if (a->key == "island.compact_auto_cycle") {
-                double cur = getNum("island.auto_cycle_s", 0);
-                setNum("island.auto_cycle_s", nv ? (cur > 0 ? cur : 30) : 0);
+                // 自动轮播开关只控制是否轮换；表情 / 信息时长分别由 cycle_pet_s / cycle_info_s 管理
             }
             paint();
             break;
@@ -6585,7 +6612,15 @@ LRESULT Settings::handle(UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (editId_ && (wp == 8 || wp >= 32)) {
-                if (wp == 8) {
+                bool numericEdit = false;
+                if (Act* ea = findAct(editId_)) numericEdit = ea->numeric;
+                if (numericEdit) {
+                    if (wp == 8) {
+                        if (!editBuf_.empty()) editBuf_.pop_back();
+                    } else if (wp >= L'0' && wp <= L'9' && editBuf_.size() < 6) {
+                        editBuf_.push_back((wchar_t)wp);
+                    }
+                } else if (wp == 8) {
                     if (!editBuf_.empty()) editBuf_.pop_back();
                 } else {
                     editBuf_.push_back((wchar_t)wp);

@@ -5,6 +5,7 @@
 #include "settings.h"
 #include "redact.h"
 #include "urlpolicy.h"
+#include "fullscreen_state.h"
 #include "proc_util.h"
 #include "styled_menu.h"
 #include "theme.h"
@@ -1826,6 +1827,7 @@ void Island::cycleCompactView(int step) {
     mediaBackAt_ = 0;
     mediaCapScroll_ = 0.0f;
     mediaCapLastMs_ = 0;
+    cycleLast_ = nowSeconds();
     persistCompactView();
     geomDirty_ = true;
     relayout();
@@ -2094,8 +2096,12 @@ void Island::tickIdle(double now) {
         // 对齐原版 compact.auto_cycle_enabled / next_cycle_view：
         // 受 island.compact_auto_cycle 开关控制，只在 compact_cycle_items 勾选的视图间轮播（默认 clock/pet/music）
         const bool autoOn = !cfg_ || cfg_->root.boolOr("island.compact_auto_cycle", true);
-        int cyc = cfgI("island.auto_cycle_s", 30);
-        if (!autoOn || cyc <= 0) {
+        // 表情（小形象）与信息（时间/天气/音乐等非表情视图）各自独立持续时间
+        int cycDefault = cfgI("island.auto_cycle_s", 30);
+        if (cycDefault <= 0) cycDefault = 30;
+        int cyc = (capView_ == 1) ? cfgI("island.cycle_pet_s", cycDefault) : cfgI("island.cycle_info_s", cycDefault);
+        if (cyc <= 0) cyc = cycDefault;
+        if (!autoOn) {
             cycleLast_ = now;
         } else if (now - cycleLast_ >= (double)cyc) {
             cycleLast_ = now;
@@ -2117,7 +2123,13 @@ void Island::tickIdle(double now) {
             else next = items[(int)(it - items.begin() + 1) % (int)items.size()];
             if (next != capView_) {
                 capView_ = next;
+                mediaPrevCap_ = -1;
+                mediaBackAt_ = 0;
+                mediaCapScroll_ = 0.0f;
+                mediaCapLastMs_ = 0;
+                cycleLast_ = now;
                 geomDirty_ = true;
+                relayout();
             }
         }
     }
@@ -2260,69 +2272,8 @@ void Island::onHotkey(int id) {
 }
 
 bool Island::fullscreenForeground() const {
-    // 对齐原版 0.5.2 services/system.foreground_is_fullscreen：
-    // 排除外壳 / 过渡界面 / 工具窗口 / 外壳进程 / 被 DWM 隐藏的窗口，避免 Alt+Tab、任务视图、开始菜单被误判成全屏应用
-    HWND fg = GetForegroundWindow();
-    if (!fg || fg == hwnd_ || fg == GetShellWindow()) return false;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    if (pid == GetCurrentProcessId()) return false;
-    wchar_t cls[96]{};
-    GetClassNameW(fg, cls, 96);
-    static const wchar_t* kShell[] = {L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
-    static const wchar_t* kTransient[] = {L"XamlExplorerHostIslandWindow", L"MultitaskingViewFrame",
-                                          L"ForegroundStaging", L"Windows.UI.Core.CoreWindow",
-                                          L"Shell_InputSwitchTopLevelWindow", L"CEF-OSC-WIDGET"};
-    for (auto* c : kShell)
-        if (wcscmp(cls, c) == 0) return false;
-    for (auto* c : kTransient)
-        if (wcscmp(cls, c) == 0) return false;
-    // Windows 用户通知状态：D3D 独占全屏游戏 / 全屏应用 / 演示模式即使窗口样式特殊（如带工具窗口扩展样式）也按全屏处理
-    {
-        QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
-        if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
-            (quns == QUNS_BUSY || quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE))
-            return true;
-    }
-    // 工具窗口 / 无激活覆盖层（Alt+Tab 切换器、截图遮罩、游戏内覆盖…）都不是用户正在用的全屏应用
-    LONG_PTR ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
-    if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) return false;
-    // 外壳进程（explorer / 开始菜单 / 搜索 / 输入体验 / 锁屏）
-    {
-        wchar_t path[MAX_PATH]{};
-        DWORD n = 0;
-        if (HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
-            n = MAX_PATH;
-            if (!QueryFullProcessImageNameW(hp, 0, path, &n)) n = 0;
-            CloseHandle(hp);
-        }
-        if (n > 0) {
-            const wchar_t* base = wcsrchr(path, L'\\');
-            base = base ? base + 1 : path;
-            wchar_t low[MAX_PATH]{};
-            for (int i = 0; base[i] && i < MAX_PATH - 1; ++i) low[i] = (wchar_t)towlower(base[i]);
-            static const wchar_t* kShellExes[] = {L"explorer.exe", L"shellexperiencehost.exe", L"startmenuexperiencehost.exe",
-                                                  L"textinputhost.exe", L"searchhost.exe", L"searchapp.exe", L"lockapp.exe"};
-            for (auto* e : kShellExes)
-                if (wcscmp(low, e) == 0) return false;
-        }
-    }
-    // 被 DWM 隐藏（最小化 / 在别的虚拟桌面 / 挂起的 UWP）的窗口不可能真的铺在眼前
-    {
-        DWORD cloaked = 0;
-        if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
-    }
-    LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-    // 普通的最大化窗口（带标题栏）不算全屏；任务栏自动隐藏时它也会铺满整个显示器
-    if ((style & WS_MAXIMIZE) && (style & WS_CAPTION) == WS_CAPTION) return false;
-    RECT r{};
-    if (!GetWindowRect(fg, &r)) return false;
-    HMONITOR hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!hm || !GetMonitorInfoW(hm, &mi)) return false;
-    const RECT& m = mi.rcMonitor;
-    return r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+    // 与 Dock 共用一份全屏前台检测（fullscreen_state.h），避免两处判定不一致
+    return wislandForegroundIsFullscreen(hwnd_);
 }
 
 // 对齐原版 ui/compact.py mode()：按 island.compact_priority 顺序选择收起态内容
@@ -4287,6 +4238,12 @@ void Island::tick(bool fromPace) {
             }
         }
     }
+    // 兜底：非全屏隐藏 / 截屏隐藏时被外部最小化或隐藏（如 Win+D、外壳异常）时自动恢复
+    if (!fsHidden_ && !captureHidden_ && hwnd_ && !IsWindowVisible(hwnd_)) {
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        geomDirty_ = true;
+    }
     pollHover();
     tickHints();
     if (!expanded_ && contentA_.x < 0.05f) contentA_.snap(0.0f);
@@ -5965,7 +5922,14 @@ void Island::paint() {
             if (tw > 10.0f) {
                 // 中间：当前歌词（有歌词时）或 标题 · 歌手；换行时旧行上移淡出、新行自下方淡入；过长 34px/s 滚动
                 double nowP = nowSeconds();
-                double pos = mediaCurPos();   // 对齐原版 media_pos()：播放中按时长外推，并钳制到 [0, duration]
+                // 对齐原版 media_pos()：播放中按时长外推；叠加用户可调的歌词提前量补偿 QQ 音乐等 SMTC 进度延迟
+                double pos = mediaCurPos();
+                // QQ 音乐的 SMTC 进度上报普遍比客户端/声音慢约 300ms，自动提前补偿；
+                // 用户微调量在其上叠加（正值更早显示）。
+                std::wstring appLow = mediaSt_.appId;
+                for (auto& ch : appLow) ch = (wchar_t)towlower(ch);
+                if (appLow.find(L"qqmusic") != std::wstring::npos) pos += 0.30;
+                pos += cfgD("media.lyrics_offset_ms", 0.0) / 1000.0;
                 int idx = -1;
                 std::wstring line, tr;
                 if (lyrData_ && mediaSt_.has && hasTitle) idx = lyrData_->at(pos, line, tr);
@@ -6745,6 +6709,7 @@ void Island::mediaAutoCheck() {
                 capView_ = 2;
                 mediaCapScroll_ = 0.f;
                 mediaCapLastMs_ = 0;
+                cycleLast_ = nowSeconds();
                 relayout();
             }
         } else if (!playing && mediaPrevPlaying_) {

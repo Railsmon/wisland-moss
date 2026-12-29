@@ -20,6 +20,7 @@ namespace {
 const wchar_t* kQQSearch = L"https://c.y.qq.com/soso/fcgi-bin/client_search_cp";
 const wchar_t* kQQSmartbox = L"https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg";
 const wchar_t* kQQLyric = L"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg";
+const wchar_t* kQQMusicU = L"https://u.y.qq.com/cgi-bin/musicu.fcg";
 const wchar_t* kNetEaseApi = L"https://music.163.com/api";
 const wchar_t* kLrclibSearch = L"https://lrclib.net/api/search";
 
@@ -77,6 +78,40 @@ std::wstring trimW(std::wstring s) {
     while (!s.empty() && pyIsSpace(s.front())) s.erase(s.begin());
     while (!s.empty() && pyIsSpace(s.back())) s.pop_back();
     return s;
+}
+
+// QQ 音乐 PlayLyricInfo 的 trans 字段为 base64 编码的 LRC（也兼容原文直接返回）
+std::wstring b64DecodeText(const std::wstring& in) {
+    std::string s = toUtf8(in);
+    std::string out;
+    out.reserve(s.size() * 3 / 4 + 4);
+    int val = 0, valb = -8;
+    for (unsigned char c : s) {
+        int d = -1;
+        if (c >= 'A' && c <= 'Z') d = c - 'A';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') d = c - '0' + 52;
+        else if (c == '+' || c == '-') d = 62;
+        else if (c == '/' || c == '_') d = 63;
+        else if (c == '=') break;
+        else continue;
+        val = (val << 6) + d;
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back((char)((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return toWide(out);
+}
+
+bool isTransPlaceholder(const std::wstring& s) {
+    std::wstring t = trimW(s);
+    return t.empty() || t == L"//" || t == L"/" || t.find(L"TME享有本翻译作品的著作权") != std::wstring::npos;
+}
+
+void dropTransPlaceholders(std::vector<std::pair<double, std::wstring>>& v) {
+    v.erase(std::remove_if(v.begin(), v.end(), [](const auto& p) { return isTransPlaceholder(p.second); }), v.end());
 }
 
 std::wstring collapseWs(const std::wstring& s) {
@@ -454,15 +489,28 @@ std::shared_ptr<LyricsData> buildLyrics(const std::vector<std::pair<double, std:
                                         const std::vector<std::pair<double, std::wstring>>& trans) {
     if (lines.empty()) return nullptr;
     auto d = std::make_shared<LyricsData>();
-    std::unordered_map<long long, std::wstring> tmap;
-    for (auto& tr : trans) {
-        if (!tr.second.empty()) tmap[(long long)std::llrint(tr.first * 10.0)] = tr.second;
-    }
+    // 原文与翻译多来自不同接口，个别行时间戳会相差几十毫秒；
+    // 按最近时间匹配（容差 0.5s）而不是要求 0.1s 完全相等，避免翻译整行丢失。
+    std::vector<bool> used(trans.size(), false);
     for (auto& ln : lines) {
+        double best = 0.51;
+        int bi = -1;
+        for (size_t j = 0; j < trans.size(); ++j) {
+            if (used[j] || trans[j].second.empty()) continue;
+            double diff = std::fabs(trans[j].first - ln.first);
+            if (diff < best) {
+                best = diff;
+                bi = (int)j;
+            }
+        }
         d->times.push_back(ln.first);
         d->lines.push_back(ln.second);
-        auto it = tmap.find((long long)std::llrint(ln.first * 10.0));
-        d->trans.push_back(it == tmap.end() ? L"" : it->second);
+        if (bi >= 0) {
+            used[(size_t)bi] = true;
+            d->trans.push_back(trans[(size_t)bi].second);
+        } else {
+            d->trans.push_back(L"");
+        }
     }
     return d;
 }
@@ -525,6 +573,24 @@ std::wstring joinSinger(const js::Value* arr) {
         }
     }
     return out;
+}
+
+// QQ 音乐客户端展示的官方翻译：旧歌词接口的 trans 现在基本为空，
+// 官方翻译由 PlayLyricInfo（qrc=1&trans=1）返回，trans 字段是 base64 编码的 LRC。
+std::wstring fetchQQOfficialTrans(const std::wstring& mid) {
+    if (mid.empty()) return L"";
+    std::wstring payload =
+        L"{\"comm\":{\"ct\":19,\"cv\":1859,\"uin\":\"0\"},\"req\":{\"module\":\"music.musichallSong.PlayLyricInfo\","
+        L"\"method\":\"GetPlayLyricInfo\",\"param\":{\"songMID\":\"" +
+        mid + L"\",\"ct\":19,\"cv\":1859,\"qrc\":1,\"trans\":1}}}";
+    std::wstring url = std::wstring(kQQMusicU) + L"?data=" + toWide(urlEnc(payload));
+    std::string body;
+    if (!httpGet(url, L"Referer: https://y.qq.com/\r\n", body)) return L"";
+    js::Value j = js::Value::parse(body);
+    std::wstring tr = strOf(j.path("req.data.trans"));
+    if (tr.empty()) return L"";
+    if (tr.find(L'[') == std::wstring::npos) tr = b64DecodeText(tr);
+    return htmlUnescape(tr);
 }
 
 // QQ 音乐：搜索候选（按评分排序）→ 取前 5 的歌词
@@ -630,7 +696,14 @@ std::shared_ptr<LyricsData> sourceQQ(const std::wstring& title, const std::wstri
         std::wstring trText = htmlUnescape(strOf(j.find("trans")));
         auto lines = parseLrc(lrc, c.ct, c.ca);
         if (lines.empty()) continue;
-        auto trans = parseLrc(trText, c.ct, c.ca);
+        // QQ 音乐客户端展示的翻译以 PlayLyricInfo 的官方 trans 为准；
+        // 旧接口偶尔返回的 trans 可能是旧版/不一致版本，仅在官方翻译缺失时兜底。
+        auto trans = parseLrc(fetchQQOfficialTrans(c.mid), c.ct, c.ca);
+        dropTransPlaceholders(trans);
+        if (trans.empty()) {
+            trans = parseLrc(trText, c.ct, c.ca);
+            dropTransPlaceholders(trans);
+        }
         return buildLyrics(lines, trans);
     }
     return nullptr;
@@ -819,7 +892,7 @@ int LyricsData::at(double pos, std::wstring& line, std::wstring& tr) const {
     line.clear();
     tr.clear();
     if (times.empty()) return -1;
-    double p = pos + 0.15;
+    double p = pos;
     auto it = std::upper_bound(times.begin(), times.end(), p);
     int i = (int)(it - times.begin()) - 1;
     if (i < 0) return -1;

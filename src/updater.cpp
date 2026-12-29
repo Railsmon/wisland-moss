@@ -403,7 +403,7 @@ std::wstring appVersion() {
             if (!((c >= '0' && c <= '9') || c == '.')) ok = false;
         if (ok) return widen(s);
     }
-    return L"0.5.10";
+    return L"0.6.0";
 }
 
 namespace {

@@ -320,7 +320,13 @@ js::Value defaultRoot() {
     "hover_expand_ms": 120,
     "collapse_delay_ms": 320,
     "show_time": true,
+    "compact_auto_cycle": true,
+    "cycle_pet_s": 30,
+    "cycle_info_s": 30,
     "last_tab": "home"
+  },
+  "media": {
+    "lyrics_offset_ms": 0
   },
   "camera": {
     "enabled": true,
@@ -411,6 +417,14 @@ bool Config::load() {
             arr.arr.push_back(js::Value::string("pet"));
             root.set("island.compact_cycle_items", arr);
         }
+        // 收起态轮换从单一间隔升级为「表情 / 信息」各自独立时长；旧配置沿用原间隔
+        if (!root.path("island.cycle_pet_s") || !root.path("island.cycle_info_s")) {
+            double oldCyc = root.numOr("island.auto_cycle_s", 30.0);
+            double defCyc = oldCyc > 0 ? oldCyc : 30.0;
+            if (!root.path("island.cycle_pet_s")) root.set("island.cycle_pet_s", js::Value::number(defCyc));
+            if (!root.path("island.cycle_info_s")) root.set("island.cycle_info_s", js::Value::number(defCyc));
+        }
+        if (!root.path("media.lyrics_offset_ms")) root.set("media.lyrics_offset_ms", js::Value::number(0));
         // 旧配置没有 camera 段：补齐原版默认值（检测与提醒默认开启），让设置页开关显示正确
         {
             struct Def { const char* k; bool v; };

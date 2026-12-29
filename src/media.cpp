@@ -221,7 +221,7 @@ void MediaService::publish(const MediaSnapshot& s, bool force) {
     if (prev.has && s.has) {
         double expect = prev.pos;
         if (prev.playing) expect += (double)(s.stampMs - prev.stampMs) / 1000.0;
-        drift = std::fabs(expect - s.pos) > 1.5;
+        drift = std::fabs(expect - s.pos) > 0.30;
     }
     bool cmpDiff = prev.has != s.has || prev.appId != s.appId || prev.title != s.title || prev.artist != s.artist ||
                    prev.album != s.album || prev.playing != s.playing || prev.canPrev != s.canPrev ||
@@ -308,7 +308,7 @@ void MediaService::run() {
 
         // ---- 定时轮询 ----
         now = GetTickCount64();
-        ULONGLONG interval = denied ? 10000 : 700;
+        ULONGLONG interval = denied ? 10000 : 350;
         if (everPolled && now - lastPoll < interval) {
             Sleep(25);
             continue;

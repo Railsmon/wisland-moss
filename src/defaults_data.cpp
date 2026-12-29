@@ -30,6 +30,8 @@ const char* wislandDefaultsJson() {
     "compact_view": "clock",
     "edge_strip": false,
     "auto_cycle_s": 30,
+    "cycle_pet_s": 30,
+    "cycle_info_s": 30,
     "compact_auto_cycle": true,
     "compact_cycle_items": [
       "clock",
@@ -83,6 +85,7 @@ const char* wislandDefaultsJson() {
   "media": {
     "auto_show": true,
     "lyrics": true,
+    "lyrics_offset_ms": 0,
     "netease_log": true,
     "priority": [
       "cloudmusic",

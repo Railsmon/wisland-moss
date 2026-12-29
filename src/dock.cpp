@@ -2044,6 +2044,13 @@ LRESULT Dock::handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == 2) {
                 pollFullscreen();
                 if (!fsHidden_) pollAutoHide();
+                // 兜底：非全屏 / 非自动隐藏状态下被外部最小化或隐藏（Win+D、外壳异常）时自动恢复
+                if (enabled() && !fsHidden_ && !autoHidden_ && hwnd_ && !IsWindowVisible(hwnd_)) {
+                    ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+                    applyWindowMode();
+                    dirty_ = true;
+                    wake();
+                }
                 // 运行指示点由常驻计时器每 2 秒刷新，不依赖悬停动画计时器
                 if (IsWindowVisible(hwnd_) && GetTickCount64() - runPollMs_ > 2000) {
                     refreshRunning();
