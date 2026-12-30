@@ -8,28 +8,36 @@
 #include <cwchar>
 #include <cwctype>
 
-inline bool wislandForegroundIsFullscreen(HWND self) {
-    HWND fg = GetForegroundWindow();
-    if (!fg || fg == self || fg == GetShellWindow() || fg == GetDesktopWindow()) return false;
-    // 最小化 / 尚未显示的窗口不可能铺满屏幕；前台检测偶尔会滞留在这类窗口上
-    if (!IsWindowVisible(fg) || IsIconic(fg)) return false;
+#include "fullscreen_decision.h"
+
+inline bool wislandWindowIsFullscreenCandidate(HWND cand, HWND self) {
+    if (!cand) return false;
+    WislandFullscreenTraits w;
+    w.self = (cand == self);
+    w.desktopOrShell = (cand == GetShellWindow() || cand == GetDesktopWindow());
+    w.visible = IsWindowVisible(cand) != FALSE;
+    w.minimized = IsIconic(cand) != FALSE;
+
     DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
+    GetWindowThreadProcessId(cand, &pid);
     if (pid == GetCurrentProcessId()) return false;
+
     wchar_t cls[96]{};
-    GetClassNameW(fg, cls, 96);
+    GetClassNameW(cand, cls, 96);
     static const wchar_t* kShell[] = {L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
     static const wchar_t* kTransient[] = {L"XamlExplorerHostIslandWindow", L"MultitaskingViewFrame",
-                                          L"ForegroundStaging", L"Windows.UI.Core.CoreWindow",
+                                          L"ForegroundStaging",
                                           L"Shell_InputSwitchTopLevelWindow", L"CEF-OSC-WIDGET"};
     for (auto* c : kShell)
-        if (wcscmp(cls, c) == 0) return false;
+        if (wcscmp(cls, c) == 0) w.shellClass = true;
     for (auto* c : kTransient)
-        if (wcscmp(cls, c) == 0) return false;
-    // 工具窗口 / 无激活覆盖层（Alt+Tab 切换器、截图遮罩、游戏内覆盖…）都不是用户正在用的全屏应用
-    LONG_PTR ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
-    if (ex & WS_EX_NOACTIVATE) return false;
-    if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) return false;
+        if (wcscmp(cls, c) == 0) w.transientClass = true;
+
+    w.style = GetWindowLongPtrW(cand, GWL_STYLE);
+    w.exStyle = GetWindowLongPtrW(cand, GWL_EXSTYLE);
+    // 无激活覆盖层（Alt+Tab 切换器、截图遮罩、游戏内覆盖…）不是用户正在用的全屏应用
+    w.noActivate = (w.exStyle & WS_EX_NOACTIVATE) != 0;
+
     // 外壳进程（explorer / 开始菜单 / 搜索 / 输入体验 / 锁屏）
     {
         wchar_t path[MAX_PATH]{};
@@ -47,32 +55,42 @@ inline bool wislandForegroundIsFullscreen(HWND self) {
             static const wchar_t* kShellExes[] = {L"explorer.exe", L"shellexperiencehost.exe", L"startmenuexperiencehost.exe",
                                                   L"textinputhost.exe", L"searchhost.exe", L"searchapp.exe", L"lockapp.exe"};
             for (auto* e : kShellExes)
-                if (wcscmp(low, e) == 0) return false;
+                if (wcscmp(low, e) == 0) w.shellExe = true;
         }
     }
+
     // 被 DWM 隐藏（最小化 / 在别的虚拟桌面 / 挂起的 UWP）的窗口不可能真的铺在眼前
     {
         DWORD cloaked = 0;
-        if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+        if (SUCCEEDED(DwmGetWindowAttribute(cand, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
+            w.cloaked = true;
     }
-    LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-    // 普通的最大化窗口（带标题栏）不算全屏；任务栏自动隐藏时它也会铺满整个显示器
-    if ((style & WS_MAXIMIZE) && (style & WS_CAPTION) == WS_CAPTION) return false;
-    RECT r{};
-    if (!GetWindowRect(fg, &r)) return false;
-    HMONITOR hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+
+    if (!GetWindowRect(cand, &w.rect)) return false;
+    HMONITOR hm = MonitorFromWindow(cand, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (!hm || !GetMonitorInfoW(hm, &mi)) return false;
-    const RECT& m = mi.rcMonitor;
-    const bool covers = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
-    if (covers) return true;
-    // 仅当 Windows 明确报告 D3D 独占全屏 / 演示模式时才不看窗口矩形。
-    // 注意桌面本身也会返回 QUNS_BUSY（实测为 2），所以 QUNS_BUSY 不能单独作为全屏依据，
-    // 否则桌面上打开任意非工具窗口的弹出菜单/浮层都会让灵动岛和 Dock 一起消失。
+    w.monitor = mi.rcMonitor;
+
     QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
-    if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
-        (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE))
-        return true;
+    if (SUCCEEDED(SHQueryUserNotificationState(&quns)))
+        w.qunsD3DFullscreen = (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE);
+
+    return wislandIsFullscreenWindow(w);
+}
+
+inline bool wislandForegroundIsFullscreen(HWND self) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == self) return false;
+    if (wislandWindowIsFullscreenCandidate(fg, self)) return true;
+    // 某些无边框全屏/游戏会弹出一个同进程的顶层附着窗口作为前台窗口，回查其根所有者
+    HWND root = GetAncestor(fg, GA_ROOTOWNER);
+    if (root && root != fg) {
+        DWORD p1 = 0, p2 = 0;
+        GetWindowThreadProcessId(fg, &p1);
+        GetWindowThreadProcessId(root, &p2);
+        if (p1 == p2 && wislandWindowIsFullscreenCandidate(root, self)) return true;
+    }
     return false;
 }
